@@ -91,6 +91,16 @@
 > component-hub（元器件库管理）是独立项目：https://github.com/ParkerNeol/component-hub
 > 部署后监听本机 5000 端口，`ch_*` 工具会自动连接。不部署时跳过库存查询即可，不影响原理图/PCB 流程。
 
+#### 前置配置：嘉立创EDA
+
+原理图和 PCB 操作依赖嘉立创EDA专业版：
+
+1. 下载并安装 **嘉立创EDA专业版**（默认路径 `D:/software/嘉立创EDA/lceda-pro/lceda-pro.exe`，可在 `.cortexia/eda.json` 的 `exe` 覆盖）
+2. 启动 EDA 后打开「高级 → 扩展管理器」，导入 `eda-extension/` 构建出的 `.eext` 扩展包（扩展提供 `external.cortexia.*` 接口，用于批量放置器件、添加网络标签、连线和更新属性）
+3. 扩展只在**可见会话**加载（headless 调不到），画原理图/PCB 时需保持 EDA 窗口打开
+
+> `eda-extension/` 是独立仓库，不随主仓库分发。未加载扩展时 `eda_*` 基础工具仍可用，`sch_*` 批量写入工具会返回导入提示。
+
 ---
 
 ## 快速开始
