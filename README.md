@@ -127,6 +127,25 @@ corepack pnpm desktop
 
 设置页 `/settings/llm/model` 可可视化配置供应商、模型列表、调度参数。
 
+### 导入外部会话记录
+
+可以把和其他 AI 的对话记录导入 Cortexia，它会自动做记忆提取（三层提取 + 链图注入）。
+
+支持格式：
+
+- `### 用户` / `### 助手` 分段
+- `User:` / `Assistant:` 分段
+- `你：` / `DeepSeek：` 分段
+- `**你**：` / `**Cortexia**：` 分段
+
+用法：
+
+```bash
+python cortexia-ai.py session-import 第三方会话记录/ --extract
+```
+
+也可以把文件放到 `第三方会话记录/` 目录，在桌面端「历史」页点「导入并提取」。
+
 ---
 
 ## 配置说明
