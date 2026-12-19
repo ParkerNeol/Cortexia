@@ -80,7 +80,7 @@
 - **插件**：`plugins/<name>/plugin.json + tools.py`，注册新工具函数
 - 现有插件：`localclaw`（设备控制）、`project`、`map-trip`、`schedule`、`watch`、`weather`、`trigger`、`memory-search`、`devtools`、`component-hub`、`hardware`、`eda`
 
-### 硬件设计能力
+### 硬件设计能力（功能完善中）
 
 需求 → 方案文档 → component-hub 查库存 → eda 插件驱动嘉立创EDA画原理图/PCB → DRC → 导出 BOM/Gerber/坐标文件。
 
