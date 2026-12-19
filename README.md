@@ -88,6 +88,9 @@
 - PCB 布线：`cortexia_pcb_router.py`（4 层 + 内层平面 + 45 度）
 - PCB 审计：按 `专家知识/电子/PCB布局-*.md` 逐条打分
 
+> component-hub（元器件库管理）是独立项目：https://github.com/ParkerNeol/component-hub
+> 部署后监听本机 5000 端口，`ch_*` 工具会自动连接。不部署时跳过库存查询即可，不影响原理图/PCB 流程。
+
 ---
 
 ## 快速开始
