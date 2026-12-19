@@ -129,6 +129,81 @@ corepack pnpm desktop
 
 ---
 
+## 配置说明
+
+### 配置文件一览
+
+| 文件 | 作用 | 是否必需 |
+|------|------|----------|
+| `.cortexia/config.json` | LLM 后端、workspace_root、embeddings、llm_operations、amap | 必需 |
+| `.cortexia/user_preferences.yml` | 用户偏好（沟通风格、自定义规则） | 可选 |
+| `.cortexia/proactive.json` | 主动式智能：静默时段、日配额、天气阈值、通道开关 | 可选 |
+| `.cortexia/watch_sources.json` | 信息源订阅清单（RSS/网页） | 可选 |
+| `.cortexia/hardware.json` | MQTT 设备清单（broker + 设备主题/指令模板） | 可选 |
+| `.cortexia/wecom.json` | 企业微信网关（bot_id、secret、allowed_users） | 可选 |
+| `.cortexia/mqtt.json` | MQTT broker 连接配置 | 可选 |
+| `.cortexia/eda.json` | 嘉立创EDA 可执行文件路径覆盖 | 可选 |
+
+### 首次运行目录
+
+以下目录不会自动创建，首次运行前可手动建好（或由程序在首次写入时创建）：
+
+```
+知识/                  # 知识笔记（按学科分目录）
+memory/                # 事实层、日程、课程表、随笔
+project/               # 会话提取产物（_sessions/、_pending/、<项目名>/）
+workspace/             # 工作区（工具可读写范围）
+```
+
+### 可选功能配置
+
+**Embedding（语义召回）**
+
+在 `.cortexia/config.json` 的 `embeddings` 中配置：
+
+```json
+{
+  "embeddings": {
+    "provider": "ollama",
+    "model": "qwen3-embedding:0.6b",
+    "host": "http://localhost:11434",
+    "top_k": 24
+  }
+}
+```
+
+支持 `ollama`（本地）和 `xunfei`（讯飞云端）。不配置时语义召回退回关键词快路径。
+
+**高德地图（行程规划）**
+
+在 `.cortexia/config.json` 中配置 `amap.webservice_key`，`map-trip` / `trip-research` 插件使用。
+
+**企业微信网关**
+
+复制 `.cortexia/wecom.json.example` 为 `.cortexia/wecom.json`，填入 `bot_id`、`secret`、`allowed_users`。启动：
+
+```bash
+python cortexia_wecom_start.py    # 幂等启动：8765 没起就先起 API
+```
+
+**主动式守护进程**
+
+```bash
+python cortexia-ai.py proactive daemon
+```
+
+配置在 `.cortexia/proactive.json`，天气默认城市在 `weather.default_city`（默认"天津"，按需修改）。
+
+**MQTT 设备（hardware 插件）**
+
+在 `.cortexia/hardware.json` 中配置 broker 地址和设备清单（每个设备声明 cmd/state/avail 主题和指令模板）。
+
+**嘉立创EDA**
+
+见上方「硬件设计能力」的前置配置。
+
+---
+
 ## 界面
 
 | 页面 | 作用 |
