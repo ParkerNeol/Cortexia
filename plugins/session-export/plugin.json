@@ -1,0 +1,38 @@
+{
+  "name": "session-export",
+  "version": "0.1.0",
+  "description": "会话导出：把会话日志整理成 Markdown 写盘（默认桌面）",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "session_list",
+      "description": "列出最近的会话日志（会话 ID、时间、轮次、首句预览）。用户说「把之前的会话导出来」但没说哪个时，先用它确认。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "limit": {"type": "integer", "description": "最多列几条，默认 10"}
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "session_export",
+      "description": "把一段会话记录导出成 Markdown 文件，默认写到桌面。用户说「把刚才聊的导出到桌面」「保存这段对话」时用。不传 session_id 默认导出当前会话；只说某个话题时，先用 session_list 找会话，再按 from/to 时间（HH:MM）或 keyword 筛选，避免把整段会话都带上。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string", "description": "会话 ID，不填用当前会话"},
+          "from": {"type": "string", "description": "起始时间 HH:MM，按会话日志里的时间"},
+          "to": {"type": "string", "description": "结束时间 HH:MM"},
+          "keyword": {"type": "string", "description": "只导出包含该关键词的问答（问题连同回答一起保留）"},
+          "title": {"type": "string", "description": "导出文件标题，可空"},
+          "output": {"type": "string", "description": "输出文件绝对路径，默认桌面"}
+        },
+        "required": []
+      },
+      "risk": "normal"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+id: prompt-portrait
+name: 用户画像
+ring: inner
+trigger: session
+session_key: has_portrait
+links: [prompt-preference]
+content: ""

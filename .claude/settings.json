@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python cortexia-claude-hooks.py --after-message"
+          }
+        ]
+      }
+    ]
+  },
+  "mcpServers": {
+    "cortexia": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["cortexia-mcp-server.py"]
+    }
+  },
+  "permissions": {
+    "allowCommands": [
+      "python cortexia-ai.py",
+      "python cortexia-mcp-server.py",
+      "python cortexia-claude-hooks.py",
+      "pip install"
+    ]
+  }
+}

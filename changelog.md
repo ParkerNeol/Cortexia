@@ -1,0 +1,107 @@
+# 变更日志（系统记忆）
+
+> AI 每次重大操作追加一行。下次据此判断什么是新的。
+- 2026-11-18 22:50 | health-check | 知识库体检完成，发现 5291 个问题
+- 2026-11-19 11:20 | health-check | 知识库体检完成，发现 5288 个问题
+- 2026-11-23 01:28 | ingest | 处理 34 个文件 (0 错误) | AHE_Paper_Chinese.md
+- 2026-11-23 01:30 | web | 知识页接入摄入管线（/api/knowledge/ingest），ingest 支持 --backend 与摘要缓存更新
+- 2026-11-23 02:10 | web | 新增 multipart 上传：知识文件→待处理/，第三方会话记录→第三方会话记录/
+- 2026-11-26 11:59 | health-check | 知识库体检完成，发现 11021 个问题
+- 2026-12-08 | proactive | 新增主动式智能：日程抽取、天气预警、信息聚合、统一 outbox 与防打扰
+- 2026-12-08 | desktop | 新增 /schedule 日程页与系统通知轮询
+- 2026-12-09 | session | 每天 07:30 自动结束前一天会话并三层提取；修复企业微信会话文件名冒号问题
+- 2026-12-09 | brief | 晨报改为回顾前一天实际做了什么，去掉待提取会话和停滞项目
+- 2026-12-09 | session | 07:30 自动开新会话；未命名会话按日期命名并写入提取记录
+- 2026-12-09 21:43 | health-check | 知识库体检完成，发现 5596 个问题
+- 2026-12-10 | desktop | LLM 配置页新增显式「删除」按钮，删除立即写盘（DELETE /api/settings/providers）
+- 2026-12-10 | desktop | LLM 配置页改为编辑后自动保存（900ms 防抖），去掉保存按钮
+- 2026-12-10 | desktop | 供应商启用开关移到左侧卡片，直接点选即自动保存
+- 2026-12-11 | memory | 默认闲聊也注入 L0 画像和事实层；事实检索加"自我簇"模式补全（问饮食能带出补剂/鱼油）；用户说"你忘了"强制链图+语义重查
+- 2026-12-11 | memory | 新增 memory-search 插件（memory_search 工具）作记忆自查兜底；画像补日常与习惯底片；事实抽取区分习惯与购买意向
+- 2026-12-11 | session | 新增会话导出：session-export / session-list 命令 + session-export 插件（session_export 工具），按时间窗和关键词把话题片段导出成 Markdown 到桌面
+- 2026-12-11 | session | 导出默认目录改为读注册表 User Shell Folders，桌面被重定向到其它盘时也能写对位置
+- 2026-12-11 | experience | 新增工具失败经验层第一阶段：失败按签名落盘，同签名新失败把历史失败附回工具结果（similar_failures），含 experience 查看命令
+- 2026-12-11 | experience | 经验层复盘阈值落到代码（≥7 天 / ≥10 次失败 / ≥2 类重复），晨报加「经验层」统计，并加了 12-18 的复盘提醒
+- 2026-12-11 | experience | 第二阶段上线：守护进程每天 07:30 后 LLM 归纳规则（trigger/check/action/verify），工具命中注入 rule_hints；同一会话后续成功/复发直接升降规则，含 40 条上限与 30 天退役
+- 2026-12-11 | session | 收尾提取完成后追加「昨天的经验」推送：从本次生成的链尾 lessons_learned 汇总抽象经验，走统一 outbox，一天一条（CORTEXIA_EXPERIENCE_PUSH）
+- 2026-12-11 | proactive | 日程支持条件天气提醒：schedule_add 带 condition{trigger,message}，weather 巡检查出当天命中才推（rain/snow/wind/cold/hot/fog），缺城市用 weather.default_city 兜底
+- 2026-12-11 | experience | 修复经验层漏记越权失败：denied 且带 error_code（如 PATH_ESCAPE）是真实错误，现在会记进失败库；纯审批拒绝/Esc 中止仍不记
+- 2026-12-11 | recall | 新增确定性召回评测 cortexia_recall_eval.py + eval/recall_cases.json，基线和回归都靠它
+- 2026-12-11 | chain | 链图新增记忆簇 hub（语境节点，只做同簇标题提示，不进精确打分）；新链尾自动分面，未分类可见
+- 2026-12-11 | memory | 分面改为纯 LLM：去掉关键词表，簇清单存 .cortexia/hubs.json；事实层用同一套生活面索引，问饮食会自动带出补剂/鱼油
+- 2026-12-11 | memory | 情绪话题门控与失忆纠错识别改为 LLM 闸门 cortexia_query_gate，删掉 _EXPLICIT_TOPIC_SIGNALS / _MEMORY_PROBE_SIGNALS 两套词表
+- 2026-12-12 | remote | 新增远程急停 POST /abort，企微「停/停止操作/stop」直接置中断标志；修 permission.py 无 GUI 静默放行
+- 2026-12-12 | remote | 窗口黑名单下沉到 localclaw 动作原语，截图涂黑、窗口列表脱敏、远程会话禁 claw_script
+- 2026-12-12 | remote | 新增 claw_host_status / claw_describe_window，远程回执走固定窗口描述 schema
+- 2026-12-12 | experience | 经验层新增 gaps.json（外部依赖缺失 / 无对应工具）和 [CAPABILITY_GAP] 标记登记
+- 2026-12-12 | experience | 规则 relapse 到阈值导出待修复清单到 待处理/，只生成清单不改源码
+- 2026-12-12 | knowledge | 随笔从 知识/随笔 移到 memory/随笔：属于记忆层，排除事实抽取与 memory_search；想法回顾改扫 memory/随笔
+- 2026-12-12 | desktop | 知识页与项目页从侧栏和首页入口移除，路由保留；项目创建改为 chat 工具 project_create，直接落 workspace/项目/<名字>/README.md
+- 2026-12-12 | desktop | 历史页三个分区默认折叠；Cortexia 聊天记录移到已提取上方
+- 2026-12-12 | graph | 修复会话链尾在云团视图孤立：无笔记目录的链首归入「会话」云团；分区视图 Canvas 改用全量节点预算
+- 2026-12-12 | settings | 操作模型改为单一模型下拉：汇总所有启用供应商的模型，选中自动带出 backend，不再单独选供应商
+- 2026-12-12 | llm | 操作模型支持副模型：主模型报错、返回空或超时后自动切副模型，先成功的先用
+- 2026-12-12 | settings | Token 流量改为按天堆叠柱状图：模型不同颜色，悬停显示具体 token/输入输出/调用次数，表格保留明细
+- 2026-12-12 | settings | LLM 配置拆成三页：模型配置 /settings/llm/model、模型操作 /settings/llm/operations、Token 流量 /settings/llm/usage
+- 2026-12-13 | memory | 记忆页新增随笔分区：读取 memory/随笔 的 type 想法/status 待验证 笔记，可展开正文、按搜索过滤；随笔不再作为空主题出现
+- 2026-12-13 | desktop | 健康页从侧栏和首页入口移除，路由保留
+- 2026-12-13 | desktop | 项目页改为 workspace/项目 管理：查看 README、新建、重命名、删除、系统打开/定位；侧栏和首页入口恢复
+- 2026-12-13 | desktop | 项目卡片可进入 /projects/<名字> 详情：树状目录、文件大小、文件夹展开折叠、点击文件用系统默认程序打开
+- 2026-12-13 | desktop | 修复项目详情页路由参数重复编码导致「项目不存在」：useParams 返回值先安全解码再请求 API
+- 2026-12-13 | mqtt | 连接参数改为 700ms 防抖自动保存：写 .cortexia/mqtt.json，不建立连接；密码留空时保留已存密码
+- 2026-12-13 | session | 自动收尾日期标题纠正：纯日期标题与会话开始日不一致时改回开始日；12-12 的 web/企微会话已提取并修正标题
+- 2026-12-13 | experience | 修复经验归纳阻塞：日期 naive/aware 崩溃、探测会话污染、相对路径签名碎片；重跑归纳产出 5 条可执行规则，探测规则退役
+- 2026-12-13 | session | 流式处理过程精简显示模型调用：操作名 · 后端/模型 · 耗时，不再显示「模型操作」「模型」前缀和单次 tier/token
+- 2026-12-12 | proactive | 接入想法回顾：守护进程 20:30 后推久未推进的待验证想法；聊天命中 trigger 时注入旧想法提醒
+- 2026-12-12 | desktop | 知识页新增「随笔」分区；知识页兜底扫描 知识/，手写笔记即使没有摘要缓存也能显示
+- 2026-12-13 | devtools | 新增工程探针 cortexia_project_probe + devtools 插件：识别 node/python/rust/go/java/dotnet/cpp 等工程，给出 build/test/run 命令；project_check 只执行识别出的标准命令，risk=high
+- 2026-12-13 | files | 附件解析扩展：新增 pptx/html/epub/rtf 和图片 OCR，扫描件 PDF 文字过少时自动 OCR 前 10 页；依赖缺失只影响对应格式
+- 2026-12-13 | llm | 图片多模态：后端可标 supports_vision，图片以 image_url 原图发送，Anthropic 协议自动转 image block；无视觉后端时退回 OCR；base64 不计入 token 计量
+- 2026-12-13 | llm | 新增「图片识别（vision.recognize）」操作：图片先交给配置的视觉模型识别成文字，再交给主回答模型；未配置时直连视觉后端或本地 OCR
+- 2026-12-13 | llm | 图片识别改为辅助工具：主模型直接看原图，简单截图直接答，地图/复杂表格/图表等再调用 vision_assist 辅助理解；主模型不支持视觉时才做前置识别或 OCR
+- 2026-12-13 | settings | 模型页改为模型列表：每个模型单独填 ID、选 fast/capable、勾选支持图片输入和多模态，可增加多个模型；图像识别只能选支持图片输入的模型
+- 2026-12-13 | llm | 后端按供应商下的 models 数组展开成独立后端条目，旧 model/model_map/supports_vision 自动推导兼容
+- 2026-12-14 | settings | 测试连接移到模型页：每个模型单独测试并显示响应耗时，测试强制使用该模型 ID；移除供应商底部统一测试按钮
+- 2026-12-14 | llm | OpenAI 兼容端点已是完整 `/chat/completions` 或 `/completions` 路径时不再重复拼接，修复天翼view 404
+- 2026-12-14 | llm | 模型条目支持协议覆盖和 max_tokens；天翼 xing-vl2.0 / 天翼view TeleMM 已配置，解决 400 协议/输出上限错误
+- 2026-12-14 | desktop | 会话页拖拽改为整窗口接收文件，按支持格式添加为会话附件，修正拖拽提示文案
+- 2026-12-14 | files | 会话附件复制到 附件/，会话日志记录「原文件 → 存储路径」，当前轮提示注入 [附件已保存] 路径；附件目录已 gitignore
+- 2026-12-14 15:21 | health-check | 知识库体检完成，发现 5601 个问题
+- 2026-12-15 | desktop | 桌面控制改为 UIA/OCR/VLM 混合感知 + mission 宏观闭环；新增 claw_observe/uia/ground/verify/mission 等工具
+- 2026-12-16 | experience | 规则升降级改为会话级 Beta 后验 + 留一会话稳定性，新增 experience eval 离线回放与 --apply
+- 2026-12-16 | agent | 工具循环新增交付闸门：只说不做会被拉回，预算耗尽后保留写入额度，写后必须回读
+- 2026-12-16 | wecom | 企业微信支持收图片：image/mixed 回调即时下载到 .cortexia/wecom_inbox/，作为 files 传给 /chat/stream，复用桌面端的多模态/OCR 链路
+- 2026-12-16 | latency | fast 档重排（书生首位、xunfei 降级并移除 embedding 误挂），修掉每天 900 秒的 30 秒超时浪费
+- 2026-12-16 | latency | 路由提示词并入记忆闸门两个布尔值，闸门命中缓存不再单独调 LLM；语义召回与分面分类并行 + 并发合并；短指令工具预算压到 8 步并提示一步到位
+- 2026-12-16 | hardware | 新增 hardware 插件：设备清单在 .cortexia/hardware.json，hw_devices/hw_status/hw_command 直连 MQTT，台灯从 execute_command 跑脚本改为一次工具调用
+- 2026-12-17 | recall | 新增向量预筛 cortexia_embeddings：链尾 embedding 索引（qwen3-embedding:0.6b，1024 维），语义召回目录从 5.2k 降到约 1.3k tokens；新链尾按哈希增量嵌、删除由 build 裁剪、换模型自动重建、失败退回全量目录
+- 2026-12-17 | recall | 向量预筛叠加分面成员并集，兜住「减脂餐→补剂」这类零词面语境补全；新增 eval/embedding_compare.py 与 eval/semantic_compare.py 两套对照评测
+- 2026-12-17 | llm | 供应商支持多 API 格式：apis 数组 + 每个模型用 api 选一套；旧配置自动合成 default，解析统一在 cortexia_llm_config.py 与 provider-apis.ts
+- 2026-12-17 | llm | kind=embedding 的模型不再进聊天 failover；向量检索改成从同一份供应商配置解析端点/认证
+- 2026-12-17 | desktop | 设置页供应商卡片支持增删 API 格式，模型行选择 API 格式和 embedding 档位
+- 2026-12-17 | recall | 向量模型稳定性：Ollama embedding 改走原生接口，固定 12h keep_alive + 纯 CPU（聊天模型和向量模型抢 2GB 显卡时切换一次要 12-14s）；失败重试两次并记 .cortexia/embedding.log；API 启动时后台预热
+- 2026-12-17 | memory | 召回结果挂会话内句柄 [mN]（语义/关键词/预取/笔记/近期链尾），新增 memory_open 按句柄取链尾或笔记全文、日期与关联链首；memory_search 结果带 ref，失效句柄提示重新检索
+- 2026-12-17 | cli | 新增 tool list/describe/invoke 机器可读接口：6 个只读工具（chain_stats/chain_recall/memory_search/memory_open/session_list/plugin_list），stdout 单个 UTF-8 JSON、错误走 stderr、退出码 0/2/1/130；memory_open 走 API /memory/open 取会话句柄
+- 2026-12-19 | eda | 原理图新增功能分区排版：sch_read/sch_layout/sch_audit，按功能画框、区内器件排开不重叠、标签拉到引线末端并错开，装不下自动升图幅（A4→A1）
+- 2026-12-19 | tools | 硬件设计长流程加「一次做完」闸门：识别设计/继续意图，模型中途停（承诺下一步、要料号、问要不要继续）就被推回，用 eda_*/sch_*/pcb_* 把选型→工程→排版→布线→导出做完；缺 C 编号按参数找平替不再等用户；硬件任务预算放宽到 120 次调用 / 90 步（原来 30 次/40 步在第 39 步就撞墙），并提示用一次 tool_search select: 批量取工具、少调 eda_doc_api
+- 2026-12-19 | tools | 「继续/接着/往下/按默认执行」不再被 _single_action_hint 当成单步操作（原提示会教模型做一个动作就作答，导致长任务每步停）
+- 2026-12-19 | eda | 把上个会话实测的 EDA API 坑并进 hardware-design 技能（getCurrentProjectInfo 而非 getCurrentProject、get 需 designator 且返回包装层、update/replace 参数、addNetFlag、同一 WIRE 组连通、半离线 get 回旧快照别反复读坐标验证）；新增「卡住与常见失败」一节，禁止原样重试和反复 eda_doc_api
+- 2026-12-19 | tools | 新增“连续失败换策略”守卫：同一工具（换参数也算）连续失败 3 次注入换策略提醒，6 次暂停该工具本轮调用，防止死磕同一条路；补测试（10/10）
+- 2026-12-19 | eda | 按官方 CLI 文档重做 eda 插件（v0.2.0）：新增 eda_search（lib_Device.search 搜器件+立创编号，解决缺 C 编号）、eda_paths（工程/库根目录）、eda_documents（列图页/PCB uuid）、eda_open_document（openDocument+waitForDocumentReady 正确打开文档）；eda_open 支持工程目录、eda_close 用裸 --destroy、eda_invoke 支持 ext_uuid/fn、eda_validate 支持 fail_on_problem；修正技能里“器件搜索不可用”的错误结论，改指向 eda_search
+- 2026-12-19 | eda | 实测确认失败根因：同一图页在 headless 会话 openDocument 后 ready=false，可见会话 79ms ready=true。画布类工具（sch_read/sch_layout/sch_audit/eda_open_document/eda_documents）改为优先可见会话，显式给 headless 会话时按标题自动重定向到同工程可见会话；eda_paths 在非全离线模式容错返回 halfOffline 标记
+- 2026-12-19 | eda | 修复反复读引脚坐标：sch_read 之前把 read_schematic 的引脚坐标砍成数量，模型只能再 invoke 去读。现在透传每个引脚 number/name/x/y、网络符号 net_flags、导线端点；read_schematic 新增 netflag 采集（之前 22 个网络符号被漏报）。实测一次返回 8 器件引脚坐标 + 45 flags + 2 wires
+- 2026-12-19 | llm | 设置页「模型操作」新增「工具循环」(tools.loop)：可单独指定工具循环用哪个后端/模型，留空按会话层级；call_llm_with_tools 支持把选定的（供应商,模型）置顶优先，其余仍作失败兜底；带图请求不受影响。顺手修复 _backend_entry 让模型显式 type 优先于供应商默认协议（test_model_catalog 原本那条失败）
+- 2026-12-19 | eda | 补充官方扩展 API 指南里对驱动 CLI 有用的事实进技能：类名→实例名换算规则（前缀小写）、I 前缀是图元对象不挂 eda、错误模型（操作类抛 SYS_ApiError，*_Source* 返回 {ok,error} 不抛且写后读可能旧数据、部分 NOT_IMPLEMENTED）、编辑器被脚本搞坏的 safetyMode 兜底；扩展开发/SDK/i18n/iframe/稳定性那几篇与 CLI 驱动无关，未采用
+- 2026-12-19 | eda | Phase 0：用 easyeda-api-sdk 建独立扩展 eda-extension/（cortexia-eda-bridge，external.cortexia.ping）。实测可见会话 ping 正常；headless 会话 external 为空、扩展不加载——扩展只在可见会话可用
+- 2026-12-19 | eda | Phase 1：扩展加 placeComponents/addNetLabels/addWires/connectPins（Source 批量写入+一次落盘+引脚回读，connectPins 用画布读引脚并 L 路由），版本 0.1.1；插件加 sch_place_components/sch_add_net_labels/sch_add_wires/sch_connect_pins + 通用 eda_ext_call，走可见会话并带未加载导入提示；新增 tests/test_eda_tools（5/5）。readSchematic 仍用 Python sch_read（Source 无批量读）
+- 2026-12-19 | eda | Phase 1 运行期验证通过（v0.1.1）：placeComponents/addNetLabels/addWires/connectPins 在真实工程上放件、贴标签、连线、回读引脚、删除清理，全部成功且无残留。0.1.2 把 connectPins 改成纯 Source（component.get 取 primitiveId + SourcePin.getGeometry），不再依赖画布同步，放件后可直接连线
+- 2026-12-19 | eda | 0.1.2 运行期验证通过：导入 0.1.2 后在真实工程上放件 RT1→**立即** connectPins（不做任何画布同步）生成 [[880,700],[920,700]]，画布回读 9 器件/23 导线，remove(withWires) 连带删 1 根导线，回到基线 8/13/22 无残留
+- 2026-12-19 | tools | 硬件流程工具额度大幅放宽并支持自动续期：默认 180 步 / 320 次调用，用尽后自动续 2 段（每段 80 步 / 120 次），中途不需要用户再打「继续」；预算全部可在 config.json 的 tool_loop 覆盖（max_steps/max_tool_calls/hardware_*/hardware_continuations）；硬件任务的短指令不再被 _single_action_hint 收紧成 8 步；补测试（11/11）
+- 2026-12-19 | eda | Bridge 扩展 0.2.0（批次 A：原理图修正能力）：新增 updateComponents（位号/坐标/旋转/镜像/Value 等业务属性）、replaceComponents（换料保留 Unique ID 与 PCB 关联）、removePrimitives（删网络标签/网络符号/文本/导线）、addTexts（注释/分区标题）、removePinWires（按引脚拆线，不动同网络其它线）；addNetLabels 支持带 primitiveId 改已有标签。插件侧加对应 5 个工具，sch_read 现在返回 labels/net_flags/texts/wires 的 id。实测确认三个验收接口（SourceDrc.check / SourceNet.getConnections / SourceNetlist.getNetlistInRegion）是占位实现；在 STC15 工程上逐个跑通新接口并清理干净
+- 2026-12-19 | eda | 0.2.0 全链路验证：导入后 9 个 external 接口全部注册；用插件工具（不是裸 JS）跑 放件→改 Value→加注释→贴标签→改标签→接线→按引脚拆线→换料→删文本/标签→删件，全部成功，工程回到基线无残留
+- 2026-12-19 | eda | Bridge 扩展 0.3.0（批次 B：PCB 生产级控制）：新增 pcbState/pcbAddComponents/pcbAddTracks/pcbAddVias/pcbSetBoardOutline/pcbSetCopperLayers/pcbCheckDrc/pcbExport/pcbSyncSchematic，插件对应 9 个工具。走线/过孔用命令组事务，失败整批回滚；导出把 Gerber/BOM/坐标/PDF/网表/STEP 写到绝对目录。实测踩坑：板框层只能用 pcb_PrimitivePolyline（Line 画非铜层直接抛内部异常）、saveFileToFileSystem 必须给完整文件路径（反斜杠结尾目录返回 false）、Drc.check 详细模式返回分组树需展平。真板验证：板框/走线/过孔/层数 2→4→2/放置器件/DRC/导出文件全部通过，清理后 PCB 回到空板
+- 2026-12-19 | eda | Bridge 0.3.1：修 pcbSyncSchematic——importChanges 必须 force=true 并先 activateDocument，否则返回 true 但什么也不导入。实机验证：强制同步把 7 个器件（C1/C2/D1/J1/J2/R1/U1）和 10 个网络导进 PCB，Netlist Error 消失。顺带确认 importChanges 按原理图坐标落板（器件常在板框外），所以流程要补一步 pcb_ca_place/pcb_place 或按器件范围定板框
+- 2026-12-19 | eda | 修 PCB 读取与激活两个坑：pcb_audit/pcb_route/pcb_layout/pcb_move/pcb_place/pcb_ca_place 分发前先 openDocument + activateDocument，否则画布接口读 getAll 抛内部 null.map；snapshot 对 getAllPinsByPrimitiveId / getPrimitivesBBox 返回空做兜底。实机验证：STC15 板完成 板框→同步 7 器件→CA 重排（C1/C2/D1/R1 移到 U1 附近）→板框收紧到 1397×601 mil，audit 5/12（未布线项失败属预期），DRC 24 条未连接
+- 2026-12-19 | eda | 重写 PCB 自动布局（pcb_ca_place）为通用规则：不再写死 STM32 网络名/位号——核心 IC 取非连接器里焊盘最多者并放到板中心，连接器（J/CN/P/USB…）贴边等距排开；去耦电容按 电源网+地 两脚拓扑识别，锚到核心 IC 同电源网引脚；两脚无源件锚到它和核心 IC 共用的信号引脚。audit/ca 的 decouple 与 connector_at_edge 规则同步泛化（电源网按正则识别，不再硬编码 VCC3V3/J1、J2）。STC15 板实测：U1 居中、J1/J2 贴下边沿、C1/C2 距 VCC 引脚 103mil、D1/R1 贴 RXD/TXD 引脚，板框收紧到 1407×507mil，audit 6/12（未布线项除外全过）
+- 2026-12-19 | eda | 布局规则知识化 + 前中后三阶段检查：新增专家知识笔记 专家知识/电子/PCB布局-通用原则.md、PCB布局-DC-DC降压板.md、PCB布局-连接器与板框.md（含 24V转5V 功率流向/输入输出电容/反馈/散热、排针同侧相邻与板框收紧避免大片空白），已导入链图 expert 维度可召回。新增 pcb_review(stage=before|during|after)：返回几何度量（板框、器件包络与四边余量、利用率、最大空矩形、连接器间距与贴边、去耦到电源脚距离）+ 审计失败项 + 召回的专家知识条目；after 额外跑详细 DRC。工具只给数字和规则，判断与调整交给模型；技能第 8 步改成 布局前 review 定分区/板框 → 摆放 → 布局中 review 查空白区/间距/去耦 → 布线 → 布局后 review+DRC。新增 tests/test_pcb_review.py（3/3）
+- 2026-12-19 | eda | 把 PCB布局习惯与设计规范.docx（GPT-6.3 Astra）转成 4 篇专家知识笔记并导入链图：PCB布局-设计流程与主控定位（五步顺序/主控可偏离中心/压降校核）、PCB布局-去耦与电容摆放（去耦/入口储能/稳压器/采样滤波四类）、PCB布局-关键外围器件（晶体/运放/ADC/采样电阻/TVS/源端串阻/高速差分/无线模组/散热丝印测试）、PCB布局-评审清单（16 项√×—清单）；通用原则笔记同步「主控可偏到信号汇聚处」。链图新增 4 条专家链尾（笔记 42 / 链尾 153），验证 pcb_review 可按场景召回

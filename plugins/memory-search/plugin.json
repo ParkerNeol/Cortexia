@@ -1,0 +1,52 @@
+{
+  "name": "memory-search",
+  "version": "0.2.0",
+  "description": "记忆检索：按线索查用户事实与链尾记忆，作为召回失败时的自查兜底",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "memory_search",
+      "description": "按线索查长期记忆。当注入的画像/事实块没有覆盖用户提到的事，或用户说「你忘了/我之前说过」时使用。返回命中的事实条目和相关链尾摘要，分 facts / chain 两层。链尾结果带 m1、m2 这类句柄，可用于 memory_open。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "要查的线索，用用户原话里的实词，如「omega-3 补剂 牛奶」"
+          },
+          "scope": {
+            "type": "string",
+            "enum": ["all", "facts", "chain"],
+            "description": "查哪一层，默认 all"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "每层最多返回几条，默认 8"
+          }
+        },
+        "required": ["query"]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "memory_open",
+      "description": "按记忆句柄取详情。记忆块或 memory_search 结果里以 [m1] 开头的条目就是句柄；需要全文、日期、来源或关联链首时调用，不要靠标题复述或猜路径。句柄只在当前会话有效。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "记忆句柄，如 m3（也接受 3）"
+          },
+          "max_chars": {
+            "type": "integer",
+            "description": "正文最多返回多少字符，默认 6000，最大 20000"
+          }
+        },
+        "required": ["ref"]
+      },
+      "risk": "readonly"
+    }
+  ]
+}

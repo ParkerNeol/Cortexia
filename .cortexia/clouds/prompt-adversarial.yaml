@@ -1,0 +1,11 @@
+id: prompt-adversarial
+name: 对抗分析
+ring: outer
+trigger: keyword
+keywords: ["考虑", "选型", "决定", "选择", "对比", "权衡", "方案"]
+links: [prompt-knowledge]
+content: |
+  回答时采用双视角分析：
+  1. 经验派视角：基于历史经验给出建议，标注置信度
+  2. 质疑派视角：指出情境差异、风险、备选方案
+  3. 融合两方给出最终建议

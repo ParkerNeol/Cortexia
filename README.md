@@ -1,0 +1,210 @@
+# Cortexia — 个人第二大脑
+
+> 一个本地运行的个人认知伙伴：笔记进链图，语义召回，桌面里看三维图谱，聊天时自动想起相关经验和事实。
+
+- **形态**：Electron 桌面应用（Next.js 16 + Canvas 三维图谱）
+- **后端**：Python（`cortexia-ai.py` CLI + `cortexia_api.py` REST）
+- **数据**：全部在本机，不依赖云端
+
+---
+
+## 核心技术
+
+### 链图（Chain Graph）
+
+二分图记忆结构：**链首（关键词）↔ 链尾（项目笔记 / 知识笔记）**。
+
+- 链首：会话结束由 LLM 提取的 5 个代表性术语；知识笔记取高频 tags/domain
+- 链尾：一次会话产生的项目笔记，或一篇知识笔记
+- 引力：两链尾共享链首越多，引力越大
+- 相关度：两链首共享链尾越多，相关度越高
+- 脉线：新链尾与召回过的旧链尾自动加固
+
+### 三层提取（Three-Layer Extraction）
+
+会话结束后自动处理：
+
+1. **Layer 3** — 清洁会话记录：`project/<项目>/sessions/<id>.yaml`
+2. **Layer 2** — 尾链摘要：`project/<项目>/tails/<id>.yaml`
+3. **Layer 1** — 云团节点：`project/<项目>/cloud/<id>_cloud.yaml`
+
+同时将链首注入 ChainGraph。
+
+### 语义召回
+
+记忆的主路径。把链尾目录（标题 + 摘要）喂给 fast 档 LLM 选相关编号，每轮都跑。
+
+- 先用 embedding 取 top-K（默认 24）候选，再交给 LLM 挑 3 条
+- 短追问（≤8 字）复用上一轮选中的记忆
+- 失败返回空，退回关键词快路径，不拖垮聊天
+
+### 记忆闸门
+
+每句话一次 LLM 判断两个布尔值，替代关键词表：
+
+- `explicit_topic`：用户是否主动进入情绪/心理话题
+- `memory_probe`：用户是否在指出助手忘记/遗漏或要求回忆原话
+
+### 脑-手闭环
+
+5 种问题类型（事实/操作/诊断/决策/创造）→ 知识激活 → 执行追踪 → 结果固化。
+
+### 工具循环（Agent Loop）
+
+模型自主调用工具的多轮循环，带四层保护：
+
+- **输出落盘**：超大工具输出写进 `workspace/.spill/`，上下文只留头尾
+- **重复调用守卫**：连续重复调用时注入提醒
+- **交付闸门**：修改类任务必须当轮交付，写入后回读验证
+- **上下文压缩**：超长时保留首条任务 + 最近 6 条，中间交给 LLM 摘要
+
+### 工具权限边界
+
+五档模式：`off` / `readonly` / `ask` / `auto` / `trust`。
+
+- **禁写**：`.git`、`.env`、`.cortexia/config.json`、`node_modules`、构建产物
+- **只读内核**：`cortexia_workspace.py`、`cortexia_workspace_tools.py`、`cortexia_permissions.py`、`cortexia_spill.py`、`tests/`
+- **其余全部可写**：可改自身源码
+
+### 主动式智能
+
+- **日程**：聊天后置 LLM 抽取，提醒 slot
+- **天气**：Open-Meteo 预报，雨雪/大风/降温/高温预警
+- **信息源订阅**：RSS/网页扫描，指纹去重，LLM 筛选摘要
+- **条件触发器**：模型写 `check(ctx)` 脚本，受限子进程执行，命中走 outbox
+- **统一出站队列**：去重账本、静默时段、日配额、合并、稍后/静音
+
+### 技能与插件
+
+- **技能**：`skills/<name>/SKILL.md`，按需加载的操作手册
+- **插件**：`plugins/<name>/plugin.json + tools.py`，注册新工具函数
+- 现有插件：`localclaw`（设备控制）、`project`、`map-trip`、`schedule`、`watch`、`weather`、`trigger`、`memory-search`、`devtools`、`component-hub`、`hardware`、`eda`
+
+### 硬件设计能力
+
+需求 → 方案文档 → component-hub 查库存 → eda 插件驱动嘉立创EDA画原理图/PCB → DRC → 导出 BOM/Gerber/坐标文件。
+
+- 原理图布局：`cortexia_sch_layout.py`（功能分区、自动升图幅）
+- PCB 布线：`cortexia_pcb_router.py`（4 层 + 内层平面 + 45 度）
+- PCB 审计：按 `专家知识/电子/PCB布局-*.md` 逐条打分
+
+---
+
+## 快速开始
+
+### 源码运行
+
+前置条件：Python 3.10+、Node 18+、pnpm。
+
+```bash
+# 1. Python 依赖
+pip install pymupdf python-docx pypdf openpyxl xlrd python-pptx beautifulsoup4 pillow winsdk paho-mqtt
+
+# 2. 前端依赖
+cd desktop
+corepack pnpm install
+
+# 3. 启动桌面壳（首次会自动 next build，1-3 分钟；之后秒开）
+corepack pnpm desktop
+```
+
+### 配置 LLM
+
+编辑 `.cortexia/config.json`，配置供应商、模型和 API Key。支持 OpenAI 兼容端点和 Anthropic 协议，一个供应商（一个 key）可以有多个 `apis` 数组。
+
+设置页 `/settings/llm/model` 可可视化配置供应商、模型列表、调度参数。
+
+---
+
+## 界面
+
+| 页面 | 作用 |
+|------|------|
+| **会话** | 和 Cortexia 聊天，支持工具调用 + 审批弹窗，可以「结束并提取」 |
+| **日程** | 未来 30 天日程，可确认/完成/取消；条件触发器管理 |
+| **历史** | 三层提取产物回放、聊天日志、第三方会话记录导入 |
+| **记忆** | 事实层按主题浏览、用户画像、随笔分区 |
+| **图谱** | 链图三维可视化（分区、双层、力导向） |
+| **项目** | `workspace/项目/` 工作区项目管理 |
+| **MQTT** | 连 broker、订阅主题、收发消息 |
+| **设置** | LLM 配置 / 模型操作 / Token 流量 / 插件 / 系统信息 |
+
+---
+
+## 项目结构
+
+```
+Cortexia/
+├── cortexia-ai.py              # 主 CLI 入口
+├── cortexia_api.py             # REST API（8765 端口）
+├── cortexia_chain.py           # 链图系统
+├── cortexia_session_extract.py # 三层提取
+├── cortexia_semantic_recall.py # 语义召回
+├── cortexia_embeddings.py      # 向量预筛
+├── cortexia_workspace_tools.py # 工作区工具
+├── cortexia_permissions.py     # 工具权限
+├── cortexia_experience.py      # 工具失败经验层
+├── cortexia_proactive_daemon.py # 主动式守护进程
+├── cortexia_sch_layout.py      # 原理图布局
+├── cortexia_pcb_router.py      # PCB 布线器
+├── cortexia_application/       # 知识应用引擎
+├── cortexia_localclaw/         # 设备控制层
+├── plugins/                    # 插件目录
+├── skills/                     # 技能目录
+├── desktop/                    # Next.js 16 + Electron 桌面壳
+├── 专家知识/电子/               # 硬件设计专家知识
+├── docs/                       # 设计文档
+├── tests/                      # 测试
+└── .cortexia/                  # 配置与运行时数据
+```
+
+---
+
+## 命令行
+
+```bash
+# 链图
+python cortexia-ai.py chain stats
+python cortexia-ai.py chain recall transformer nlp --top-k 5
+python cortexia-ai.py chain add -k "transformer attention" -t "标题" -m "摘要"
+
+# 三层提取
+python cortexia-ai.py session-extract -t "会话全文..."
+python cortexia-ai.py session-auto
+
+# 健康检查
+python cortexia-ai.py health-check
+
+# 技能校验
+python cortexia-ai.py skill check
+
+# 机器可读工具接口
+python cortexia-ai.py tool list
+python cortexia-ai.py tool invoke chain_stats
+```
+
+---
+
+## 开发与打包
+
+```bash
+cd desktop
+node scripts/package-desktop.mjs                 # 全量：next build + 后端 exe + 安装包
+node scripts/package-desktop.mjs --skip-next     # 前端没改，复用现有构建
+```
+
+产物：`desktop/release/Cortexia-Setup-<版本>.exe`。
+
+---
+
+## 测试
+
+```bash
+python -m pytest tests/
+```
+
+---
+
+## 许可
+
+MIT

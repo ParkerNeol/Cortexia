@@ -1,0 +1,74 @@
+[
+  {
+    "name": "xunfei",
+    "doc_seconds": 2.7,
+    "query_ms": 156,
+    "direct": {
+      "n": 7,
+      "hit@1": 0.86,
+      "hit@3": 1.0,
+      "hit@5": 1.0
+    },
+    "context": {
+      "n": 5,
+      "hit@1": 0.4,
+      "hit@3": 0.8,
+      "hit@5": 0.8
+    },
+    "misses": [
+      [
+        "diet-to-supplement",
+        [
+          "个人形象改造与健康管理计划",
+          "减脂饮食与健身系统优化",
+          "个人形体数据诊断与10周重构计划"
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "bge-m3",
+    "doc_seconds": 104.3,
+    "query_ms": 148,
+    "direct": {
+      "n": 7,
+      "hit@1": 1.0,
+      "hit@3": 1.0,
+      "hit@5": 1.0
+    },
+    "context": {
+      "n": 5,
+      "hit@1": 0.6,
+      "hit@3": 0.8,
+      "hit@5": 1.0
+    },
+    "misses": [
+      [
+        "cortexia-chain",
+        [
+          "Cortexia 远程控制与经验规则自抽象",
+          "Cortexia 智能助手系统能力改进",
+          "Cortexia Web 可视化集成"
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "qwen3-embedding:0.6b",
+    "doc_seconds": 84.48,
+    "query_ms": 182,
+    "direct": {
+      "n": 7,
+      "hit@1": 1.0,
+      "hit@3": 1.0,
+      "hit@5": 1.0
+    },
+    "context": {
+      "n": 5,
+      "hit@1": 0.8,
+      "hit@3": 1.0,
+      "hit@5": 1.0
+    },
+    "misses": []
+  }
+]

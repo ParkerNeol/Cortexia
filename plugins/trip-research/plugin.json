@@ -1,0 +1,83 @@
+{
+  "name": "trip-research",
+  "version": "0.1.0",
+  "description": "行程调研：搜美食店、搜活动场所、开浏览器搜攻略、生成 markdown 行程单",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "food_search",
+      "description": "按关键词搜某城市的美食店铺，返回店名、地址、经纬度、人均、评分、营业时间、电话。数据来自高德 POI，稳定快速。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "city": {"type": "string", "description": "城市名，如 天津"},
+          "keywords": {
+            "type": "array", "items": {"type": "string"},
+            "description": "美食关键词，如 [灌汤包, 驴打滚, 麻花]"
+          },
+          "limit": {"type": "integer", "description": "每个关键词取前几家，默认 5"},
+          "min_rating": {"type": "number", "description": "最低评分过滤，默认 0（不过滤）"}
+        },
+        "required": ["city", "keywords"]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "activity_search",
+      "description": "搜某城市的活动/游玩场所（游船、演出场馆、景区等），返回名称、地址、经纬度、营业时间。数据来自高德 POI。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "city": {"type": "string", "description": "城市名"},
+          "keywords": {
+            "type": "array", "items": {"type": "string"},
+            "description": "活动关键词，如 [海河游船, 相声, 博物馆]"
+          },
+          "limit": {"type": "integer", "description": "每个关键词取前几个，默认 5"}
+        },
+        "required": ["city", "keywords"]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "web_research",
+      "description": "用无头浏览器搜百度，返回标题、链接、摘要。用于补攻略、评价、活动场次等公开信息。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "description": "搜索词，如 天津 灌汤包 哪家好吃"},
+          "max_results": {"type": "integer", "description": "最多返回几条，默认 5"}
+        },
+        "required": ["query"]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "fetch_page",
+      "description": "用无头浏览器打开单个 URL，返回正文文本。用于读 web_research 找到的攻略详情页。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": {"type": "string", "description": "要抓取的页面 URL"},
+          "max_chars": {"type": "integer", "description": "最多返回多少字符，默认 8000"}
+        },
+        "required": ["url"]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "trip_brief",
+      "description": "把行程数据渲染成结构化 markdown 行程单：分时段行程、美食推荐、活动、交通、注意事项。返回文件路径。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "trip": {"type": "object", "description": "行程数据，含 meta/spots/legs/foods/activities/tips"},
+          "out_dir": {"type": "string", "description": "可选，输出目录（相对工作区）"}
+        },
+        "required": ["trip"]
+      },
+      "risk": "normal"
+    }
+  ]
+}

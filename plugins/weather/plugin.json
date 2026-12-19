@@ -1,0 +1,23 @@
+{
+  "name": "weather",
+  "version": "0.1.0",
+  "description": "天气查询：按城市取未来几天预报，供聊天直接回答天气和出行建议",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "weather_query",
+      "description": "查询某地未来几天天气。用户问「明天天气怎么样」「要不要带伞」「适不适合出门」时用，不要用网页搜索或 curl 抓天气。返回每天日期、天气、最高/最低温和风力。回答时 weather 字段原样引用，不要把「阴」改写成「晴」这类天气现象。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "place": {"type": "string", "description": "地点，如「天津」或「天津 南开区」"},
+          "city": {"type": "string", "description": "上级城市，可空；place 已经是城市时不填"},
+          "days": {"type": "integer", "description": "看几天，1-4，默认 3"}
+        },
+        "required": ["place"]
+      },
+      "risk": "readonly"
+    }
+  ]
+}

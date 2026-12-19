@@ -1,0 +1,152 @@
+# ---- Python ----
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/
+
+# ---- Node / Next.js ----
+node_modules/
+.next/
+out/
+dist/
+.turbo/
+*.tsbuildinfo
+coverage/
+
+# ---- 密钥与运行时配置（含 API Key，绝不入库）----
+.cortexia/config.json
+.cortexia/wecom.json
+.cortexia/backups/
+.cortexia/*.log
+.cortexia/config/
+.cortexia/mcp-servers.json
+.cortexia/mqtt.json
+.cortexia/session_logs/
+.env
+.env.*
+*.key
+
+# ---- 运行时缓存（可由数据重建）----
+.cortexia/graph_cache.json
+.cortexia/note_import_state.json
+.cortexia/note_abstracts.json
+
+# ---- 主动式智能（用户本地配置与队列）----
+.cortexia/proactive/
+.cortexia/proactive.json
+.cortexia/watch_sources.json
+.cortexia/llm_usage.jsonl
+.cortexia/experience/
+.cortexia/session_memory/
+.cortexia/dream/
+.cortexia/skill_improve/
+.cortexia/insights/
+.cortexia/wecom_inbox/
+.cortexia/hardware.json
+.cortexia/embedding_index.json
+.cortexia/sch_layout/
+
+# ---- Claude Code 本地配置与记忆 ----
+.claude/settings.local.json
+.claude/projects/
+
+# ---- Obsidian 本地工作区状态 ----
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+
+# ---- 系统文件 ----
+.DS_Store
+Thumbs.db
+*.swp
+
+# ---- 个人数据（不入库）----
+知识/
+元笔记/
+project/
+会话记忆/
+已处理/
+待处理/
+笔记/
+准知识/
+workspace/
+图谱/
+处理数据备份/
+测试题/
+专家知识/
+!专家知识/电子/
+!专家知识/电子/**
+memory/
+附件/
+第三方会话记录/
+.obsidian/
+.cortexia/chain_graph/
+.cortexia/hubs.json
+.cortexia/hubs_cache.json
+.cortexia/query_gate_cache.json
+.cortexia/push_profile.json
+.cortexia/proactive_state.json
+.cortexia/desktop/
+.cortexia/away_summary/
+.cortexia/briefs/
+.cortexia/cache/
+.cortexia/component_hub/
+.cortexia/component_hub.json
+.cortexia/desktop/
+.cortexia/logs/
+.cortexia/window.json
+.cortexia/workspace_permissions.json
+.cortexia/wecom.lock
+.cortexia/proactive_daemon*.log*
+.cortexia/session_closeout.log
+.cortexia/web_*.log
+.cortexia/desktop_*.log
+.cortexia/wecom_*.log
+.cortexia/probe.log
+.cortexia/_task*
+.cortexia/_route_probe.py
+.cortexia/brief_task.xml
+.cortexia/proactive_task.xml
+CLAUDE.md
+cortexia_wecom_autostart.vbs
+wujiang_esp8266_voice/
+wujiang_iot_bridge.py
+013_copy_20260628181853/
+sweep/
+restart-desktop.bat
+restart-desktop.ps1
+stop-web.vbs
+启动Cortexia.vbs
+setup_session_schtasks.py
+Cortexia地图绘制方案.md
+Today精华提取手册.md
+Today精华提取手册（2）.md
+麦哲伦1号书.md
+logo.png
+logo_cyan.png
+
+# ---- 第三方参考项目（只读参考，不入库）----
+第三方参考项目/
+
+# ---- 会话心跳（每次通知都会改，不该进版本控制）----
+project/_sessions/.claude_hook_active
+project/_sessions/.session_lock
+
+# Electron 壳
+desktop/electron-dist/
+desktop/.next-desktop/
+
+# 桌面打包产物
+desktop/build/
+desktop/release/
+build/pyinstaller/
+build/eb-cache/
+
+# 桌面操作工作流（用户数据）
+workflows/
+
+# 会话附件（用户数据，不入库）
+附件/
+
+# EDA 扩展脚手架（独立仓库，不入主库）
+eda-extension/

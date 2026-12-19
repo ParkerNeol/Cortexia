@@ -1,0 +1,1327 @@
+{
+  "name": "eda",
+  "version": "0.6.0",
+  "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件、导出 BOM/Gerber/坐标文件",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "eda_status",
+      "description": "检查嘉立创EDA专业版是否在运行、桥接是否连通、当前运行模式（离线/半离线/在线）、已打开的会话列表。开始任何 EDA 操作前先调一次。可能出现两个 alive 会话：只对 path 指向工程目录的那个动手，path 为 null 的是空壳。",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_sessions",
+      "description": "列出当前所有编辑器会话：sessionId、来源（user 用户手动打开 / cli 由命令打开）、是否 headless、打开的项目路径、窗口标题。",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_open",
+      "description": "打开一个会话。不给 path 时开一个空白编辑器（headless 默认 true，不弹窗口）；给 path 时打开项目文件（.eprj3 文件夹工程或 .eprj/.eprj2），也可直接给工程目录（自动找目录下的 .eprj3）。打开工程不会自动打开图页，读画布前还要 eda_open_document。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "项目文件路径（.eprj3/.eprj/.eprj2），可空"
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "无窗口运行，默认 true；只有用户要求看到窗口时才设 false"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_close",
+      "description": "关闭一个由 CLI 打开的会话（带 --destroy 关掉窗口）。用户手动打开的会话（origin=user）会被拒绝关闭，避免丢失未保存的编辑。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_invoke",
+      "description": "在指定会话的编辑器里执行一段 JS（async 函数体，用 return 返回结果，通过 __CLI__.args 读参数）。用于创建工程、放器件、连线、画板框、导入变更、自动布线、DRC、导出等所有编辑器操作。长脚本用 code_file 传路径或直接放 code（内部走 stdin，不受命令行长度限制）。所有类必须走 eda. 前缀（lib_Device、lib_Symbol、sch_Source*、pcb_*、dmt_Project），裸写类名会报 is not defined。找器件用 eda_search（lib_Device.search）或 getByLcscIds(C 编号)。invoke 返回 ok:true 只代表 JS 跑完，操作是否成功要看 value。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID"
+          },
+          "code": {
+            "type": "string",
+            "description": "JS 源码（async 函数体）"
+          },
+          "code_file": {
+            "type": "string",
+            "description": "JS 文件路径，与 code 二选一"
+          },
+          "args": {
+            "type": "object",
+            "description": "传给脚本的参数对象，脚本里用 __CLI__.args 读取"
+          },
+          "ext_uuid": {
+            "type": "string",
+            "description": "扩展 ID，默认 eda（内置扩展，权限完整）；只有调用其它扩展时才需要"
+          },
+          "fn": {
+            "type": "string",
+            "description": "入口函数名，默认 run，一般不用传"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 60000，最大 600000"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_doc_api",
+      "description": "查编辑器 eda 命名空间的 API 参考：不给参数列出所有类；给 class_name 列出该类方法；再给 method_name 看完整签名和示例；给 search 按关键词找类和方法。写脚本前先用它确认方法名和参数。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "class_name": {
+            "type": "string",
+            "description": "类名，如 DMT_Project、SCH_SourcePrimitiveComponent"
+          },
+          "method_name": {
+            "type": "string",
+            "description": "方法名，需同时给 class_name"
+          },
+          "search": {
+            "type": "string",
+            "description": "关键词搜索，与 class_name 互斥"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_doc_format",
+      "description": "查 eprj3 设计文件格式参考（.esch2/.epcb2 记录类型和字段）：不给参数列出所有类型；给 class_name 看字段定义；给 search 按关键词找。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "class_name": {
+            "type": "string",
+            "description": "格式类型名，如 EStrokeStyle"
+          },
+          "search": {
+            "type": "string",
+            "description": "关键词搜索，与 class_name 互斥"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_validate",
+      "description": "校验一个 eprj3 源文件（.esch2/.epcb2/.epan2/.ecfg）的结构、JSON、必填字段和交叉引用，返回问题列表和修复提示。手写或生成工程文件后、打开前调用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "文件路径"
+          },
+          "lenient": {
+            "type": "boolean",
+            "description": "把缺失必填字段降级为警告，默认 false"
+          },
+          "no_schema": {
+            "type": "boolean",
+            "description": "跳过逐字段 schema 检查，默认 false"
+          },
+          "max_problems": {
+            "type": "integer",
+            "description": "最多返回多少条问题"
+          },
+          "fail_on_problem": {
+            "type": "boolean",
+            "description": "发现任何问题就以非零退出，默认 false"
+          }
+        },
+        "required": [
+          "file"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_functions",
+      "description": "列出指定会话里编辑器已知的扩展（editor command space 扩展索引）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_mode",
+      "description": "查询或切换运行模式。不给 target 时返回当前模式（offline/half_offline/online）；给 target（offline 或 half_offline）时切换。online 模式不可切换。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "enum": [
+              "offline",
+              "half_offline"
+            ],
+            "description": "目标模式，不填则只查询"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_read",
+      "description": "读取当前原理图：每个器件的坐标、包围盒和全部引脚（number/name/x/y），以及网络标签 labels[]、网络符号 net_flags[]、文本 texts[]、导线 wires[]，每项都带 id（删除/改名要用）。接线/贴标签需要的坐标一次就拿全，不要再用 eda_invoke 调 getAllPinsByPrimitiveId 重复读。返回的 session 是实际使用的可见会话。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用当前唯一带工程路径的会话"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "sch_layout",
+      "description": "原理图功能分区重排：按功能把器件分区（电源/主控/时钟/复位/调试/USB/LED/接口），区内器件成行排开不重叠，每区画矩形框并写功能名，网络标签跟器件走并贴回引脚端点。不给 groups 时按网络自动分区；给了 groups 就按指定分区。返回每区成员、框坐标和执行错误。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "groups": {
+            "type": "array",
+            "description": "可选：显式分区列表，每项 name + members（位号数组）。不给就自动分区",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "分区名，如 电源、主控、时钟"
+                },
+                "members": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "该区的位号列表，如 U1、C1、R1"
+                }
+              },
+              "required": [
+                "name",
+                "members"
+              ]
+            }
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接落到图上并保存；false 只返回方案，默认 true"
+          },
+          "draw_frames": {
+            "type": "boolean",
+            "description": "是否画分区框和标题，默认 true"
+          },
+          "sheet_width": {
+            "type": "number",
+            "description": "整张图允许的总宽度（原理图单位，10mil），默认自动"
+          },
+          "zone_width": {
+            "type": "number",
+            "description": "单个分区内的排布宽度，默认按器件面积自动"
+          },
+          "verify": {
+            "type": "boolean",
+            "description": "落盘后自动跑一次重叠审计，默认 true"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用当前唯一带工程路径的会话"
+          },
+          "page_size": {
+            "type": "string",
+            "enum": [
+              "A4",
+              "A3",
+              "A2",
+              "A1"
+            ],
+            "description": "图幅，默认从当前尺寸开始自动放大到装得下"
+          },
+          "clean_orphans": {
+            "type": "boolean",
+            "description": "清理悬空重复网络标签（同名网络在别处仍有标签时才删），默认 true"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "sch_audit",
+      "description": "审计原理图布局：器件重叠、网络标签互相压住、标签压到器件、位号/值文字重叠。只读，返回逐条问题和计数。重排后用它验收。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用当前唯一带工程路径的会话"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_route",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布信号线：自动扩到 4 层、内层铺 GND/VCC 平面、栅格 A* 布线、45 度拐角、电源焊盘加过孔接平面。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "grid": {
+            "type": "number",
+            "description": "栅格间距 mil，默认 5"
+          },
+          "clearance": {
+            "type": "number",
+            "description": "通用间距 mil，默认 4"
+          },
+          "track": {
+            "type": "number",
+            "description": "信号线宽 mil，默认 8"
+          },
+          "sensitive_clearance": {
+            "type": "number",
+            "description": "时钟/SWD 间距 mil，默认 10"
+          },
+          "stub_distance": {
+            "type": "number",
+            "description": "电源焊盘到平面过孔的距离 mil，默认按焊盘尺寸"
+          },
+          "clear_existing": {
+            "type": "boolean",
+            "description": "布线前清掉已有走线和过孔，默认 false；重跑自己的布线时传 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_audit",
+      "description": "按 workspace/notes/PCB-Layout设计规范-提炼.md 的量化条目审计当前 PCB：晶振贴 MCU、去耦贴 VDD、CC 电阻贴 USB-C、复位件贴 NRST、电源线宽、铺地平面、缝合过孔、45 度走线、晶振禁布区、连接器靠边，以及 routing_complete（未布通的网）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值，只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "max_distance": {
+            "type": "number",
+            "description": "器件贴近类规则的距离上限 mil，默认 350"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_move",
+      "description": "按位号移动/旋转 PCB 器件（一次可挪多个），内部用 pcb_PrimitiveComponent.modify 并回读确认，最后保存。挪完位置要重新 pcb_route，旧走线不会跟着动。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "moves": {
+            "type": "array",
+            "description": "要挪的器件，每项至少给 designator，x/y/rotation 按需给",
+            "items": {
+              "type": "object",
+              "properties": {
+                "designator": {
+                  "type": "string",
+                  "description": "位号，如 C5"
+                },
+                "x": {
+                  "type": "number",
+                  "description": "新 X 坐标 mil"
+                },
+                "y": {
+                  "type": "number",
+                  "description": "新 Y 坐标 mil"
+                },
+                "rotation": {
+                  "type": "number",
+                  "description": "新旋转角"
+                }
+              },
+              "required": [
+                "designator"
+              ]
+            }
+          }
+        },
+        "required": [
+          "session_id",
+          "moves"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_layout",
+      "description": "列出板框与所有 PCB 器件的位置和占位（位号、x/y、旋转、外框 minX/minY/maxX/maxY、宽高，单位 mil）。挪器件前用它拿坐标，不要自己读 pad 属性。只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_place",
+      "description": "自动消解 PCB 摆放冲突：异网焊盘重叠和两轴都超过 30mil 的器件外框重叠。小件优先挪到最近空位，U1/X1/U2/复位键/连接器/晶振电容/CC 电阻不动，去耦电容位移上限 140mil。默认直接落到板上并保存，然后回读复核。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "margin": {
+            "type": "number",
+            "description": "离板边的最小距离 mil，默认 30"
+          },
+          "max_radius": {
+            "type": "number",
+            "description": "单个器件最大搜索半径 mil，默认 400"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接挪并保存；false 只给方案不动板，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_ca_place",
+      "description": "元胞自动机整体重排：固定器件（U1/X1/连接器/晶振电容/CC 电阻）当锚点，其余器件/器件组先在 stride 栅格上全局选址，再按邻域松弛。硬约束（板框/晶振禁区/外框重叠/锚点半径）违反直接丢弃候选，目标函数对齐 audit_board 的几何规则。返回重排前后几何审计对比，apply=false 只给方案。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "grid_step": {
+            "type": "number",
+            "description": "松弛元胞边长 mil，默认 25"
+          },
+          "iterations": {
+            "type": "number",
+            "description": "最大松弛轮数，默认 12"
+          },
+          "stride": {
+            "type": "number",
+            "description": "全局选址步长 mil，默认 100"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接挪并保存；false 只给方案不动板，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "eda_search",
+      "description": "在嘉立创EDA系统器件库里按型号/关键词搜器件（走 lib_Device.search），返回 name、uuid、libraryUuid、立创编号 lcsc(Cxxxx)、封装、描述。选型、找料号、查平替先用它，不要凭记忆报 C 编号；半离线模式下系统库完整可用。拿到 uuid+libraryUuid 后可直接放器件。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "型号或关键词，如 SS34、4.7uH、TPS54331、0603 10k"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "最多返回几条，默认 10，上限 50"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID，可空（默认取有工程路径的活着会话）"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 60000（搜索可能较慢）"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_paths",
+      "description": "查询 EDA 数据根目录：projects（工程目录列表，工程建在这里）、eda（客户端目录）、libraries（库目录）。找不到工程 .eprj3、或要用非 headless 会话重开工程时先查它。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID，可空"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_documents",
+      "description": "列出当前工程的原理图图页与 PCB 及其 uuid。打开文档层接口前先用它拿 uuid。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID，可空"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_open_document",
+      "description": "打开并等待一个原理图图页或 PCB 就绪：内部用 dmt_EditorControl.openDocument(uuid) + waitForDocumentReady，返回 tabId 和 ready。读画布、排版、DRC、布线前必须先打开目标文档。可传 uuid，或 schematic+page / pcb 名称自动解析。ready=false 时换非 headless 会话重开。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "uuid": {
+            "type": "string",
+            "description": "文档 uuid（来自 eda_documents）"
+          },
+          "schematic": {
+            "type": "string",
+            "description": "原理图名，可选，用于按名解析"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名，可选，配合 schematic"
+          },
+          "pcb": {
+            "type": "string",
+            "description": "PCB 名，可选"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID，可空"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "等待就绪毫秒，默认 60000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_place_components",
+      "description": "批量放置器件（走 Cortexia EDA Bridge 扩展）：按 lcsc(C 编号) 或 name 解析器件，用 Source API 放置并回读每个引脚坐标。parts=[{designator, lcsc?, name?, x, y, rotation?, mirror?}]，x/y 是器件锚点。需要 EDA 里已导入该扩展且用可见会话；扩展没加载时退回 eda_invoke。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "parts": {
+            "type": "array",
+            "description": "器件列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string",
+            "description": "工程 UUID，缺省当前工程"
+          },
+          "schematicName": {
+            "type": "string",
+            "description": "原理图名，缺省当前板卡"
+          },
+          "pageName": {
+            "type": "string",
+            "description": "图页名，缺省第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID，可空"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "parts"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_add_net_labels",
+      "description": "批量贴网络标签（走 Cortexia EDA Bridge 扩展，addNetLabel），一次落盘。labels=[{net, x, y, rotation?, mirror?}]；item 带 primitiveId 时改为修改已有标签（改名/移位）。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "labels": {
+            "type": "array",
+            "description": "标签列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "schematicName": {
+            "type": "string"
+          },
+          "pageName": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "labels"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_add_wires",
+      "description": "批量写正交折线导线（走 Cortexia EDA Bridge 扩展，SourcePrimitiveWire.add），一次落盘。wires=[{line: [[x,y],...], net?}]。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "wires": {
+            "type": "array",
+            "description": "导线列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "schematicName": {
+            "type": "string"
+          },
+          "pageName": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "wires"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_connect_pins",
+      "description": "按「位号.引脚号」连线（走 Cortexia EDA Bridge 扩展）：读引脚坐标并自动生成正交连线。connections=[{from:{designator,pin}, to:{designator,pin}, net?, line?}]。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "connections": {
+            "type": "array",
+            "description": "连接列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string"
+          },
+          "schematicName": {
+            "type": "string"
+          },
+          "pageName": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connections"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_ext_call",
+      "description": "调用 Cortexia EDA Bridge 扩展注册的任意外部接口：external.<namespace>.<api>(args)。只在需要扩展里尚未封装成专用工具的接口时用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "description": "命名空间，如 cortexia"
+          },
+          "api": {
+            "type": "string",
+            "description": "接口名，如 ping"
+          },
+          "args": {
+            "type": "object",
+            "description": "传给接口的参数对象"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "namespace",
+          "api"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "sch_update_components",
+      "description": "批量修改器件（走 Cortexia EDA Bridge 扩展）：改位号、坐标、旋转、镜像、业务属性（Value/Footprint 等），按位号或 primitiveId 定位，一次落盘并回读。updates=[{designator?|primitiveId, newDesignator?, x?, y?, rotation?, mirror?, properties?}]。properties.Value 只改原理图显示值，BOM 仍按器件号——真要换料用 sch_replace_components。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "updates": {
+            "type": "array",
+            "description": "修改列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string",
+            "description": "工程 UUID，缺省当前工程"
+          },
+          "schematicName": {
+            "type": "string",
+            "description": "原理图名，缺省当前板卡"
+          },
+          "pageName": {
+            "type": "string",
+            "description": "图页名，缺省第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "updates"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_replace_components",
+      "description": "批量替换器件（走 Cortexia EDA Bridge 扩展）：用 C 编号或型号换料，保留 Unique ID 与 PCB 关联。replacement 用这个，不要删了重放——删除会丢 Unique ID，PCB 关联跟着断。replacements=[{designator?|primitiveId, lcsc?, name?}]。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "replacements": {
+            "type": "array",
+            "description": "替换列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string",
+            "description": "工程 UUID，缺省当前工程"
+          },
+          "schematicName": {
+            "type": "string",
+            "description": "原理图名，缺省当前板卡"
+          },
+          "pageName": {
+            "type": "string",
+            "description": "图页名，缺省第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "replacements"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_remove_primitives",
+      "description": "批量删除图元（走 Cortexia EDA Bridge 扩展）：items=[{kind:'netLabel'|'netFlag'|'text'|'wire', primitiveId}]，id 从 sch_read 的 labels/net_flags/texts/wires 里取。注意删 wire 会删掉整条连通网络（Source 侧一个网络只有一个导线组），要只拆某个引脚用 sch_remove_pin_wires。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "删除列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string",
+            "description": "工程 UUID，缺省当前工程"
+          },
+          "schematicName": {
+            "type": "string",
+            "description": "原理图名，缺省当前板卡"
+          },
+          "pageName": {
+            "type": "string",
+            "description": "图页名，缺省第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_add_texts",
+      "description": "批量添加原理图文本（走 Cortexia EDA Bridge 扩展）：分区标题、版本说明、注意事项。texts=[{text, x, y, rotation?}]；样式由编辑器默认规则决定，不提供字号颜色。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "texts": {
+            "type": "array",
+            "description": "文本列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string",
+            "description": "工程 UUID，缺省当前工程"
+          },
+          "schematicName": {
+            "type": "string",
+            "description": "原理图名，缺省当前板卡"
+          },
+          "pageName": {
+            "type": "string",
+            "description": "图页名，缺省第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "texts"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_remove_pin_wires",
+      "description": "按引脚拆线（走 Cortexia EDA Bridge 扩展）：拆掉接在「位号.引脚」上的导线，保留该网络其它连线，按引脚号或引脚名匹配。items=[{designator?|primitiveId, pin}]。需要可见会话且已导入扩展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "引脚列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "projectId": {
+            "type": "string",
+            "description": "工程 UUID，缺省当前工程"
+          },
+          "schematicName": {
+            "type": "string",
+            "description": "原理图名，缺省当前板卡"
+          },
+          "pageName": {
+            "type": "string",
+            "description": "图页名，缺省第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_state",
+      "description": "读 PCB 概况（走 Cortexia EDA Bridge 扩展）：铜层数、板框边数与包围盒、器件/走线/过孔数量、网络清单。开始 PCB 操作前先调它。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_add_components",
+      "description": "从库里批量放器件到 PCB（走扩展）：components=[{lcsc?|name?, x, y, rotation?, layer?}]，坐标单位 mil，layer 用 top/bottom。一般先 pcb_sync_schematic；只有要补件时才单独用这个。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "components": {
+            "type": "array",
+            "description": "器件列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "components"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_add_tracks",
+      "description": "批量写铜箔走线（走扩展）：tracks=[{points:[[x,y],...], layer, width?, net?}]，单位 mil，layer 用 top/bottom/inner1..；默认事务，任一条失败整批回滚。非铜层不支持（板框用 pcb_set_outline）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "tracks": {
+            "type": "array",
+            "description": "走线列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "atomic": {
+            "type": "boolean",
+            "description": "失败是否整批回滚，默认 true"
+          },
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "tracks"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_add_vias",
+      "description": "批量打过孔（走扩展）：vias=[{x, y, hole?, diameter?, net?, viaType?}]，单位 mil，默认孔 12 / 外径 24，默认事务。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "vias": {
+            "type": "array",
+            "description": "过孔列表",
+            "items": {
+              "type": "object"
+            }
+          },
+          "atomic": {
+            "type": "boolean",
+            "description": "失败是否整批回滚，默认 true"
+          },
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "vias"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_set_outline",
+      "description": "设置板框（走扩展）：rect={x,y,w,h} 或 outline=[[x,y],...]（至少 3 点），单位 mil；默认先清旧板框，用 Polyline 画在板框层。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rect": {
+            "type": "object",
+            "description": "矩形板框 {x,y,w,h}"
+          },
+          "outline": {
+            "type": "array",
+            "description": "闭合折线点数组",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            }
+          },
+          "width": {
+            "type": "number",
+            "description": "线宽 mil，默认 10"
+          },
+          "keepExisting": {
+            "type": "boolean",
+            "description": "保留旧板框，默认 false"
+          },
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_set_copper_layers",
+      "description": "设置铜层数（走扩展）：2/4/6/8/.../32，改完保存。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "description": "铜层数"
+          },
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "count"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_check_drc",
+      "description": "跑 PCB 详细 DRC（走扩展）：返回展平后的违规条目（规则名、说明、涉及对象），无违规 passed=true。布线后必须跑这个。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "description": "最多返回条目，默认 100"
+          },
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_export",
+      "description": "导出制造数据（走扩展）：Gerber/BOM/坐标/PDF/网表/STEP 写到绝对目录（用 / 分隔），默认 gerber+bom+pickplace。目录不存在会自动建。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "dir": {
+            "type": "string",
+            "description": "绝对目录路径，如 D:/out/board"
+          },
+          "baseName": {
+            "type": "string",
+            "description": "文件名前缀，默认 PCB 名"
+          },
+          "formats": {
+            "type": "array",
+            "description": "gerber/bom/pickplace/pdf/netlist/step",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "dir"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_sync_schematic",
+      "description": "原理图同步到 PCB（走扩展）：执行 Import Changes 并保存，返回是否变更和器件数。先同步再布局布线。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "pcbName": {
+            "type": "string",
+            "description": "PCB 名，缺省工程里的第一个 PCB"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_review",
+      "description": "布局前/中/后检查（只读）：返回几何度量（板框、器件包络、四边余量、利用率、最大连通空白区、连接器间距、去耦电容到核心 IC 电源脚距离）、规范审计失败项，以及链图 expert 维度的布局专家知识条目（标题+摘要+源文件路径）。stage=before 摆放前定分区流向板框；during 摆放后布线前；after 布线后投板前（额外跑详细 DRC）。工具只给数字和规则，判断与调整由模型来做：对照知识条目看数字是否合理，不合理就改布局再查。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "before",
+              "during",
+              "after"
+            ],
+            "description": "检查阶段"
+          },
+          "query": {
+            "type": "string",
+            "description": "可选：补充背景关键词（比如 24V转5V、DC-DC、最小系统）用于召回相关专家知识"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "readonly"
+    }
+  ]
+}

@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+"""cortexia_llm_ops — LLM 操作登记与按操作选模型
+
+所有本该靠语义判断、却被写死成关键词/正则/打分公式的动作，统一在这里登记成
+一个"操作"（op key）。每个操作可以在 .cortexia/config.json 的 llm_operations
+里单独指定用哪个后端、哪个模型：
+
+    "llm_operations_enabled": true,
+    "llm_operations": {
+        "router.route":    {"backend": "至园科技", "model": ""},
+        "style.check":     {"backend": "", "model": ""},
+        # 用刻意很慢的模型时，把 hedge/deadline 调大，让它先跑完再考虑备用
+        "note.rerank":     {"backend": "", "model": "",
+                            "hedge_seconds": 20, "deadline_seconds": 90},
+        ...
+    }
+
+约定：
+  - backend 为空 → 用该操作 default_tier 走 call_llm_with_failover（按层级选后端）
+  - model 为空   → 用该后端自己的默认模型
+  - 任何一步失败 / 未开启 → 调用方拿到空字符串，退回原来的确定性实现。
+    这是"稳定性不倒退"的保证：LLM 只是更好的路径，不是唯一路径。
+
+开关：
+  - 环境变量 CORTEXIA_LLM_OPS=off / 0 / false → 全部关闭（测试、离线用）
+  - 配置里 "llm_operations_enabled": false → 全部关闭
+
+调用示例：
+    from cortexia_llm_ops import call_operation_json
+    data = call_operation_json("router.route", SYSTEM, user_text)
+    if data: ...   # 否则走原关键词逻辑
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+# 慢模型不该被直接废掉：先等主力 hedge 秒，没回来才并行启动备用后端，
+# 谁先给出有效结果用谁；只有到了 deadline 还没结果才退回调用方的规则实现。
+# 用刻意很慢的模型时，把该操作的 hedge_seconds 调大（或设成接近 deadline），
+# 就能让它先跑完，而不是被备用后端抢先。
+DEFAULT_HEDGE_SECONDS = 8.0
+DEFAULT_DEADLINE_SECONDS = 45.0
+
+CODE_DIR = Path(__file__).resolve().parent
+VAULT_DIR = Path(os.environ.get("CORTEXIA_HOME") or CODE_DIR).resolve()
+CONFIG_PATH = VAULT_DIR / ".cortexia" / "config.json"
+
+# ---------------------------------------------------------------------------
+# 操作登记表
+# ---------------------------------------------------------------------------
+# recommend: basic（基础模型即可）/ balanced（中档更稳）/ strong（建议用好模型）
+# 调用方永远只传 key，具体用哪个模型由配置决定。
+
+OPERATIONS: list[dict[str, Any]] = [
+    # ---- 主流程 ----
+    {
+        "key": "tools.loop",
+        "label": "工具循环",
+        "group": "主流程",
+        "description": "模型自主调用工具的多轮循环用哪个后端/模型。只影响带工具的对话；主回答仍按会话层级调度。"
+                       "必须支持 function calling，留空则按会话层级走默认后端。",
+        "default_tier": "capable",
+        "recommend": "strong",
+        "recommend_text": "工具循环要稳定地选工具、读结果、失败后换做法，建议用函数调用能力强的模型。",
+        "latency_sensitive": True,
+        "hedge_seconds": 8,
+        "deadline_seconds": 60,
+    },
+    # ---- 会话入口 ----
+    {
+        "key": "router.route",
+        "label": "消息路由",
+        "group": "会话入口",
+        "description": "判断一条消息该走寒暄/画像/回忆/知识/默认哪条路，决定记忆策略和工具集。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "短文本枚举分类，基础模型足够。",
+        "hedge_seconds": 5,
+    },
+    {
+        "key": "intent.parse",
+        "label": "意图解析",
+        "group": "会话入口",
+        "description": "解析用户是在问问题、要执行操作、要修改还是闲聊，以及运用模式。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "结构化枚举输出，基础模型足够。",
+        "hedge_seconds": 5,
+    },
+    {
+        "key": "problem.classify",
+        "label": "问题类型分类",
+        "group": "会话入口",
+        "description": "把查询分成事实/操作/诊断/决策/创造五类，决定要不要调用设备操作。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "五分类判断，基础模型足够；拿不准时宁可保守。",
+    },
+    # ---- 召回检索 ----
+    {
+        "key": "note.tokens",
+        "label": "查询分词",
+        "group": "召回检索",
+        "description": "把整句查询抽成语义关键词，替代中文二元组+停用词切词。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "抽关键词任务简单，基础模型足够。",
+    },
+    {
+        "key": "note.rerank",
+        "label": "笔记重排",
+        "group": "召回检索",
+        "description": "对关键词粗排出来的候选笔记，按与查询的真实相关度重新排序。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "需要理解语义相关性，建议用中档以上模型。",
+    },
+    {
+        "key": "chain.concepts",
+        "label": "链图概念抽取",
+        "group": "召回检索",
+        "description": "从口语化查询里抽出能对上链首的专业概念（想前女友 → 情绪/关系）。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "概念映射，基础模型足够。",
+    },
+    {
+        "key": "chain.rerank",
+        "label": "链尾重排",
+        "group": "召回检索",
+        "description": "对召回候选链尾按与查询的相关度重新排序。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "相关度判断较微妙，建议用中档以上模型。",
+    },
+    {
+        "key": "memory.semantic_recall",
+        "label": "语义召回",
+        "group": "召回检索",
+        "description": "把链尾标题和摘要喂给模型，按语义挑出与新话题相关的记忆。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "可选增强，失败不影响回答；慢模型可用 hedge 并行备用后端。",
+        "hedge_seconds": 3,
+        "deadline_seconds": 20,
+    },
+    {
+        "key": "memory.hub_classify",
+        "label": "记忆分面",
+        "group": "召回检索",
+        "description": "把一批记忆归档到生活面（身体/形象/情感/学业/技术/生活），无关键词表。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "需要语义归类，用中档以上模型；写入时后台跑，可慢。",
+        "latency_sensitive": False,
+        "hedge_seconds": 10,
+        "deadline_seconds": 60,
+    },
+    {
+        "key": "memory.hub_query",
+        "label": "查询分面",
+        "group": "召回检索",
+        "description": "判断一条查询属于哪个已有生活面，用于同簇记忆提示。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "短文本多分类，基础模型足够；只从已有面里选。",
+        "hedge_seconds": 3,
+        "deadline_seconds": 15,
+    },
+    {
+        "key": "memory.hub_normalize",
+        "label": "分面合并",
+        "group": "召回检索",
+        "description": "合并同义的生活面名称，避免 cluster 越建越碎。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "后台维护，可用慢模型。",
+        "latency_sensitive": False,
+        "hedge_seconds": 10,
+        "deadline_seconds": 60,
+    },
+    {
+        "key": "memory.query_gate",
+        "label": "记忆闸门",
+        "group": "召回检索",
+        "description": "判断消息是否进入情绪话题、是否在指出助手忘记；替代两套关键词表。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "两个布尔判断，基础模型足够；拿不准按 false。",
+        "hedge_seconds": 3,
+        "deadline_seconds": 12,
+    },
+    # ---- 写作 ----
+    {
+        "key": "style.level",
+        "label": "回答档位判定",
+        "group": "写作",
+        "description": "判定这条回答该用 L1 一句话 / L2 要点 / L3 长文哪一档。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "三档判断，基础模型足够。",
+        "hedge_seconds": 3,
+    },
+    {
+        "key": "style.check",
+        "label": "回答合规检查",
+        "group": "写作",
+        "description": "检查回答是否复述提问、垫场、强行总结、夹带没被问的建议。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "语义判断，错判会误改回答，建议用中档以上模型。",
+        "hedge_seconds": 5,
+    },
+    {
+        "key": "style.rewrite",
+        "label": "回答重写",
+        "group": "写作",
+        "description": "合规检查命中后，按问题清单把回答重写一次。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "按清单改写，基础模型足够。",
+        "hedge_seconds": 3,
+        "deadline_seconds": 20,
+    },
+    # ---- 会话整理 ----
+    {
+        "key": "session.format",
+        "label": "会话格式规范化",
+        "group": "会话整理",
+        "description": "识别第三方会话记录里谁是用户/助手，统一成标准日志格式。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "解析错会污染知识库，建议用中档以上模型。",
+        "latency_sensitive": False,
+    },
+    {
+        "key": "note.domain",
+        "label": "笔记学科归类",
+        "group": "会话整理",
+        "description": "把一篇笔记归到计算机/物理/光学/数学/电子等学科领域。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "学科分类任务简单，基础模型足够。",
+        "latency_sensitive": False,
+    },
+    {
+        "key": "chain.dimension",
+        "label": "链首维度标注",
+        "group": "会话整理",
+        "description": "给链首标注 emotion/decision/body/social/values 等维度。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "维度会进入长期画像，建议用中档以上模型。",
+        "latency_sensitive": False,
+    },
+    # ---- 维护 ----
+    {
+        "key": "health.linkfix",
+        "label": "断链修复",
+        "group": "维护",
+        "description": "把笔记里的断链 [[x]] 匹配到内容最相近的实际文件。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "从候选里选最相近的，基础模型足够。",
+        "latency_sensitive": False,
+    },
+    # ---- 推送 ----
+    {
+        "key": "push.interest",
+        "label": "推送兴趣画像",
+        "group": "推送",
+        "description": "从偏好、记忆和链图热门里归纳用户想关注的推送方向。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "归纳兴趣方向，基础模型足够。",
+        "latency_sensitive": False,
+    },
+    {
+        "key": "trigger.extract",
+        "label": "条件触发器抽取",
+        "group": "推送",
+        "description": "判断用户是否要求「条件成立时提醒我」，并生成 check(ctx) 脚本。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "要写可执行脚本，用中档以上模型；后台抽取，可慢。",
+        "latency_sensitive": False,
+        "hedge_seconds": 10,
+        "deadline_seconds": 45,
+    },
+    # ---- 记忆维护 ----
+    {
+        "key": "session.memory",
+        "label": "会话内记忆",
+        "group": "记忆维护",
+        "description": "会话途中把最近几轮压成结构化笔记，供长会话续接和崩溃恢复。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "固定四节的结构化摘要，基础模型足够；后台跑，慢一点没关系。",
+        "latency_sensitive": False,
+        "hedge_seconds": 8,
+        "deadline_seconds": 40,
+    },
+    {
+        "key": "skill.improve",
+        "label": "技能改进建议",
+        "group": "记忆维护",
+        "description": "检查技能正文是否需要按用户最近的流程要求更新，只产出待审建议。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "要分辨一次性回答和通用流程偏好，建议中档以上。",
+        "latency_sensitive": False,
+        "hedge_seconds": 10,
+        "deadline_seconds": 60,
+    },
+    {
+        "key": "away.summary",
+        "label": "离开回来摘要",
+        "group": "记忆维护",
+        "description": "用户离开一段时间回来时，用一两句话接上刚才的任务和下一步。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "只写一两句续接，基础模型足够。",
+        "latency_sensitive": True,
+        "hedge_seconds": 5,
+        "deadline_seconds": 30,
+    },
+    {
+        "key": "insights.facets",
+        "label": "会话切面",
+        "group": "记忆维护",
+        "description": "把一段会话压成目标类型、结果、摩擦点和沟通风格，用于使用洞察。",
+        "default_tier": "fast",
+        "recommend": "basic",
+        "recommend_text": "固定字段的结构化判断，基础模型足够；按需批量跑。",
+        "latency_sensitive": False,
+        "hedge_seconds": 8,
+        "deadline_seconds": 40,
+    },
+    {
+        "key": "insights.narrative",
+        "label": "使用洞察分析",
+        "group": "记忆维护",
+        "description": "根据会话切面统计写一段使用模式分析。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "要写出真实模式而不是复述数字，建议中档以上。",
+        "latency_sensitive": False,
+        "hedge_seconds": 10,
+        "deadline_seconds": 60,
+    },
+    {
+        "key": "dream.consolidate",
+        "label": "记忆整合",
+        "group": "记忆维护",
+        "description": "夜间合并重复事实、找出矛盾，输出变更计划和报告。",
+        "default_tier": "capable",
+        "recommend": "balanced",
+        "recommend_text": "要判断两条事实是否同一件事，建议中档以上；夜间跑，可慢。",
+        "latency_sensitive": False,
+        "hedge_seconds": 10,
+        "deadline_seconds": 90,
+    },
+    # ---- 多模态 ----
+    {
+        "key": "vision.recognize",
+        "label": "图片识别",
+        "group": "多模态",
+        "description": "主模型能看图时作为 vision_assist 工具在复杂图片（如地图、表格、图表）上辅助理解；主模型看不到图时作为前置识别。留空则只用主模型直连或本地 OCR。",
+        "default_tier": "capable",
+        "recommend": "strong",
+        "recommend_text": "要看清文字、图表和界面元素，建议用视觉能力强的模型。",
+        "latency_sensitive": True,
+        "hedge_seconds": 10,
+        "deadline_seconds": 60,
+    },
+    {
+        "key": "vision.ground",
+        "label": "界面定位",
+        "group": "多模态",
+        "description": "UIA 和 OCR 都定位不到时，让视觉模型在截图里找目标元素的坐标。只回答位置，不做规划。",
+        "default_tier": "fast",
+        "recommend": "balanced",
+        "recommend_text": "需要看懂图标和界面布局，建议用有视觉能力的模型。",
+        "latency_sensitive": True,
+        "hedge_seconds": 6,
+        "deadline_seconds": 20,
+    },
+    {
+        "key": "vision.verify",
+        "label": "操作验证",
+        "group": "多模态",
+        "description": "对比操作前后的截图，判断预期界面状态是否达成。只在 UIA 状态 diff 和 OCR 文本 diff 都判不了时使用。",
+        "default_tier": "fast",
+        "recommend": "balanced",
+        "recommend_text": "前后对比判断，中档视觉模型足够。",
+        "latency_sensitive": True,
+        "hedge_seconds": 6,
+        "deadline_seconds": 20,
+    },
+    {
+        "key": "macro.supervise",
+        "label": "桌面任务督导",
+        "group": "多模态",
+        "description": "复合桌面任务每 3 步看一次界面，判断方向是否正确、是否完成、下一步做什么。只输出结构化指令，不直接操作。",
+        "default_tier": "capable",
+        "recommend": "strong",
+        "recommend_text": "要同时看懂界面和任务进度，建议用视觉能力强、指令遵循稳定的模型。",
+        "latency_sensitive": True,
+        "hedge_seconds": 8,
+        "deadline_seconds": 25,
+    },
+]
+
+_OP_BY_KEY = {op["key"]: op for op in OPERATIONS}
+
+# ---------------------------------------------------------------------------
+# 惰性加载 cortexia-ai.py（含连字符，需要 importlib）
+# ---------------------------------------------------------------------------
+
+_ai_mod = None
+_ai_load_error: Optional[str] = None
+
+
+def _ai():
+    global _ai_mod, _ai_load_error
+    if _ai_mod is not None:
+        return _ai_mod
+    if _ai_load_error is not None:
+        return None
+    import importlib.util
+
+    path = CODE_DIR / "cortexia-ai.py"
+    if not path.exists():
+        _ai_load_error = "cortexia-ai.py 不存在"
+        return None
+    spec = importlib.util.spec_from_file_location("cortexia_ai_module", str(path))
+    if not spec or not spec.loader:
+        _ai_load_error = "无法创建模块 spec"
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as e:  # noqa: BLE001
+        _ai_load_error = str(e)
+        return None
+    _ai_mod = mod
+    return _ai_mod
+
+
+def get_config() -> dict:
+    mod = _ai()
+    if mod and hasattr(mod, "get_config"):
+        try:
+            return mod.get_config() or {}
+        except Exception:
+            return {}
+    return {}
+
+
+# ---------------------------------------------------------------------------
+# 开关与解析
+# ---------------------------------------------------------------------------
+
+
+def _running_tests() -> bool:
+    """单元测试环境默认关掉 LLM，避免测试依赖真实网络。"""
+    if "pytest" in sys.modules:
+        return True
+    prog = os.path.basename(sys.argv[0] or "")
+    return prog.startswith("test_") or prog.startswith("test-")
+
+
+def enabled() -> bool:
+    """LLM 操作是否可用。任一关闭信号都返回 False。"""
+    flag = os.environ.get("CORTEXIA_LLM_OPS", "").strip().lower()
+    if flag in ("off", "0", "false", "no", "disable", "disabled"):
+        return False
+    # 没显式设置时，测试进程默认关闭；显式 on 可覆盖
+    if not flag and _running_tests():
+        return False
+    cfg = get_config()
+    if not cfg:
+        return False
+    if cfg.get("llm_operations_enabled") is False:
+        return False
+    return bool(cfg.get("llm_backends"))
+
+
+def _op(key: str) -> Optional[dict]:
+    return _OP_BY_KEY.get(key)
+
+
+def _selection(key: str, cfg: dict) -> dict:
+    """读取某操作的模型选择，缺省返回空（= 按层级走默认）。"""
+    ops = cfg.get("llm_operations")
+    if isinstance(ops, dict):
+        raw = ops.get(key)
+        if isinstance(raw, dict):
+            return raw
+    return {}
+
+
+def resolve(key: str, cfg: Optional[dict] = None) -> dict:
+    """返回 {backend, model, fallback_backend, fallback_model, tier} 的最终取值。"""
+    cfg = cfg if cfg is not None else get_config()
+    op = _op(key) or {}
+    sel = _selection(key, cfg)
+    tier = str(sel.get("tier") or "").strip() or str(op.get("default_tier") or "fast")
+    return {
+        "key": key,
+        "backend": str(sel.get("backend") or "").strip(),
+        "model": str(sel.get("model") or "").strip(),
+        "fallback_backend": str(sel.get("fallback_backend") or "").strip(),
+        "fallback_model": str(sel.get("fallback_model") or "").strip(),
+        "tier": tier,
+    }
+
+
+def _find_backend(cfg: dict, name: str) -> Optional[dict]:
+    if not name:
+        return None
+    for b in cfg.get("llm_backends", []):
+        if isinstance(b, dict) and b.get("name") == name and b.get("enabled", True):
+            return b
+    return None
+
+
+def _backend_model(backend: dict, tier: str) -> str:
+    mod = _ai()
+    raw_models = backend.get("models")
+    if (isinstance(raw_models, list) and raw_models
+            and mod is not None and hasattr(mod, "_provider_models")):
+        models = mod._provider_models(backend)
+        if tier:
+            for item in models:
+                if item.get("tier") == tier:
+                    return str(item.get("id") or "")
+        if tier == "primary":
+            for wanted in ("capable", "fast"):
+                for item in models:
+                    if item.get("tier") == wanted:
+                        return str(item.get("id") or "")
+        if models:
+            return str(models[0].get("id") or "")
+
+    mm = backend.get("model_map")
+    if isinstance(mm, dict):
+        keys = [tier, "default"]
+        if tier == "primary":
+            keys.extend(["capable", "fast"])
+        for k in keys:
+            v = mm.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return str(backend.get("model") or "")
+
+
+def _call_backend(backend: dict, model: str, system: str, user, tier: str) -> str:
+    mod = _ai()
+    if not mod or not hasattr(mod, "call_llm"):
+        return ""
+    btype = backend.get("type", "openai_compat")
+    max_tokens = 0
+    if hasattr(mod, "_provider_models"):
+        for item in mod._provider_models(backend):
+            if item.get("id") != model:
+                continue
+            if item.get("type"):
+                btype = item["type"]
+            try:
+                max_tokens = int(item.get("max_tokens") or 0)
+            except (TypeError, ValueError):
+                max_tokens = 0
+            break
+    # 供应商可以有多套 API 格式，端点/协议按模型选的那套解析
+    api: dict = {}
+    try:
+        import cortexia_llm_config as llm_cfg
+
+        api = llm_cfg.resolve_api(backend, {"id": model})
+    except Exception:
+        api = {}
+    if api.get("type"):
+        btype = api["type"]
+    endpoint = api.get("endpoint") or backend.get("endpoint", "")
+    auth_header = api.get("auth_header") or backend.get("auth_header", "")
+    auth_prefix = api.get("auth_prefix")
+    if auth_prefix is None:
+        auth_prefix = backend.get("auth_prefix", None)
+    if not max_tokens:
+        try:
+            max_tokens = int(backend.get("max_tokens") or 0)
+        except (TypeError, ValueError):
+            max_tokens = 0
+    extra = f"{endpoint}|{model}" if btype in ("openai", "openai_compat") else ""
+    return mod.call_llm(
+        system,
+        user,
+        backend.get("api_key", ""),
+        btype,
+        extra,
+        auth_header=auth_header,
+        auth_prefix=auth_prefix,
+        model_override=model,
+        endpoint_override=endpoint,
+        tier=tier,
+        backend_name=backend.get("name", ""),
+        max_tokens_override=max_tokens,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 调用
+# ---------------------------------------------------------------------------
+
+
+def _hedged_call(primary, fallback, hedge_seconds: float,
+                 deadline_seconds: float) -> str:
+    """先跑主力；hedge 秒内没回来就并行跑备用，谁先出有效结果用谁。
+
+    fallback 为 None 时只等主力。到 deadline 仍无有效结果才返回空串，
+    调用方再退回确定性实现。这样慢模型只是慢，不会因为慢就被永久绕开。
+    """
+    results: queue.Queue = queue.Queue()
+    started = time.monotonic()
+    fallback_started = fallback is None
+    try:
+        import cortexia_llm_meter as meter
+        sink = meter.get_event_sink()
+    except Exception:
+        meter = None
+        sink = None
+
+    def worker(fn):
+        if sink is not None and meter is not None:
+            try:
+                meter.set_event_sink(sink)
+            except Exception:
+                pass
+        try:
+            value = fn()
+        except Exception:  # noqa: BLE001 - 失败按空结果处理
+            value = ""
+        results.put(str(value or ""))
+
+    threading.Thread(target=worker, args=(primary,), daemon=True).start()
+    pending = 1
+
+    while pending:
+        elapsed = time.monotonic() - started
+        remaining = deadline_seconds - elapsed
+        if remaining <= 0:
+            return ""
+        wait = remaining
+        if not fallback_started:
+            wait = min(wait, max(0.0, hedge_seconds - elapsed))
+        if wait <= 0:
+            fallback_started = True
+            pending += 1
+            threading.Thread(target=worker, args=(fallback,), daemon=True).start()
+            continue
+        try:
+            value = results.get(timeout=wait)
+        except queue.Empty:
+            if fallback_started:
+                return ""
+            fallback_started = True
+            pending += 1
+            threading.Thread(target=worker, args=(fallback,), daemon=True).start()
+            continue
+        pending -= 1
+        if value and not value.startswith("ERROR:"):
+            return value
+        # 主力直接失败也要立刻启用备用，不能只在超时时才启动
+        if not fallback_started and fallback is not None:
+            fallback_started = True
+            pending += 1
+            threading.Thread(target=worker, args=(fallback,), daemon=True).start()
+    return ""
+
+
+def operation_configured(key: str, cfg: Optional[dict] = None) -> bool:
+    """操作是否显式指定了后端或模型。用于判断可选增强要不要启用。"""
+    sel = resolve(key, cfg)
+    return bool(sel.get("backend") or sel.get("model"))
+
+
+def call_operation(key: str, system: str, user, tier: str = "",
+                   requires_vision: bool = False) -> str:
+    """调用某个操作对应的模型。关闭/失败/超过 deadline 返回空字符串。
+
+    user 可以是字符串，也可以是 OpenAI 风格的 content parts（带图调用）。
+    requires_vision=True 时，走层级 failover 的分支只会选视觉后端。
+    """
+    if not enabled():
+        return ""
+    cfg = get_config()
+    if not cfg:
+        return ""
+    sel = resolve(key, cfg)
+    tier = tier or sel["tier"] or "fast"
+    op = _op(key) or {}
+
+    try:
+        hedge = float(sel.get("hedge_seconds") or op.get("hedge_seconds")
+                      or sel.get("timeout_seconds") or op.get("timeout_seconds")
+                      or DEFAULT_HEDGE_SECONDS)
+    except (TypeError, ValueError):
+        hedge = DEFAULT_HEDGE_SECONDS
+    try:
+        deadline = float(sel.get("deadline_seconds") or op.get("deadline_seconds")
+                         or DEFAULT_DEADLINE_SECONDS)
+    except (TypeError, ValueError):
+        deadline = DEFAULT_DEADLINE_SECONDS
+    deadline = max(deadline, hedge)
+
+    # 流式事件里标出这是哪个模型操作；调用结束恢复原来的阶段
+    previous_stage = ""
+    meter = None
+    try:
+        import cortexia_llm_meter as meter
+
+        previous_stage = meter.get_stage()
+        meter.set_stage(f"操作 {op.get('label') or key}（{key}）")
+    except Exception:
+        meter = None
+
+    try:
+        mod = _ai()
+
+        # 指定了后端 → 先用它；慢或失败时用副模型兜底
+        backend = _find_backend(cfg, sel["backend"])
+        fallback_backend = _find_backend(cfg, sel.get("fallback_backend", ""))
+        fb_model = (
+            sel.get("fallback_model") or _backend_model(fallback_backend, tier)
+            if fallback_backend else ""
+        )
+        if backend:
+            model = sel["model"] or _backend_model(backend, tier)
+            same_as_primary = (
+                fallback_backend is not None
+                and fallback_backend.get("name") == backend.get("name")
+                and fb_model == model
+            )
+            fallback = None
+            if fallback_backend and not same_as_primary:
+                fallback = lambda: _call_backend(
+                    fallback_backend, fb_model, system, user, tier)
+            elif mod and hasattr(mod, "call_llm_with_failover"):
+                fallback = lambda: mod.call_llm_with_failover(
+                    cfg, tier, system, user,
+                    exclude={backend.get("name", "")},
+                    requires_vision=requires_vision,
+                )
+            return _hedged_call(
+                lambda: _call_backend(backend, model, system, user, tier),
+                fallback, hedge, deadline,
+            )
+
+        # 没指定主后端：走层级 failover；显式配置了副模型时用它兜底
+        if not mod or not hasattr(mod, "call_llm_with_failover"):
+            return ""
+        fallback = None
+        if fallback_backend:
+            fallback = lambda: _call_backend(
+                fallback_backend, fb_model, system, user, tier)
+        return _hedged_call(
+            lambda: mod.call_llm_with_failover(
+                cfg, tier, system, user, requires_vision=requires_vision),
+            fallback, hedge, deadline,
+        )
+    finally:
+        if meter is not None:
+            try:
+                meter.set_stage(previous_stage)
+            except Exception:
+                pass
+
+
+def _extract_json(raw: str) -> Any:
+    """从模型输出里抠出第一个 JSON 对象/数组。解析失败返回 None。"""
+    if not raw:
+        return None
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else text
+        if "```" in text:
+            text = text.rsplit("```", 1)[0]
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start = text.find(opener)
+        end = text.rfind(closer)
+        if start != -1 and end > start:
+            try:
+                return json.loads(text[start:end + 1])
+            except Exception:
+                continue
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def call_operation_json(key: str, system: str, user, tier: str = "",
+                        requires_vision: bool = False) -> Any:
+    """调用操作并解析 JSON。关闭/失败返回 None。"""
+    return _extract_json(call_operation(
+        key, system, user, tier=tier, requires_vision=requires_vision))
+
+
+# ---------------------------------------------------------------------------
+# 配置读写（CLI / 设置页共用）
+# ---------------------------------------------------------------------------
+
+
+def _read_config_file() -> dict:
+    try:
+        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_config_file(cfg: dict) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if CONFIG_PATH.exists():
+            backup_dir = CONFIG_PATH.parent / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            shutil.copyfile(CONFIG_PATH, backup_dir / f"config-{stamp}.json")
+    except Exception:
+        pass
+    CONFIG_PATH.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def list_operations() -> list[dict]:
+    """给设置页用：每个操作 + 当前选择。"""
+    cfg = _read_config_file()
+    out = []
+    for op in OPERATIONS:
+        sel = _selection(op["key"], cfg)
+        out.append({
+            **op,
+            "backend": str(sel.get("backend") or ""),
+            "model": str(sel.get("model") or ""),
+            "fallback_backend": str(sel.get("fallback_backend") or ""),
+            "fallback_model": str(sel.get("fallback_model") or ""),
+            "tier": str(sel.get("tier") or ""),
+            "latency_sensitive": op.get("latency_sensitive", True),
+        })
+    return out
+
+
+def set_operation(key: str, backend: str = "", model: str = "", tier: str = "",
+                  fallback_backend: str = "", fallback_model: str = "") -> dict:
+    """写入某个操作的模型选择。返回写入后的条目。"""
+    if key not in _OP_BY_KEY:
+        raise KeyError(f"未知操作: {key}")
+    cfg = _read_config_file()
+    ops = cfg.get("llm_operations")
+    if not isinstance(ops, dict):
+        ops = {}
+    entry: dict[str, str] = {}
+    if backend.strip():
+        entry["backend"] = backend.strip()
+    if model.strip():
+        entry["model"] = model.strip()
+    if fallback_backend.strip():
+        entry["fallback_backend"] = fallback_backend.strip()
+    if fallback_model.strip():
+        entry["fallback_model"] = fallback_model.strip()
+    if tier.strip():
+        entry["tier"] = tier.strip()
+    if entry:
+        ops[key] = entry
+    else:
+        ops.pop(key, None)
+    cfg["llm_operations"] = ops
+    cfg.setdefault("llm_operations_enabled", True)
+    _write_config_file(cfg)
+    return resolve(key, cfg)
+
+
+def set_all(selections: dict[str, dict]) -> None:
+    """批量写入（设置页保存用）。selections: {key: {backend, model, fallback_*, tier}}。"""
+    cfg = _read_config_file()
+    ops = {}
+    for key, sel in selections.items():
+        if key not in _OP_BY_KEY or not isinstance(sel, dict):
+            continue
+        entry: dict[str, str] = {}
+        for field in ("backend", "model", "fallback_backend", "fallback_model", "tier"):
+            value = str(sel.get(field) or "").strip()
+            if value:
+                entry[field] = value
+        if entry:
+            ops[key] = entry
+    cfg["llm_operations"] = ops
+    cfg.setdefault("llm_operations_enabled", True)
+    _write_config_file(cfg)
+
+
+if __name__ == "__main__":
+    # 便捷入口：python cortexia_llm_ops.py [list|enable|disable]
+    import sys
+
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
+    if cmd == "list":
+        print(json.dumps({"enabled": enabled(), "operations": list_operations()},
+                         ensure_ascii=False, indent=2))
+    elif cmd in ("enable", "disable"):
+        cfg = _read_config_file()
+        cfg["llm_operations_enabled"] = cmd == "enable"
+        _write_config_file(cfg)
+        print(f"llm_operations_enabled = {cfg['llm_operations_enabled']}")
+    else:
+        print("用法: python cortexia_llm_ops.py [list|enable|disable]")

@@ -1,0 +1,7 @@
+id: prompt-preference
+name: 用户偏好
+ring: inner
+trigger: session
+session_key: has_preferences
+links: [prompt-portrait]
+content: ""

@@ -1,0 +1,11 @@
+id: prompt-knowledge
+name: 知识引用
+ring: outer
+trigger: session
+session_key: has_knowledge
+links: [prompt-adversarial]
+content: |
+  检索到相关知识时：
+  - 优先从经验派和质疑派双视角分析
+  - 引用时标注来源笔记
+  - 指出知识与当前问题的关联和差异

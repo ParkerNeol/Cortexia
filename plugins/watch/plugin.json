@@ -1,0 +1,64 @@
+{
+  "name": "watch",
+  "version": "0.1.0",
+  "description": "信息源订阅：登记要持续关注的网站栏目/RSS，每天汇总相关新内容推送（.cortexia/watch_sources.json）",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "watch_add",
+      "description": "登记一个需要持续关注的信息源（网站栏目/RSS）。用户说「帮我关注/留意/盯着 XX，有新消息告诉我/推给我」且没有具体要做的事和时间点时用这个，不要建成日程。topics 必填，写用户关心的关键词（如推免、保研、招生）；不填会被全局兴趣过滤掉。登记后会按 interval_hours 定期扫描，新内容进每日信息摘要推送。url 要指向会持续更新的列表页，不是单篇文章。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "description": "信息源名称，如「哈工大研招网·硕士公告」"},
+          "url": {"type": "string", "description": "列表页 URL（http/https）"},
+          "type": {"type": "string", "enum": ["html", "rss"], "description": "页面类型，默认 html"},
+          "topics": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "关注主题/关键词，必填，如 [\"推免\",\"保研\",\"硕士招生\"]"
+          },
+          "include": {"type": "string", "description": "标题关键词正则，只保留匹配的条目；可空"},
+          "exclude": {"type": "string", "description": "标题排除正则；可空"},
+          "url_include": {"type": "string", "description": "URL 过滤正则，用来排除导航链接，如 /c\\d+a\\d+/page\\.htm；可空"},
+          "interval_hours": {"type": "integer", "description": "扫描间隔小时，默认 6"},
+          "render": {"type": "boolean", "description": "页面是 JS 渲染（静态抓不到链接）时设 true，走无头浏览器"},
+          "enabled": {"type": "boolean", "description": "是否启用，默认 true"}
+        },
+        "required": ["name", "url", "topics"]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "watch_list",
+      "description": "列出已登记的信息源，以及每个源的扫描状态和待推送条数。用户问「你在关注什么」「我订阅了哪些」时用。",
+      "input_schema": {"type": "object", "properties": {}, "required": []},
+      "risk": "readonly"
+    },
+    {
+      "name": "watch_scan",
+      "description": "立刻扫描信息源（忽略扫描间隔），把新内容加入待推送队列。用户说「现在就看看有没有新消息」时用。不带 id 就扫描全部。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string", "description": "信息源 id，可空（全部扫描）"}
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "watch_remove",
+      "description": "取消一个信息源订阅。用户说「不用关注 XX 了」时用。按 id 或名称匹配。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "description": "信息源 id 或名称"}
+        },
+        "required": ["query"]
+      },
+      "risk": "normal"
+    }
+  ]
+}

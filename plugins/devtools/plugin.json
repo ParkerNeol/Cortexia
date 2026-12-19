@@ -1,0 +1,60 @@
+{
+  "name": "devtools",
+  "version": "0.1.0",
+  "description": "工程探针：识别目录属于什么工程、该用什么命令构建/测试/运行，可选执行",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "project_probe",
+      "description": "识别一个目录或它下面几层子目录属于什么工程（node/python/rust/go/java/dotnet/cpp/ruby/php/swift/deno 等），返回标记文件和可用的 build/test/run/install 命令。用户问「这是什么项目」「该怎么跑起来」「帮我看看这个工程」时先用它，不要靠猜。只读，不执行。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "工作区内的目录，默认 .（当前工作区根）"
+          },
+          "depth": {
+            "type": "integer",
+            "description": "向下扫描层数 0-3，默认 1（根目录 + 一层子目录）",
+            "minimum": 0,
+            "maximum": 3
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "project_check",
+      "description": "执行工程探针识别出的命令：安装依赖、构建、跑测试或启动。只运行系统识别出的标准命令，不接受任意命令（自定义命令用 execute_command）。用户说「编译一下」「跑一下测试」「构建看看有没有报错」时用。返回每步退出码、耗时和输出尾部。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "工程目录（工作区内），默认 ."
+          },
+          "action": {
+            "type": "string",
+            "enum": ["auto", "install", "build", "test", "run", "lint"],
+            "description": "要执行的动作。auto 优先 test，其次 build、run、install、lint"
+          },
+          "ecosystem": {
+            "type": "string",
+            "description": "同一目录有多种工程时指定类型，如 node/python/rust/go"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "description": "单步超时秒数，默认 300，最大 600",
+            "minimum": 1,
+            "maximum": 600
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "name": "schedule",
+  "version": "0.1.0",
+  "description": "日程：查看、新增、取消提醒和日程事件（memory/schedule/events.json）",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "schedule_list",
+      "description": "列出未来若干天的日程/提醒。用户问「我最近有什么安排」「今晚要提醒什么」时用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "days": {"type": "integer", "description": "往后看几天，默认 14"}
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "schedule_add",
+      "description": "新建或修改一条日程/提醒（有具体要做的事，或明确的日期/钟点）。用户说「提醒我/安排/改到某个时间/取消重排」时用。持续关注某类消息、网站更新、有新消息就告诉我这类订阅需求不属于日程，用 watch_add。天气条件提醒（「如果明天下雨就提醒我带伞」）也用它，带上 condition。同类标题同一天会合并更新。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "title": {"type": "string", "description": "要做的事，动词+对象，不超过 40 字"},
+          "date": {"type": "string", "description": "日期 YYYY-MM-DD；今天用今天的日期"},
+          "time": {"type": "string", "description": "钟点 HH:MM；不填表示全天事件"},
+          "remind_minutes": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": "提前多少分钟提醒，如 [120, 30]；不填按默认规则"
+          },
+          "place": {"type": "string", "description": "地点，可空"},
+          "city": {"type": "string", "description": "城市，条件提醒查天气用；用户常驻城市可省略"},
+          "condition": {
+            "type": "object",
+            "description": "条件提醒：天气满足条件才推，不按固定钟点。用户说「如果/要是……就提醒我」时填。date 填条件针对的那天，city 填城市。",
+            "properties": {
+              "trigger": {
+                "type": "string",
+                "enum": ["rain", "snow", "precip", "wind", "cold", "hot", "fog"],
+                "description": "触发条件：rain 下雨 / snow 下雪 / precip 任意降水 / wind 大风 / cold 低温 / hot 高温 / fog 雾霾"
+              },
+              "message": {"type": "string", "description": "命中时提醒的话，用用户原话，如「出门带伞」"}
+            },
+            "required": ["trigger"]
+          }
+        },
+        "required": ["title", "date"]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "schedule_cancel",
+      "description": "取消一条日程/提醒。用户说「不用提醒了/取消那个安排」时用，按标题匹配。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "description": "要取消的事，按标题相近匹配"}
+        },
+        "required": ["query"]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "course_import",
+      "description": "保存用户课程表。用户发来课程表文件（说「这是我的课程表」）或口头报课时，从附件原文解析出结构化课程列表后调用一次，每个课程一项。字段：name（课程名）、weekday（1-7，周一=1）、start/end（HH:MM）、weeks（周次整数列表，如 [1,3,5,7]，整学期不填）、pattern（all/odd 单周/even 双周，weeks 不填时用）、place（地点）、teacher（教师）。课程表第一列通常是星期、随后节次，解析列含义看表头。semester_start 是开学日期 YYYY-MM-DD（有就填）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "courses": {
+            "type": "array",
+            "description": "解析出的课程列表，每项含 name/weekday/start/end（必填），weeks/pattern/place/teacher（选填）",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {"type": "string"},
+                "weekday": {"type": "integer", "description": "1-7，周一=1"},
+                "start": {"type": "string", "description": "HH:MM"},
+                "end": {"type": "string", "description": "HH:MM"},
+                "weeks": {"type": "array", "items": {"type": "integer"}},
+                "pattern": {"type": "string", "enum": ["all", "odd", "even"]},
+                "place": {"type": "string"},
+                "teacher": {"type": "string"}
+              },
+              "required": ["name", "weekday", "start", "end"]
+            }
+          },
+          "semester_start": {"type": "string", "description": "开学日期 YYYY-MM-DD，从课程表或用户口中得知才填"}
+        },
+        "required": ["courses"]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "course_list",
+      "description": "查看已保存的课程表。用户问「我有什么课」「课表存了吗」时用。",
+      "input_schema": {"type": "object", "properties": {}, "required": []},
+      "risk": "readonly"
+    },
+    {
+      "name": "course_clear",
+      "description": "清空已保存的课程表。学期结束或课程表过期要重导时用。",
+      "input_schema": {"type": "object", "properties": {}, "required": []},
+      "risk": "normal"
+    }
+  ]
+}

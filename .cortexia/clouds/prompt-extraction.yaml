@@ -1,0 +1,13 @@
+id: prompt-extraction
+name: 笔记提取
+ring: outer
+trigger: never
+links: []
+content: |
+  从对话中提取信息时：
+  - 经验：问题→行动→结果→反思
+  - 想法：灵感、点子
+  - 知识：事实、概念
+  - 创新：新方法
+  - 画像：个人特质
+  用 ===TYPE: 类型名=== 格式输出。

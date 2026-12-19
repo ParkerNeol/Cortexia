@@ -1,0 +1,41 @@
+{
+  "name": "hardware",
+  "version": "0.1.0",
+  "description": "硬件交互：按设备清单通过 MQTT 发指令并回读状态（台灯、继电器、传感器）",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "hw_devices",
+      "description": "列出已登记的硬件设备和每个设备支持的指令名。控制硬件前先调这个确认设备名和可用指令。",
+      "input_schema": {"type": "object", "properties": {}, "required": []},
+      "risk": "readonly"
+    },
+    {
+      "name": "hw_status",
+      "description": "读取设备当前状态（MQTT retained 状态主题）：在线与否、开关、亮度、override、雷达是否有人的原始字段。只读，不发指令；用户问“灯现在亮着吗”先调这个。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "device": {"type": "string", "description": "设备名，留空返回所有设备"}
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "hw_command",
+      "description": "给设备发一条指令并回读状态确认是否生效。用户说“开灯/关灯/调亮度/开继电器”就调这个，一次调用完成，不要先跑 shell 脚本。device 用 hw_devices 返回的名字；command 用设备支持的指令名；value 只在 brightness/dim/bright 这类需要数值时给。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "device": {"type": "string", "description": "设备名，如 desk_lamp"},
+          "command": {"type": "string", "description": "指令名，如 on / off / brightness / dim / bright"},
+          "value": {"type": "integer", "description": "数值参数（亮度百分比或增减量），可选"}
+        },
+        "required": ["device", "command"]
+      },
+      "risk": "normal"
+    }
+  ]
+}

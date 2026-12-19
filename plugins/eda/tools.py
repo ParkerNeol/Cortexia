@@ -1,0 +1,653 @@
+"""eda 插件入口：把嘉立创EDA专业版（lceda-pro）的命令行封装成对话工具。
+
+权限由框架层按 plugin.json 的 risk 统一执行，这里不调 permission.check。
+可执行文件路径读 `.cortexia/eda.json` 的 `exe`，默认 `D:/software/嘉立创EDA/lceda-pro/lceda-pro.exe`。
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_EXE = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
+DEFAULT_TIMEOUT_MS = 60000
+MAX_TIMEOUT_MS = 600000
+
+
+def _root(ctx) -> Path:
+    return Path(getattr(ctx, "vault_dir", None) or ".")
+
+
+def _exe(root: Path) -> str:
+    path = root / ".cortexia" / "eda.json"
+    try:
+        if path.exists():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            exe = str(data.get("exe") or "").strip()
+            if exe and Path(exe).is_file():
+                return exe
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_EXE
+
+
+def _ok(**payload) -> dict:
+    return {"ok": True, **payload}
+
+
+def _fail(message: str, **extra) -> dict:
+    return {"ok": False, "error": message, **extra}
+
+
+def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
+         stdin_text: str | None = None) -> dict:
+    exe = _exe(root)
+    if not Path(exe).is_file():
+        return _fail(f"找不到 lceda-pro: {exe}。请在 .cortexia/eda.json 里配置 exe 路径")
+    timeout_s = max(1.0, min(timeout_ms / 1000.0, MAX_TIMEOUT_MS / 1000.0) + 15.0)
+    try:
+        proc = subprocess.run(
+            [exe, *args],
+            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
+            capture_output=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return _fail(f"lceda-pro 命令超时（{timeout_ms} ms）")
+    except OSError as exc:
+        return _fail(f"无法启动 lceda-pro: {exc}")
+
+    raw = proc.stdout.decode("utf-8", "replace").strip()
+    envelope = None
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                envelope = json.loads(line)
+                break
+            except ValueError:
+                continue
+    if envelope is None:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        return _fail(f"lceda-pro 返回非 JSON（exit {proc.returncode}）: {(raw or err)[:500]}")
+
+    if not envelope.get("ok"):
+        error = envelope.get("error") or {}
+        return _fail(
+            str(error.get("message") or "lceda-pro 返回失败"),
+            code=error.get("code"),
+            cause=error.get("cause"),
+        )
+    result = _ok(value=envelope.get("value"))
+    if envelope.get("logs"):
+        result["logs"] = envelope["logs"]
+    if envelope.get("durationMs") is not None:
+        result["duration_ms"] = envelope["durationMs"]
+    return result
+
+
+def _sessions(root: Path) -> list[dict]:
+    res = _run(root, ["session", "list"])
+    if not res.get("ok"):
+        return []
+    value = res.get("value")
+    return value if isinstance(value, list) else []
+
+
+def _prefer_visible(root: Path, args: dict) -> tuple[str, str | None]:
+    """文档层（画布读/排版/DRC）需要可见窗口：headless 会话 openDocument 后
+    ready 永远是 false。优先返回可见会话；显式指到 headless 时，若有标题相同的
+    可见会话就自动改用它。"""
+    sid = str(args.get("session_id") or "").strip()
+    alive = [s for s in _sessions(root) if s.get("status") == "alive"]
+    visible = [s for s in alive if not s.get("headless")]
+    if sid:
+        info = next((s for s in alive if s.get("sessionId") == sid), None)
+        if info and not info.get("headless"):
+            return sid, None
+        if info:
+            same = [s for s in visible if s.get("title") == info.get("title")]
+            if len(same) == 1:
+                return str(same[0]["sessionId"]), None
+        if len(visible) == 1:
+            return str(visible[0]["sessionId"]), None
+    pool = visible or alive
+    if not pool:
+        return "", "没有打开的编辑器会话，先调 eda_open 打开一个（文档层操作要用非 headless 会话）"
+    if len(pool) > 1:
+        names = ", ".join(
+            f"{s.get('sessionId')}({'visible' if not s.get('headless') else 'headless'})"
+            for s in pool)
+        return "", f"有多个可见会话，请显式传 session_id：{names}"
+    return str(pool[0].get("sessionId")), None
+
+
+def _any_session(root: Path, args: dict) -> tuple[str, str | None]:
+    """库检索/路径这类不依赖工程的操作用：优先有工程路径的活着会话。"""
+    sid = str(args.get("session_id") or "").strip()
+    if sid:
+        return sid, None
+    alive = [s for s in _sessions(root) if s.get("status") == "alive"]
+    if not alive:
+        return "", "没有打开的编辑器会话，先调 eda_open 打开一个（headless 即可）"
+    with_path = [s for s in alive if s.get("path")]
+    return str((with_path or alive)[0].get("sessionId")), None
+
+
+def _invoke_code(root: Path, sid: str, code: str, invoke_args: dict | None = None,
+                 timeout_ms: int = DEFAULT_TIMEOUT_MS) -> dict:
+    """在会话里跑一段异步函数体源码（走 stdin，绕开 Windows 32KB 命令行限制）。"""
+    timeout_ms = max(1000, min(int(timeout_ms), MAX_TIMEOUT_MS))
+    cmd = ["invoke", "--session", sid, "--timeout", str(timeout_ms), "--code-file", "-"]
+    if invoke_args is not None:
+        cmd += ["--args", json.dumps(invoke_args, ensure_ascii=False)]
+    return _run(root, cmd, timeout_ms=timeout_ms, stdin_text=code)
+
+
+_PCB_ACTIVATE_JS = r"""
+const info = await eda.dmt_Project.getCurrentProjectInfo();
+if (!info) throw new Error('当前没有打开的工程');
+const b = (info.data || []).find(x => x.pcb);
+if (!b || !b.pcb) throw new Error('工程里没有 PCB');
+const tab = await eda.dmt_EditorControl.openDocument(b.pcb.uuid);
+await eda.dmt_EditorControl.waitForDocumentReady(tab, 30000);
+try { await eda.dmt_EditorControl.activateDocument(tab); } catch (e) {}
+return { pcb: b.pcb.name, uuid: b.pcb.uuid };
+"""
+
+
+def _ensure_pcb_active(root: Path, sid: str) -> dict:
+    """PCB 画布类接口只作用在激活文档上；不先激活会返回内部 null 错误。"""
+    return _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 60000)
+
+
+def execute(tool_name: str, args: dict, ctx) -> dict:
+    root = _root(ctx)
+    try:
+        if tool_name == "eda_status":
+            doctor = _run(root, ["doctor"])
+            mode = _run(root, ["mode", "query"])
+            sessions = _sessions(root)
+            alive = [s for s in sessions if s.get("status") == "alive"]
+            return _ok(
+                connected=bool(doctor.get("ok") and (doctor.get("value") or {}).get("connected")),
+                doctor=doctor.get("value") if doctor.get("ok") else doctor.get("error"),
+                mode=(mode.get("value") or {}).get("mode") if mode.get("ok") else None,
+                sessions=alive,
+                alive_count=len(alive),
+            )
+
+        if tool_name == "eda_sessions":
+            sessions = _sessions(root)
+            alive = [s for s in sessions if s.get("status") == "alive"]
+            return _ok(sessions=alive, total=len(sessions))
+
+        if tool_name == "eda_open":
+            path = str(args.get("path") or "").strip()
+            headless = args.get("headless", True)
+            cmd = ["open"]
+            if path:
+                p = Path(path)
+                # 允许直接给工程目录：自动找目录下的 .eprj3 / .eprj2 / .eprj
+                if p.is_dir():
+                    for suffix in (".eprj3", ".eprj2", ".eprj"):
+                        hits = sorted(p.glob(f"*{suffix}"))
+                        if hits:
+                            p = hits[0]
+                            break
+                if not p.is_file():
+                    return _fail(f"项目文件不存在: {path}（可给 .eprj3 文件或工程目录）")
+                cmd += ["--path", str(p)]
+            cmd += ["--headless", "true" if headless else "false"]
+            return _run(root, cmd)
+
+        if tool_name == "eda_close":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            for s in _sessions(root):
+                if s.get("sessionId") == sid and s.get("origin") == "user":
+                    return _fail("拒绝关闭用户手动打开的会话（origin=user），请让用户自己关闭")
+            return _run(root, ["session", "close", "--session", sid, "--destroy"])
+
+        if tool_name == "eda_invoke":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            code = args.get("code")
+            code_file = args.get("code_file")
+            if not code and not code_file:
+                return _fail("code 和 code_file 至少给一个")
+            timeout_ms = int(args.get("timeout_ms") or DEFAULT_TIMEOUT_MS)
+            timeout_ms = max(1000, min(timeout_ms, MAX_TIMEOUT_MS))
+            cmd = ["invoke", "--session", sid, "--timeout", str(timeout_ms)]
+            ext_uuid = str(args.get("ext_uuid") or "").strip()
+            if ext_uuid:
+                cmd += ["--ext-uuid", ext_uuid]
+            fn_name = str(args.get("fn") or "").strip()
+            if fn_name:
+                cmd += ["--fn", fn_name]
+            stdin_text = None
+            if code_file:
+                path = Path(str(code_file))
+                if not path.is_file():
+                    return _fail(f"code_file 不存在: {code_file}")
+                cmd += ["--code-file", str(path)]
+            else:
+                # 走 stdin 绕开 Windows 32KB 命令行长度限制
+                cmd += ["--code-file", "-"]
+                stdin_text = str(code)
+            if args.get("args") is not None:
+                cmd += ["--args", json.dumps(args["args"], ensure_ascii=False)]
+            return _run(root, cmd, timeout_ms=timeout_ms, stdin_text=stdin_text)
+
+        if tool_name == "eda_doc_api":
+            cmd = ["doc", "api"]
+            if args.get("search"):
+                cmd += ["--search", str(args["search"])]
+            else:
+                if args.get("class_name"):
+                    cmd += ["--class-name", str(args["class_name"])]
+                if args.get("method_name"):
+                    cmd += ["--method-name", str(args["method_name"])]
+            return _run(root, cmd)
+
+        if tool_name == "eda_doc_format":
+            cmd = ["doc", "format"]
+            if args.get("search"):
+                cmd += ["--search", str(args["search"])]
+            elif args.get("class_name"):
+                cmd += ["--class-name", str(args["class_name"])]
+            return _run(root, cmd)
+
+        if tool_name == "eda_validate":
+            file = str(args.get("file") or "").strip()
+            if not file:
+                return _fail("缺少 file")
+            if not Path(file).is_file():
+                return _fail(f"文件不存在: {file}")
+            cmd = ["format", "validate", "--file", file]
+            if args.get("lenient"):
+                cmd += ["--lenient", "true"]
+            if args.get("no_schema"):
+                cmd += ["--no-schema", "true"]
+            if args.get("max_problems"):
+                cmd += ["--max-problems", str(int(args["max_problems"]))]
+            if args.get("fail_on_problem"):
+                cmd += ["--fail-on-problem"]
+            return _run(root, cmd)
+
+        if tool_name == "eda_functions":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            return _run(root, ["functions", "--session", sid])
+
+        if tool_name == "eda_mode":
+            target = str(args.get("target") or "").strip()
+            if not target:
+                return _run(root, ["mode", "query"])
+            if target not in ("offline", "half_offline"):
+                return _fail("target 只支持 offline / half_offline")
+            return _run(root, ["mode", "switch", "--target", target])
+
+        if tool_name == "sch_read":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            data = sch_layout.read_schematic(sid, args.get("schematic"), args.get("page"))
+            comps = data.get("components") or []
+            labels = data.get("labels") or []
+            wires = data.get("wires") or []
+            flags = data.get("flags") or []
+            return _ok(
+                session=sid,
+                target=data.get("target"),
+                components=[
+                    {"designator": c.get("designator"), "name": c.get("name"),
+                     "x": c.get("x"), "y": c.get("y"), "bbox": c.get("bbox"),
+                     "pins": [{"number": p.get("number"), "name": p.get("name"),
+                               "x": p.get("x"), "y": p.get("y")}
+                              for p in (c.get("pins") or [])]}
+                    for c in comps
+                ],
+                labels=[{"id": l.get("id"), "net": l.get("net"), "x": l.get("x"), "y": l.get("y")}
+                        for l in labels],
+                net_flags=[{"id": f.get("id"), "net": f.get("net"), "x": f.get("x"), "y": f.get("y")}
+                           for f in flags],
+                texts=[{"id": t.get("id"), "text": t.get("text"), "x": t.get("x"), "y": t.get("y")}
+                       for t in (data.get("texts") or [])],
+                wires=[{"id": w.get("id"), "net": w.get("net"), "line": w.get("line")} for w in wires],
+                wires_count=len(wires),
+            )
+
+        if tool_name == "sch_layout":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            groups = args.get("groups") or None
+            result = sch_layout.layout_schematic(
+                sid, groups=groups,
+                schematic=args.get("schematic"), page=args.get("page"),
+                apply=bool(args.get("apply", True)),
+                draw_frames=bool(args.get("draw_frames", True)),
+                sheet_width=args.get("sheet_width"), zone_width=args.get("zone_width"),
+                page_size=args.get("page_size"),
+                clean_orphans=bool(args.get("clean_orphans", True)),
+                verify=bool(args.get("verify", True)),
+            )
+            return result if isinstance(result, dict) else _fail("布局返回格式异常")
+
+        if tool_name == "sch_audit":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            return _ok(**sch_layout.audit_schematic(
+                sid, schematic=args.get("schematic"), page=args.get("page")))
+
+        if tool_name == "pcb_review":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            sys.path.insert(0, str(_root(ctx)))
+            import cortexia_pcb_router as pcb
+            return _ok(**pcb.review_board(
+                sid, stage=str(args.get("stage") or "during"),
+                query=str(args.get("query") or "")))
+
+        if tool_name == "pcb_audit":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            sys.path.insert(0, str(_root(ctx)))
+            import cortexia_pcb_router as pcb
+            return _ok(**pcb.audit_board(sid, max_distance=float(args.get("max_distance") or 350)))
+
+        if tool_name == "pcb_place":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            sys.path.insert(0, str(_root(ctx)))
+            import cortexia_pcb_router as pcb
+            opts = {k: args[k] for k in ("margin", "max_radius", "apply") if args.get(k) is not None}
+            return _ok(**pcb.resolve_overlaps(sid, **opts))
+
+        if tool_name == "pcb_ca_place":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            sys.path.insert(0, str(_root(ctx)))
+            import cortexia_pcb_router as pcb
+            opts = {k: args[k] for k in ("grid_step", "iterations", "stride", "apply") if args.get(k) is not None}
+            return _ok(**pcb.ca_place(sid, **opts))
+
+        if tool_name == "pcb_layout":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            sys.path.insert(0, str(_root(ctx)))
+            import cortexia_pcb_router as pcb
+            return _ok(**pcb.layout_map(sid))
+
+        if tool_name == "pcb_move":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            sys.path.insert(0, str(_root(ctx)))
+            import cortexia_pcb_router as pcb
+            return _ok(**pcb.move_components(sid, args.get("moves") or []))
+
+        if tool_name == "pcb_route":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            sys.path.insert(0, str(_root(ctx)))
+            import cortexia_pcb_router as pcb
+            keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance", "clear_existing", "chunk")
+            opts = {k: args[k] for k in keys if args.get(k) is not None}
+            return _ok(**pcb.route_board(sid, **opts))
+
+        if tool_name == "eda_search":
+            query = str(args.get("query") or "").strip()
+            if not query:
+                return _fail("缺少 query")
+            sid, err = _any_session(root, args)
+            if err:
+                return _fail(err)
+            code = r"""
+const a = __CLI__.args || {};
+const q = String(a.query || '');
+const limit = Math.max(1, Math.min(50, Number(a.limit) || 10));
+const sysLib = await eda.lib_LibrariesList.getSystemLibraryUuid();
+const items = (await eda.lib_Device.search(q)) || [];
+const picked = items.slice(0, limit).map(function (it) {
+  return {
+    name: it.name,
+    uuid: it.uuid,
+    libraryUuid: it.libraryUuid,
+    lcsc: it.supplierId,
+    footprint: it.footprintName || it.footprint || null,
+    description: it.description || it.comment || null
+  };
+});
+return { query: q, systemLibrary: sysLib, total: items.length, items: picked };
+"""
+            return _invoke_code(
+                root, sid, code,
+                {"query": query, "limit": int(args.get("limit") or 10)},
+                int(args.get("timeout_ms") or DEFAULT_TIMEOUT_MS))
+
+        if tool_name == "eda_paths":
+            sid, err = _any_session(root, args)
+            if err:
+                return _fail(err)
+            code = r"""
+const out = { halfOffline: await eda.sys_Environment.isHalfOfflineMode() };
+async function safe(key, fn) {
+  try { out[key] = await fn(); } catch (e) { out[key] = null; out[key + 'Error'] = String((e && e.message) || e); }
+}
+await safe('projects', () => eda.sys_FileSystem.getProjectsPaths());
+await safe('eda', () => eda.sys_FileSystem.getEdaPath());
+await safe('libraries', () => eda.sys_FileSystem.getLibrariesPaths());
+return out;
+"""
+            return _invoke_code(root, sid, code, None)
+
+        if tool_name == "eda_documents":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            code = r"""
+const info = await eda.dmt_Project.getCurrentProjectInfo();
+if (!info) throw new Error('当前没有打开的工程');
+const schematics = [], pcbs = [];
+for (const b of (info.data || [])) {
+  if (b.schematic && b.schematic.page) {
+    for (const p of b.schematic.page) {
+      schematics.push({ schematic: b.schematic.name, page: p.name, uuid: p.uuid });
+    }
+  }
+  if (b.pcb) pcbs.push({ pcb: b.pcb.name, uuid: b.pcb.uuid });
+}
+return {
+  project: info.uuid,
+  name: info.name || (info.data && info.data[0] && info.data[0].name) || null,
+  schematics: schematics,
+  pcbs: pcbs
+};
+"""
+            return _invoke_code(root, sid, code, None)
+
+        if tool_name == "eda_open_document":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            wait_ms = max(1000, int(args.get("timeout_ms") or 60000))
+            payload = {
+                "uuid": str(args.get("uuid") or "").strip(),
+                "schematic": args.get("schematic"),
+                "page": args.get("page"),
+                "pcb": args.get("pcb"),
+                "timeout_ms": wait_ms,
+            }
+            code = r"""
+const a = __CLI__.args || {};
+const info = await eda.dmt_Project.getCurrentProjectInfo();
+if (!info) throw new Error('当前没有打开的工程');
+let target = a.uuid || '';
+if (!target) {
+  for (const b of (info.data || [])) {
+    if (a.pcb && b.pcb && b.pcb.name === a.pcb) target = b.pcb.uuid;
+    if (b.schematic && b.schematic.page) {
+      for (const p of b.schematic.page) {
+        const okSch = !a.schematic || b.schematic.name === a.schematic;
+        if (a.page && okSch && p.name === a.page) target = p.uuid;
+      }
+    }
+  }
+}
+if (!target) throw new Error('找不到目标文档，先用 eda_documents 列出 uuid');
+const tabId = await eda.dmt_EditorControl.openDocument(target);
+if (!tabId) throw new Error('openDocument 返回空 tabId，文档可能无法打开');
+const ready = await eda.dmt_EditorControl.waitForDocumentReady(tabId, Number(a.timeout_ms) || 60000);
+return { uuid: target, tabId: tabId, ready: !!ready };
+"""
+            # 内层等待比 CLI 超时短 10s，先返回 ready 状态而不是被 CLI 判超时
+            result = _invoke_code(root, sid, code, payload, wait_ms + 10000)
+            value = result.get("value") if isinstance(result, dict) else None
+            if isinstance(value, dict) and value.get("ready") is False:
+                value["session"] = sid
+                value["hint"] = ("文档未就绪。headless 会话 openDocument 后 ready 恒为 false，"
+                                 "文件层操作请改用可见会话：eda_open(headless=false) 或用户已开的窗口。")
+            return result
+
+        if tool_name in (
+            "sch_place_components", "sch_add_net_labels",
+            "sch_add_wires", "sch_connect_pins",
+            "sch_update_components", "sch_replace_components",
+            "sch_remove_primitives", "sch_add_texts", "sch_remove_pin_wires",
+        ):
+            api_name, list_key = {
+                "sch_place_components": ("placeComponents", "parts"),
+                "sch_add_net_labels": ("addNetLabels", "labels"),
+                "sch_add_wires": ("addWires", "wires"),
+                "sch_connect_pins": ("connectPins", "connections"),
+                "sch_update_components": ("updateComponents", "updates"),
+                "sch_replace_components": ("replaceComponents", "replacements"),
+                "sch_remove_primitives": ("removePrimitives", "items"),
+                "sch_add_texts": ("addTexts", "texts"),
+                "sch_remove_pin_wires": ("removePinWires", "items"),
+            }[tool_name]
+            items = args.get(list_key)
+            if not isinstance(items, list) or not items:
+                return _fail(f"缺少非空的 {list_key}")
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            payload = {list_key: items}
+            for key in ("projectId", "schematicName", "pageName"):
+                if args.get(key):
+                    payload[key] = args[key]
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 180000), MAX_TIMEOUT_MS))
+            code = f"return await external.cortexia.{api_name}(__CLI__.args);"
+            result = _invoke_code(root, sid, code, payload, timeout_ms)
+            if isinstance(result, dict) and result.get("ok") is False:
+                if "未注册" in str(result.get("error") or ""):
+                    result["hint"] = (
+                        "Cortexia EDA Bridge 扩展未加载或是旧版本：在 EDA「高级→扩展管理器」导入 "
+                        "eda-extension/build/dist 下的最新 .eext，重启 EDA 后再试。")
+            return result
+
+        if tool_name in (
+            "pcb_state", "pcb_add_components", "pcb_add_tracks", "pcb_add_vias",
+            "pcb_set_outline", "pcb_set_copper_layers", "pcb_check_drc",
+            "pcb_export", "pcb_sync_schematic",
+        ):
+            spec = {
+                "pcb_state": ("pcbState", None),
+                "pcb_add_components": ("pcbAddComponents", "components"),
+                "pcb_add_tracks": ("pcbAddTracks", "tracks"),
+                "pcb_add_vias": ("pcbAddVias", "vias"),
+                "pcb_set_outline": ("pcbSetBoardOutline", ("rect", "outline")),
+                "pcb_set_copper_layers": ("pcbSetCopperLayers", "count"),
+                "pcb_check_drc": ("pcbCheckDrc", None),
+                "pcb_export": ("pcbExport", "dir"),
+                "pcb_sync_schematic": ("pcbSyncSchematic", None),
+            }[tool_name]
+            api_name, required = spec
+            if required:
+                keys = required if isinstance(required, tuple) else (required,)
+                if not any(args.get(k) for k in keys):
+                    return _fail("缺少 " + " 或 ".join(keys))
+                for k in keys:
+                    v = args.get(k)
+                    if isinstance(v, list) and not v:
+                        return _fail(f"缺少非空的 {k}")
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            payload = {k: v for k, v in args.items()
+                       if k not in ("session_id", "timeout_ms")}
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 180000), MAX_TIMEOUT_MS))
+            code = f"return await external.cortexia.{api_name}(__CLI__.args);"
+            result = _invoke_code(root, sid, code, payload, timeout_ms)
+            if isinstance(result, dict) and result.get("ok") is False:
+                if "未注册" in str(result.get("error") or ""):
+                    result["hint"] = (
+                        "Cortexia EDA Bridge 扩展未加载或是旧版本：在 EDA「高级→扩展管理器」导入 "
+                        "eda-extension/build/dist 下的最新 .eext（PCB 批次需要 0.3.0+），重启 EDA 后再试。")
+            return result
+
+        if tool_name == "eda_ext_call":
+            ns = str(args.get("namespace") or "").strip()
+            api = str(args.get("api") or "").strip()
+            if not ns or not api:
+                return _fail("缺少 namespace 或 api")
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            code = ("const a = __CLI__.args; "
+                    "return await external[a.namespace][a.api](a.args || {});")
+            payload = {"namespace": ns, "api": api, "args": args.get("args") or {}}
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
+            return _invoke_code(root, sid, code, payload, timeout_ms)
+
+        return _fail(f"未知工具: {tool_name}")
+    except Exception as exc:  # noqa: BLE001
+        return _fail(f"{type(exc).__name__}: {exc}")

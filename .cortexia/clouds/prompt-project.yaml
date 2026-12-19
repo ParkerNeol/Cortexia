@@ -1,0 +1,7 @@
+id: prompt-project
+name: 项目上下文
+ring: outer
+trigger: session
+session_key: has_project
+links: []
+content: ""

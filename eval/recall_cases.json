@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "description": "召回评测基准：每条是一句真实的用户说法 + 应该被捞回来的链尾标题片段。type=direct 靠词面就能命中，type=context 需要语境补全（hub/语义），用来衡量补全机制是否真的起效。",
+  "cases": [
+    {
+      "id": "diet-to-supplement",
+      "query": "我每天吃两拳深绿色蔬菜、一拳鸡胸肉、一拳半紫米饭，晚上还吃个蒸鸡腿",
+      "type": "context",
+      "expect": ["学生党补剂选购", "健身补剂与营养"],
+      "note": "问减脂餐，但用户在补鱼油和牛奶；词面零重叠，必须靠语境补全"
+    },
+    {
+      "id": "supplement-direct",
+      "query": "我每天补鱼油和喝牛奶，脂肪还够吗",
+      "type": "direct",
+      "expect": ["学生党补剂选购", "健身补剂与营养"],
+      "note": "直接提到鱼油/牛奶，词面应命中"
+    },
+    {
+      "id": "ex-girlfriend",
+      "query": "晚上又想起前女友了，有点难受",
+      "type": "context",
+      "expect": ["前女友情感复盘", "情感复盘与心理重建", "情感困扰与周日情绪管理"],
+      "note": "口语线索，链首是情绪/复盘类词"
+    },
+    {
+      "id": "face-edema",
+      "query": "脸总是浮肿，早上起来下颌线不清楚",
+      "type": "context",
+      "expect": ["男性面部审美与形象管理", "面部护肤与A醇使用"],
+      "note": "浮肿/下颌线，应该牵出面部管理与护肤"
+    },
+    {
+      "id": "cleanser",
+      "query": "皮肤干，洁面乳选哪个",
+      "type": "direct",
+      "expect": ["洁面乳选购与屏障修护", "面部护肤与A醇使用"],
+      "note": "词面直接命中"
+    },
+    {
+      "id": "dorm-humidity",
+      "query": "宿舍太干，嗓子不舒服",
+      "type": "direct",
+      "expect": ["宿舍环境与健康管理", "宿舍加湿器物理改装"],
+      "note": "宿舍/干/嗓子"
+    },
+    {
+      "id": "cet6-listening",
+      "query": "六级听力怎么练",
+      "type": "direct",
+      "expect": ["六级英语备考与英语能力习得", "英语学习与六级冲刺"],
+      "note": "六级/听力"
+    },
+    {
+      "id": "protein-powder",
+      "query": "蛋白粉买哪个牌子安全",
+      "type": "direct",
+      "expect": ["蛋白粉选购", "蛋白粉选购与安全下车"],
+      "note": "蛋白粉/安全"
+    },
+    {
+      "id": "cortexia-chain",
+      "query": "Cortexia 的链图召回是怎么实现的",
+      "type": "context",
+      "expect": ["Cortexia 智能体项目开发", "链图概念说明", "Cortexia/无疆 AI 智能体技术架构"],
+      "note": "链图/召回，可能落在架构或概念说明"
+    },
+    {
+      "id": "orthodontics",
+      "query": "牙齿正畸舌侧和隐形哪个好",
+      "type": "context",
+      "expect": ["颜值提升与正畸规划咨询", "口腔护理与牙线工具选择"],
+      "note": "正畸方案对比"
+    },
+    {
+      "id": "brain-fog",
+      "query": "最近脑雾，注意力集中不了",
+      "type": "direct",
+      "expect": ["脑雾的机制与处置", "精神内守与自我专注"],
+      "note": "脑雾/注意力"
+    },
+    {
+      "id": "smart-home",
+      "query": "想搞个智能家居，ESP32 和 MQTT",
+      "type": "direct",
+      "expect": ["基于 MQTT 和 ESP32 的智能家居方案", "智能家居控制系统", "无疆（Cortexia）智能体与智能家居系统"],
+      "note": "ESP32/MQTT/智能家居"
+    }
+  ]
+}

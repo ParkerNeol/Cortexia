@@ -1,0 +1,7 @@
+id: prompt-behavior
+name: 行为规则
+ring: inner
+trigger: session
+session_key: has_behavior
+links: []
+content: ""

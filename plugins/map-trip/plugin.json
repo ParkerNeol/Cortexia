@@ -1,0 +1,70 @@
+{
+  "name": "map-trip",
+  "version": "0.1.0",
+  "description": "一日游地图：把行程渲染成自包含 index.html（内嵌底图 + 圆点 + 折线 + 侧栏）",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "trip_plan_seed",
+      "description": "按主题批量搜索城市 POI，返回候选点（名称、经纬度、类型、地址、营业时间）。用于行程规划第一步取候选。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "city": {"type": "string", "description": "城市名，如 天津"},
+          "themes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "主题关键词列表，如 [古文化街, 五大道, 意式风情区, 瓷房子, 天津之眼]"
+          },
+          "limit": {"type": "integer", "description": "每个主题取前几个，默认 3"}
+        },
+        "required": ["city", "themes"]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "trip_route_legs",
+      "description": "按顺序算相邻点之间的路线：时长、距离、折线坐标。mode 支持 walk/drive/transit。返回的 legs 可直接拼进 trip.legs。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "points": {
+            "type": "array",
+            "description": "有序的点列表，每项 {lng,lat} 或 [lng,lat]",
+            "items": {"type": "object", "properties": {
+              "lng": {"type": "number"}, "lat": {"type": "number"}}}
+          },
+          "mode": {"type": "string", "enum": ["walk", "drive", "transit"], "description": "交通方式，默认 walk"},
+          "city": {"type": "string", "description": "城市名，transit 模式必填"}
+        },
+        "required": ["points"]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "trip_render_map",
+      "description": "把行程渲染成单文件 index.html：内嵌静态底图、圆点、编号、路线折线与侧栏时间轴。返回文件路径。没有高德 Key 时用占位底图，圆点与折线照常画。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "trip": {
+            "type": "object",
+            "description": "行程数据，含 meta/spots/legs/tips 四段。meta 需含 title、bounds{minLng,maxLng,minLat,maxLat}；spots 每项含 id/name/lng/lat，可选 arrive/stay/kind/note；legs 每项含 from/to，可选 mode/minutes/polyline[[lng,lat],...]；tips 为字符串列表。"
+          },
+          "engine": {
+            "type": "string",
+            "enum": ["static"],
+            "description": "渲染引擎，当前只支持 static（离线自包含）。默认 static。"
+          },
+          "out_dir": {
+            "type": "string",
+            "description": "可选，输出目录（相对工作区）。默认 workspace/trips/<date>/"
+          }
+        },
+        "required": ["trip"]
+      },
+      "risk": "normal"
+    }
+  ]
+}
