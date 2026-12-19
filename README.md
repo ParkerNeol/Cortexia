@@ -157,9 +157,9 @@ workspace/             # 工作区（工具可读写范围）
 
 ### 可选功能配置
 
-**Embedding（语义召回）**
+**Embedding（语义召回预筛）**
 
-在 `.cortexia/config.json` 的 `embeddings` 中配置：
+语义召回本身走 LLM 配置里的 fast 档模型（在 `config.json` 的 `llm_backends` 里配置，支持多模态模型）。embedding 只是可选的预筛层，把链尾目录从全量缩到 top-K 再交给 LLM 挑选：
 
 ```json
 {
@@ -172,7 +172,7 @@ workspace/             # 工作区（工具可读写范围）
 }
 ```
 
-支持 `ollama`（本地）和 `xunfei`（讯飞云端）。不配置时语义召回退回关键词快路径。
+支持 `ollama`（本地）和 `xunfei`（讯飞云端）。不配置时退回全量目录交给 LLM，功能不降级。
 
 **高德地图（行程规划）**
 
