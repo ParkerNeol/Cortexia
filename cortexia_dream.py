@@ -369,8 +369,17 @@ def _render_report(plan: dict, facts: list[dict], applied: list[dict],
 
 def _default_call(system: str, user: str) -> str:
     try:
+        import cortexia_llm_ops as llm_ops
+
+        if llm_ops.enabled():
+            text = llm_ops.call_operation("dream.consolidate", system, user)
+            if text:
+                return text
+    except Exception:
+        pass
+    try:
         from cortexia_session_extract import _call_llm
-        return _call_llm(system, user, tier="capable")
+        return _call_llm(system, user)
     except Exception:
         return ""
 

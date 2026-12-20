@@ -216,6 +216,21 @@ def _stock_items(ctx, items) -> tuple[list | None, dict | None]:
     return resolved, None
 
 
+def _lcsc_error(status: int, data) -> str:
+    if isinstance(data, dict):
+        msg = data.get("message") or data.get("msg") or data.get("error")
+        if msg:
+            return f"HTTP {status}: {msg}"
+    return f"HTTP {status}"
+
+
+def _codes(args: dict) -> list[str]:
+    raw = args.get("codes") or args.get("product_codes") or args.get("product_code") or []
+    if isinstance(raw, str):
+        raw = [raw]
+    return [str(c).strip() for c in raw if str(c).strip()]
+
+
 def execute(tool_name: str, args: dict, ctx) -> dict:
     args = args or {}
     try:
@@ -338,6 +353,126 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if status != 200:
                 return _fail(data.get("message") or f"HTTP {status}")
             return _ok(stats=data.get("stats"))
+
+        if tool_name == "ch_lcsc_search":
+            keyword = str(args.get("query") or args.get("keyword") or "").strip()
+            if not keyword:
+                return _fail("缺少 query")
+            payload = {"keyword": keyword}
+            for key in ("currPage", "pageSize"):
+                if args.get(key) is not None:
+                    payload[key] = int(args[key])
+            status, data = _call(ctx, "POST", "/api/lcsc/product/search", payload)
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_detail":
+            if not args.get("product_id"):
+                return _fail("缺少 product_id")
+            status, data = _call(ctx, "POST", "/api/lcsc/product/basic", {"productId": args["product_id"]})
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_price":
+            codes = _codes(args)
+            if not codes:
+                return _fail("缺少 codes（立创料号列表，如 C8728）")
+            status, data = _call(ctx, "POST", "/api/lcsc/price", {"productCodeList": codes})
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_stock":
+            codes = _codes(args)
+            if not codes:
+                return _fail("缺少 codes（立创料号列表，如 C8728）")
+            status, data = _call(ctx, "POST", "/api/lcsc/stock", {"productCodeList": codes})
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_bom_search":
+            querys = args.get("querys") or args.get("queries") or []
+            if isinstance(querys, str):
+                querys = [querys]
+            querys = [str(q).strip() for q in querys if str(q).strip()]
+            if not querys:
+                return _fail("缺少 querys（型号列表）")
+            status, data = _call(ctx, "POST", "/api/lcsc/bom/search", {"querys": querys})
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_bom_submit":
+            payload = {}
+            if args.get("file_path"):
+                payload["file_path"] = args["file_path"]
+            elif args.get("base64"):
+                payload["base64"] = args["base64"]
+            else:
+                return _fail("缺少 file_path 或 base64")
+            if args.get("file_name"):
+                payload["file_name"] = args["file_name"]
+            if args.get("meta"):
+                payload["meta"] = args["meta"]
+            status, data = _call(ctx, "POST", "/api/lcsc/bom/submit", payload, timeout=120.0)
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_bom_result":
+            if not args.get("bom_uuid"):
+                return _fail("缺少 bom_uuid")
+            status, data = _call(ctx, "POST", "/api/lcsc/bom/result", {"bomUuid": args["bom_uuid"]})
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_enquiry":
+            action = str(args.get("action") or "create").lower()
+            if action == "create":
+                payload = {}
+                for key in ("productId", "productCode", "expectNumber", "expectPrice"):
+                    if args.get(key) is not None:
+                        payload[key] = args[key]
+                if not payload.get("productId") and not payload.get("productCode"):
+                    return _fail("create 需要 productId 或 productCode")
+                status, data = _call(ctx, "POST", "/api/lcsc/enquiry/create", payload)
+            elif action == "info":
+                if not args.get("before_enquiry_code"):
+                    return _fail("info 需要 before_enquiry_code")
+                status, data = _call(ctx, "POST", "/api/lcsc/enquiry/info",
+                                     {"beforeEnquiryCode": args["before_enquiry_code"]})
+            elif action == "pre_order":
+                if not args.get("before_enquiry_code"):
+                    return _fail("pre_order 需要 before_enquiry_code")
+                status, data = _call(ctx, "POST", "/api/lcsc/enquiry/pre-order",
+                                     {"beforeEnquiryCode": args["before_enquiry_code"]})
+            else:
+                return _fail("action 只支持 create / info / pre_order")
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
+
+        if tool_name == "ch_lcsc_pre_order":
+            products = args.get("products") or []
+            if not isinstance(products, list) or not products:
+                return _fail("缺少 products（每项含 productCode 或 productId + purchaseNumber）")
+            cleaned = []
+            for item in products:
+                if not isinstance(item, dict):
+                    return _fail("products 每项必须是对象")
+                if not item.get("productCode") and not item.get("productId"):
+                    return _fail("products 每项需要 productCode 或 productId")
+                if not item.get("purchaseNumber"):
+                    return _fail("products 每项需要 purchaseNumber")
+                cleaned.append({k: item[k] for k in ("productId", "productCode", "purchaseNumber") if item.get(k) is not None})
+            status, data = _call(ctx, "POST", "/api/lcsc/order/pre-order", {"productList": cleaned})
+            if status != 200:
+                return _fail(_lcsc_error(status, data))
+            return _ok(data=data)
 
         if tool_name == "ch_orders":
             if args.get("order_code"):

@@ -1223,15 +1223,15 @@ export interface LlmOperation {
   label: string;
   group: string;
   description: string;
-  default_tier: string;
   recommend: LlmOpRecommend;
   recommend_text: string;
   backend: string;
   model: string;
   fallback_backend: string;
   fallback_model: string;
-  tier: string;
   latency_sensitive: boolean;
+  /** 操作对模型模态的要求：空=任意对话模型，vision=图像理解，chat=对话/推理 */
+  modality?: string;
 }
 
 export interface LlmOperationsData {
@@ -1277,7 +1277,6 @@ export function saveLlmOperations(input: {
       model?: string;
       fallback_backend?: string;
       fallback_model?: string;
-      tier?: string;
     }
   >;
 }): LlmOperationsData {
@@ -1289,7 +1288,6 @@ export function saveLlmOperations(input: {
       model?: string;
       fallback_backend?: string;
       fallback_model?: string;
-      tier?: string;
     }
   > = {};
   for (const [key, sel] of Object.entries(input.operations ?? {})) {
@@ -1299,14 +1297,12 @@ export function saveLlmOperations(input: {
       model?: string;
       fallback_backend?: string;
       fallback_model?: string;
-      tier?: string;
     } = {};
     for (const field of [
       'backend',
       'model',
       'fallback_backend',
       'fallback_model',
-      'tier',
     ] as const) {
       const value = typeof sel?.[field] === 'string' ? (sel[field] as string).trim() : '';
       if (value) entry[field] = value;
@@ -1739,6 +1735,171 @@ export async function setPluginEnabled(name: string, enabled: boolean): Promise<
   return runCli(['plugin', enabled ? 'enable' : 'disable', name], 30_000);
 }
 
+// ---------------------------------------------------------------------------
+// 外部智能体平台（设置页：WorkBuddy / CodeBuddy CLI）
+// ---------------------------------------------------------------------------
+
+export interface ExternalAgentConfig {
+  codebuddy_path: string;
+  model: string;
+  max_turns: number;
+  permission_mode: string;
+  timeout_seconds: number;
+  extra_args: string[];
+}
+
+export interface ExternalAgentPlatformView {
+  name: string;
+  title: string;
+  available: boolean;
+  enabled?: boolean;
+  adapter?: string;
+  kind?: 'cli' | 'sdk';
+  command: string;
+  headless: boolean;
+  note: string;
+}
+
+export interface ExternalAgentAdapterView {
+  id: string;
+  title: string;
+  description: string;
+  headless: boolean;
+  models: string[];
+  permissionModes: string[];
+  defaults: Partial<ExternalAgentConfig>;
+  loginHint: string;
+  note: string;
+  missingNote: string;
+}
+
+export interface ExternalAgentSdkView {
+  installed: boolean;
+  version: string;
+  package: string;
+  agentId: string;
+  enabled: boolean;
+  note: string;
+  missingNote: string;
+}
+
+export interface ExternalAgentSettings {
+  config: ExternalAgentConfig;
+  agent?: { id: string; name: string; adapter: string; enabled: boolean };
+  configPath: string;
+  resolved: {
+    executable: string;
+    source: string;
+    available: boolean;
+    version: string;
+    headless: boolean;
+  };
+  sdk?: ExternalAgentSdkView;
+  platforms: ExternalAgentPlatformView[];
+  autoAccept?: boolean;
+  specVersion?: number;
+  adapters?: ExternalAgentAdapterView[];
+  models: string[];
+  permissionModes: string[];
+  defaults: Partial<ExternalAgentConfig>;
+  loginHint: string;
+}
+
+export interface ExternalAgentTestResult {
+  ok: boolean;
+  available?: boolean;
+  version?: string;
+  loggedIn?: boolean;
+  reply?: string;
+  duration_ms?: number;
+  error?: string;
+}
+
+function parseCliJson(output: string): unknown {
+  const text = output.trim();
+  // 只取最后一行 JSON（CLI 可能在前面的日志里混入花括号）
+  for (let i = text.length - 1; i >= 0; i--) {
+    if (text[i] !== '{') continue;
+    try {
+      return JSON.parse(text.slice(i));
+    } catch {
+      continue;
+    }
+  }
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start >= 0 && end > start) return JSON.parse(text.slice(start, end + 1));
+  throw new Error('外部智能体配置输出无法解析');
+}
+
+export async function getExternalAgentSettings(): Promise<ExternalAgentSettings> {
+  const output = await runCli(['external-agent', 'show'], 30_000);
+  return parseCliJson(output) as ExternalAgentSettings;
+}
+
+export async function saveExternalAgentSettings(
+  patch: Partial<ExternalAgentConfig> | Record<string, unknown>
+): Promise<ExternalAgentSettings> {
+  const output = await runCli(
+    ['external-agent', 'save', '--json', JSON.stringify(patch ?? {})],
+    30_000
+  );
+  const parsed = parseCliJson(output) as ExternalAgentSettings & { ok?: boolean; error?: string };
+  if (parsed.ok === false) throw new Error(parsed.error || '保存失败');
+  return parsed;
+}
+
+export async function testExternalAgent(
+  patch: Partial<ExternalAgentConfig>
+): Promise<ExternalAgentTestResult> {
+  const args = ['external-agent', 'test'];
+  if (patch && Object.keys(patch).length > 0) {
+    args.push('--json', JSON.stringify(patch));
+  }
+  const output = await runCli(args, 90_000);
+  return parseCliJson(output) as ExternalAgentTestResult;
+}
+
+export interface ExternalRunSummary {
+  id: string;
+  platform: string;
+  task: string;
+  status: string;
+  started_at: string;
+  finished_at?: string;
+  steps_count?: number;
+  last_step?: { tool: string; input: string } | null;
+  session_id?: string;
+  acceptance?: { status?: string; method?: string; reason?: string };
+}
+
+export interface ExternalRunsData {
+  ok: boolean;
+  runs: ExternalRunSummary[];
+}
+
+/** 外部智能体运行记录：默认只列进行中的（工作台轮询用），sessionId 过滤本会话派发的。 */
+export async function getExternalRuns(
+  sessionId?: string,
+  activeOnly = true
+): Promise<ExternalRunsData> {
+  const args = ['external-agent', 'runs'];
+  if (activeOnly) args.push('--active');
+  if (sessionId) args.push('--session', sessionId);
+  const output = await runCli(args, 30_000);
+  const parsed = parseCliJson(output) as ExternalRunsData;
+  return {
+    ok: parsed.ok !== false,
+    runs: Array.isArray(parsed.runs) ? parsed.runs : [],
+  };
+}
+
+export async function cancelExternalRun(runId: string): Promise<{ ok: boolean; error?: string }> {
+  if (!/^ext_[\w-]{1,80}$/.test(runId)) throw new Error('非法 run_id');
+  const output = await runCli(['external-agent', 'cancel', runId], 30_000);
+  return parseCliJson(output) as { ok: boolean; error?: string };
+}
+
 function assertInside(file: string, allowedDirs: string[]): void {
   const resolved = path.resolve(file);
   const ok = allowedDirs.some(
@@ -1756,7 +1917,7 @@ export async function runExtraction(relPath: string, sessionId?: string): Promis
   if (!fs.existsSync(abs)) throw new Error('会话文件不存在');
   // 固定 session_id，提取产物和日志同名，方便历史页反查链尾
   const sid = sessionId || path.basename(abs, path.extname(abs));
-  return runCli(['session-extract', '-f', abs, '-s', sid, '--tier', 'fast'], 300_000);
+  return runCli(['session-extract', '-f', abs, '-s', sid], 300_000);
 }
 
 // ---------------------------------------------------------------------------
@@ -1882,7 +2043,7 @@ export async function importConversation(
   const abs = path.resolve(CORTEXIA_ROOT, relPath);
   assertInside(abs, [CONVERSATION_DIR]);
   if (!fs.existsSync(abs)) throw new Error('会话记录文件不存在');
-  const args = ['session-import', abs, '--tier', 'capable'];
+  const args = ['session-import', abs];
   if (sessionId) args.push('-s', sessionId);
   if (extract) args.push('--extract');
   return runCli(args, 900_000);
@@ -2636,7 +2797,7 @@ export async function runScaffold(name: string, description: string): Promise<st
   const desc = description.trim().slice(0, 2000);
   if (!desc) throw new Error('项目描述不能为空');
   return runCli(
-    ['scaffold', '-n', safeName, '-d', desc, '--create', '--tier', 'fast'],
+    ['scaffold', '-n', safeName, '-d', desc, '--create'],
     300_000
   );
 }
@@ -2691,7 +2852,7 @@ export async function finishSession(
   }
 
   const extractOutput = await runCli(
-    ['session-extract', '-f', pending, '-s', sessionId, '--tier', 'fast'],
+    ['session-extract', '-f', pending, '-s', sessionId],
     300_000
   );
   return {
@@ -2699,4 +2860,380 @@ export async function finishSession(
     extracted: true,
     pendingPath: path.relative(CORTEXIA_ROOT, pending),
   };
+}
+
+// ---------------------------------------------------------------------------
+// API 与插件配置（高德 / 企业微信 / 立创商城 / 硬件 MQTT / EDA / 学术搜索）
+// ---------------------------------------------------------------------------
+
+const CORTEXIA_DIR = path.join(CORTEXIA_ROOT, '.cortexia');
+const WECOM_FILE = path.join(CORTEXIA_DIR, 'wecom.json');
+const HARDWARE_FILE = path.join(CORTEXIA_DIR, 'hardware.json');
+const EDA_FILE = path.join(CORTEXIA_DIR, 'eda.json');
+const COMPONENT_HUB_FILE = path.join(CORTEXIA_DIR, 'component_hub.json');
+
+export interface ApiConfigStatus {
+  configured: boolean;
+  detail: string;
+}
+
+export interface AmapConfig {
+  webservice_key: string;
+  configured: boolean;
+}
+
+export interface WecomConfig {
+  bot_id: string;
+  secret: string;
+  has_secret: boolean;
+  api_base: string;
+  allowed_users: string[];
+  tool_mode: string;
+  configured: boolean;
+}
+
+export interface ComponentHubConfig {
+  port: number;
+  project_dir: string;
+  auto_start: boolean;
+  service_running: boolean;
+  lcsc_app_id: string;
+  lcsc_access_key: string;
+  lcsc_has_secret: boolean;
+  lcsc_configured: boolean;
+}
+
+export interface HardwareConfig {
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  has_password: boolean;
+  devices: { name: string; label: string; type: string }[];
+  configured: boolean;
+}
+
+export interface EdaConfig {
+  exe: string;
+  default_exe: string;
+  exists: boolean;
+}
+
+export interface AcademicConfig {
+  deepxiv_token: string;
+  has_token: boolean;
+  search_provider: string;
+}
+
+export interface ApiSettingsData {
+  amap: AmapConfig;
+  wecom: WecomConfig;
+  componentHub: ComponentHubConfig;
+  hardware: HardwareConfig;
+  eda: EdaConfig;
+  academic: AcademicConfig;
+}
+
+function backupFile(file: string, prefix: string): void {
+  try {
+    if (!fs.existsSync(file)) return;
+    const backupDir = path.join(CORTEXIA_DIR, 'backups');
+    fs.mkdirSync(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    fs.copyFileSync(file, path.join(backupDir, `${prefix}-${stamp}.json`));
+  } catch {
+    // 备份失败不阻塞保存
+  }
+}
+
+function writeJsonFile(file: string, data: unknown, backupPrefix?: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (backupPrefix) backupFile(file, backupPrefix);
+  fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+}
+
+const DEFAULT_EDA_EXE = 'D:\\software\\嘉立创EDA\\lceda-pro\\lceda-pro.exe';
+
+function componentHubBase(port: number): string {
+  return `http://127.0.0.1:${port}`;
+}
+
+async function fetchJson(url: string, init?: RequestInit, timeoutMs = 4000): Promise<{ status: number; data: unknown }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal, cache: 'no-store' });
+    const text = await res.text();
+    let data: unknown = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { raw: text };
+    }
+    return { status: res.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function getApiSettings(): Promise<ApiSettingsData> {
+  const cfg = readJson<Record<string, unknown>>(CONFIG_FILE, {});
+  const amap = (cfg.amap ?? {}) as Record<string, unknown>;
+  const amapKey = asString(amap.webservice_key);
+
+  const wecom = readJson<Record<string, unknown>>(WECOM_FILE, {});
+  const wecomSecret = asString(wecom.secret);
+  const wecomBot = asString(wecom.bot_id);
+
+  const hubCfg = readJson<Record<string, unknown>>(COMPONENT_HUB_FILE, {});
+  const hubPort = asNumber(hubCfg.port, 5000) || 5000;
+  let serviceRunning = false;
+  let lcscAppId = '';
+  let lcscAccessKey = '';
+  let lcscHasSecret = false;
+  try {
+    const health = await fetchJson(`${componentHubBase(hubPort)}/api/data/health`, undefined, 1500);
+    serviceRunning = health.status === 200;
+    if (serviceRunning) {
+      const creds = await fetchJson(`${componentHubBase(hubPort)}/api/credentials`, undefined, 2000);
+      const d = (creds.data ?? {}) as Record<string, unknown>;
+      lcscAppId = asString(d.appId);
+      lcscAccessKey = asString(d.accessKey);
+      lcscHasSecret = Boolean(d.hasSecret);
+    }
+  } catch {
+    serviceRunning = false;
+  }
+
+  const hardware = readJson<Record<string, unknown>>(HARDWARE_FILE, {});
+  const broker = (hardware.broker ?? {}) as Record<string, unknown>;
+  const devices = Array.isArray(hardware.devices)
+    ? (hardware.devices as Record<string, unknown>[]).map((d) => ({
+        name: asString(d.name),
+        label: asString(d.label),
+        type: asString(d.type, 'mqtt'),
+      }))
+    : [];
+
+  const eda = readJson<Record<string, unknown>>(EDA_FILE, {});
+  const edaExe = asString(eda.exe) || DEFAULT_EDA_EXE;
+
+  const academic = (cfg.academic ?? {}) as Record<string, unknown>;
+  const deepxivToken = asString(academic.deepxiv_token) || process.env.DEEPXIV_TOKEN || '';
+
+  return {
+    amap: {
+      webservice_key: amapKey,
+      configured: Boolean(amapKey),
+    },
+    wecom: {
+      bot_id: wecomBot,
+      secret: '',
+      has_secret: Boolean(wecomSecret),
+      api_base: asString(wecom.api_base) || 'http://127.0.0.1:8765',
+      allowed_users: Array.isArray(wecom.allowed_users)
+        ? (wecom.allowed_users as unknown[]).map((u) => String(u))
+        : [],
+      tool_mode: asString(wecom.tool_mode) || 'ask',
+      configured: Boolean(wecomBot && wecomSecret),
+    },
+    componentHub: {
+      port: hubPort,
+      project_dir: asString(hubCfg.project_dir) || 'workspace/项目/component-hub',
+      auto_start: hubCfg.auto_start === undefined ? true : Boolean(hubCfg.auto_start),
+      service_running: serviceRunning,
+      lcsc_app_id: lcscAppId,
+      lcsc_access_key: lcscAccessKey,
+      lcsc_has_secret: lcscHasSecret,
+      lcsc_configured: Boolean(lcscAppId && lcscAccessKey && lcscHasSecret),
+    },
+    hardware: {
+      host: asString(broker.host) || 'broker.emqx.io',
+      port: asNumber(broker.port, 1883) || 1883,
+      username: asString(broker.username),
+      password: '',
+      has_password: Boolean(asString(broker.password)),
+      devices,
+      configured: Boolean(asString(broker.host)),
+    },
+    eda: {
+      exe: edaExe,
+      default_exe: DEFAULT_EDA_EXE,
+      exists: fs.existsSync(edaExe),
+    },
+    academic: {
+      deepxiv_token: deepxivToken,
+      has_token: Boolean(deepxivToken),
+      search_provider: asString(cfg.search_provider) || 'duckduckgo',
+    },
+  };
+}
+
+export async function saveApiSettings(patch: Record<string, unknown>): Promise<ApiSettingsData> {
+  const cfg = readJson<Record<string, unknown>>(CONFIG_FILE, {});
+  let cfgChanged = false;
+
+  if (isRecord(patch.amap)) {
+    const key = asString(patch.amap.webservice_key).trim();
+    cfg.amap = { ...(isRecord(cfg.amap) ? cfg.amap : {}), webservice_key: key };
+    cfgChanged = true;
+  }
+
+  if (isRecord(patch.academic)) {
+    const token = asString(patch.academic.deepxiv_token).trim();
+    const provider = asString(patch.academic.search_provider).trim();
+    const currentAcademic = isRecord(cfg.academic) ? cfg.academic : {};
+    if (token || currentAcademic.deepxiv_token) {
+      cfg.academic = { ...currentAcademic, deepxiv_token: token };
+    } else if ('academic' in cfg) {
+      delete cfg.academic;
+    }
+    if (provider && provider !== 'duckduckgo') cfg.search_provider = provider;
+    else delete cfg.search_provider;
+    cfgChanged = true;
+  }
+
+  if (cfgChanged) writeJsonFile(CONFIG_FILE, cfg, 'config');
+
+  if (isRecord(patch.wecom)) {
+    const current = readJson<Record<string, unknown>>(WECOM_FILE, {});
+    const next: Record<string, unknown> = { ...current };
+    if ('bot_id' in patch.wecom) next.bot_id = asString(patch.wecom.bot_id).trim();
+    if ('secret' in patch.wecom) {
+      const secret = asString(patch.wecom.secret).trim();
+      if (secret) next.secret = secret;
+    }
+    if ('api_base' in patch.wecom) next.api_base = asString(patch.wecom.api_base).trim() || 'http://127.0.0.1:8765';
+    if ('allowed_users' in patch.wecom) {
+      const raw = patch.wecom.allowed_users;
+      next.allowed_users = Array.isArray(raw)
+        ? raw.map((u) => String(u).trim()).filter(Boolean)
+        : asString(raw).split(/[,\n，]/).map((u) => u.trim()).filter(Boolean);
+    }
+    if ('tool_mode' in patch.wecom) next.tool_mode = asString(patch.wecom.tool_mode).trim() || 'ask';
+    writeJsonFile(WECOM_FILE, next, 'wecom');
+  }
+
+  if (isRecord(patch.hardware)) {
+    const current = readJson<Record<string, unknown>>(HARDWARE_FILE, {});
+    const broker = { ...(isRecord(current.broker) ? current.broker : {}) };
+    if ('host' in patch.hardware) broker.host = asString(patch.hardware.host).trim();
+    if ('port' in patch.hardware) broker.port = asNumber(patch.hardware.port, 1883) || 1883;
+    if ('username' in patch.hardware) broker.username = asString(patch.hardware.username).trim();
+    if ('password' in patch.hardware) {
+      const password = asString(patch.hardware.password);
+      if (password) broker.password = password;
+    }
+    const next: Record<string, unknown> = { ...current, broker };
+    if (!Array.isArray(next.devices)) next.devices = [];
+    writeJsonFile(HARDWARE_FILE, next, 'hardware');
+  }
+
+  if (isRecord(patch.eda)) {
+    const exe = asString(patch.eda.exe).trim();
+    if (exe) writeJsonFile(EDA_FILE, { ...readJson<Record<string, unknown>>(EDA_FILE, {}), exe }, 'eda');
+  }
+
+  if (isRecord(patch.componentHub)) {
+    const current = readJson<Record<string, unknown>>(COMPONENT_HUB_FILE, {});
+    const next: Record<string, unknown> = { ...current };
+    if ('port' in patch.componentHub) next.port = asNumber(patch.componentHub.port, 5000) || 5000;
+    if ('project_dir' in patch.componentHub) {
+      next.project_dir = asString(patch.componentHub.project_dir).trim() || 'workspace/项目/component-hub';
+    }
+    if ('auto_start' in patch.componentHub) next.auto_start = Boolean(patch.componentHub.auto_start);
+    writeJsonFile(COMPONENT_HUB_FILE, next, 'component_hub');
+
+    if (isRecord(patch.componentHub.lcsc)) {
+      const lcsc = patch.componentHub.lcsc;
+      const payload: Record<string, string> = {};
+      for (const key of ['appId', 'accessKey', 'secretKey']) {
+        const value = asString(lcsc[key]).trim();
+        if (value) payload[key] = value;
+      }
+      if (Object.keys(payload).length > 0) {
+        const port = asNumber(next.port, 5000) || 5000;
+        const res = await fetchJson(`${componentHubBase(port)}/api/credentials`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }, 5000);
+        if (res.status !== 200) {
+          const d = (res.data ?? {}) as Record<string, unknown>;
+          throw new Error(asString(d.message) || `保存 LCSC 凭据失败: HTTP ${res.status}`);
+        }
+      }
+    }
+  }
+
+  return getApiSettings();
+}
+
+export async function testApiConnection(
+  target: string,
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; message: string; detail?: unknown }> {
+  if (target === 'amap') {
+    const key = asString(payload.webservice_key).trim();
+    if (!key) return { ok: false, message: '缺少高德 Key' };
+    try {
+      const res = await fetchJson(
+        `https://restapi.amap.com/v3/geocode/geo?address=${encodeURIComponent('北京')}&key=${encodeURIComponent(key)}`,
+        undefined,
+        8000
+      );
+      const d = (res.data ?? {}) as Record<string, unknown>;
+      if (asString(d.status) === '1') return { ok: true, message: '高德 Key 有效' };
+      return { ok: false, message: asString(d.info) || '高德 Key 无效', detail: d };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  if (target === 'componentHub') {
+    const port = asNumber(payload.port, 5000) || 5000;
+    try {
+      const health = await fetchJson(`${componentHubBase(port)}/api/data/health`, undefined, 2000);
+      if (health.status !== 200) return { ok: false, message: `component-hub 返回 HTTP ${health.status}` };
+      const creds = await fetchJson(`${componentHubBase(port)}/api/credentials`, undefined, 3000);
+      const d = (creds.data ?? {}) as Record<string, unknown>;
+      if (d.configured) return { ok: true, message: '服务在线，LCSC 凭据已配置' };
+      return { ok: true, message: '服务在线，但 LCSC 凭据未配置' };
+    } catch (error) {
+      return { ok: false, message: `component-hub 服务不可达: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  }
+
+  if (target === 'hardware') {
+    const host = asString(payload.host).trim();
+    const port = asNumber(payload.port, 1883) || 1883;
+    if (!host) return { ok: false, message: '缺少 broker 地址' };
+    const net = await import('node:net');
+    return new Promise((resolve) => {
+      const socket = net.connect({ host, port });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        resolve({ ok: false, message: `连接 ${host}:${port} 超时` });
+      }, 5000);
+      socket.once('connect', () => {
+        clearTimeout(timer);
+        socket.destroy();
+        resolve({ ok: true, message: `TCP 连接 ${host}:${port} 成功` });
+      });
+      socket.once('error', (error) => {
+        clearTimeout(timer);
+        resolve({ ok: false, message: error.message });
+      });
+    });
+  }
+
+  if (target === 'eda') {
+    const exe = asString(payload.exe).trim();
+    if (!exe) return { ok: false, message: '缺少 EDA 可执行文件路径' };
+    return fs.existsSync(exe)
+      ? { ok: true, message: '找到 lceda-pro 可执行文件' }
+      : { ok: false, message: `文件不存在: ${exe}` };
+  }
+
+  return { ok: false, message: `未知测试目标: ${target}` };
 }

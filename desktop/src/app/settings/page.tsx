@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { Settings, Server, Puzzle, FolderTree, ChevronRight } from 'lucide-react';
+import { Settings, Server, Puzzle, FolderTree, ChevronRight, Bot, KeyRound } from 'lucide-react';
 
 interface Category {
   href: string;
@@ -22,6 +22,18 @@ const CATEGORIES: Category[] = [
     title: '插件配置',
     description: '管理插件与工具，启用或禁用',
     icon: Puzzle,
+  },
+  {
+    href: '/settings/apis',
+    title: 'API 与插件配置',
+    description: '高德、企业微信、立创商城、硬件 MQTT、嘉立创 EDA、学术搜索的密钥与地址',
+    icon: KeyRound,
+  },
+  {
+    href: '/settings/agents',
+    title: '外部智能体',
+    description: '配置其他智能体的 CLI / SDK（WorkBuddy 等），让 Cortexia 派发任务并监督验收',
+    icon: Bot,
   },
   {
     href: '/settings/system',

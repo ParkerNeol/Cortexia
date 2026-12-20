@@ -30,8 +30,15 @@ import type {
   ProviderTestResult,
   ProvidersData,
 } from '@/lib/cortexia';
-import type { ProviderModel, ProviderModelApiType } from '@/lib/provider-models';
-import { modelsToLegacy, normalizeProviderModels } from '@/lib/provider-models';
+import type { ModelModality, ProviderModel, ProviderModelApiType } from '@/lib/provider-models';
+import {
+  MODEL_MODALITIES,
+  deriveModality,
+  modalityLabel,
+  modalitySupports,
+  modelsToLegacy,
+  normalizeProviderModels,
+} from '@/lib/provider-models';
 import { ensureModelApis, normalizeApis, resolveApi } from '@/lib/provider-apis';
 import { Breadcrumbs } from '@/components/Breadcrumbs';
 import { TokenUsageChart } from './usage-chart';
@@ -80,7 +87,7 @@ const LLM_PAGES = [
     label: '模型操作',
     href: '/settings/llm/operations',
     title: '模型操作',
-    subtitle: '给单个语义操作指定主模型和副模型，留空按默认层级调度',
+    subtitle: '给每个模型操作指定主模型和副模型，留空按默认模型调度',
     icon: FlaskConical,
   },
   {
@@ -147,6 +154,7 @@ interface ModelChoice {
   backend: string;
   supportsImage: boolean;
   multimodal: boolean;
+  modality: ModelModality;
   tier: 'fast' | 'capable';
 }
 
@@ -166,6 +174,10 @@ function modelChoicesFor(providers: Provider[]): ModelChoice[] {
               tier: p.tier,
               supports_image: p.supports_vision,
               multimodal: false,
+              modality: deriveModality({
+                supports_image: p.supports_vision,
+                multimodal: false,
+              }),
               type: '',
               kind: 'chat' as const,
             },
@@ -173,28 +185,38 @@ function modelChoicesFor(providers: Provider[]): ModelChoice[] {
     for (const model of models) {
       const id = model.id.trim();
       if (!id) continue;
+      const modality = deriveModality(model);
       // 向量模型不是对话模型，不进操作模型的可选列表
-      if ((model.kind ?? 'chat') === 'embedding' || model.tier === 'embedding') continue;
+      if (modality === 'embedding' || (model.kind ?? 'chat') === 'embedding' || model.tier === 'embedding') continue;
       const value = `${p.name}::${id}`;
       if (seen.has(value)) continue;
       seen.add(value);
       rows.push({
         value,
-        label: id,
+        label: `${id}（${p.name}）`,
         model: id,
         backend: p.name,
-        supportsImage: model.supports_image === true,
+        supportsImage: model.supports_image === true || modalitySupports(modality, 'vision'),
         multimodal: model.multimodal === true,
+        modality,
         tier: model.tier,
       });
     }
   }
-  const counts = new Map<string, number>();
-  for (const row of rows) counts.set(row.model, (counts.get(row.model) ?? 0) + 1);
-  for (const row of rows) {
-    if ((counts.get(row.model) ?? 0) > 1) row.label = `${row.model}（${row.backend}）`;
-  }
   return rows.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'));
+}
+
+function choiceSupportsOp(choice: ModelChoice, op: LlmOperation): boolean {
+  const requirement = op.modality || (op.key === 'vision.recognize' ? 'vision' : '');
+  return modalitySupports(choice.modality, requirement);
+}
+
+function opModalityLabel(op: LlmOperation): string {
+  const requirement = op.modality || (op.key === 'vision.recognize' ? 'vision' : '');
+  if (requirement === 'vision') return '需图像理解能力';
+  if (requirement === 'chat') return '需对话/推理模型';
+  if (requirement === 'embedding') return '需向量模型';
+  return '';
 }
 
 function modelValue(backend: string, model: string): string {
@@ -321,7 +343,7 @@ function blankProvider(existing: Provider[]): Provider {
     model: '',
     model_map: {},
     models: [
-      { id: '', tier: 'fast', supports_image: false, multimodal: false, type: '', api: apis[0].id },
+      { id: '', tier: 'fast', supports_image: false, multimodal: false, modality: 'text', type: '', api: apis[0].id },
     ],
     tier: 'fast',
     priority: existing.length + 1,
@@ -413,7 +435,7 @@ export default function LlmSettingsPage({
 
   const opsGroups = useMemo(() => [...new Set(ops.map((op) => op.group))], [ops]);
   const modelChoices = useMemo(() => modelChoicesFor(providers), [providers]);
-  const customOps = ops.filter((op) => op.backend || op.model || op.tier).length;
+  const customOps = ops.filter((op) => op.backend || op.model).length;
   const hasChanges = dirty || opsDirty;
   const enabledCount = providers.filter((p) =>
     draft && p.name === selectedName ? draft.enabled : p.enabled
@@ -640,10 +662,29 @@ export default function LlmSettingsPage({
         tier: 'fast',
         supports_image: false,
         multimodal: false,
+        modality: 'text',
         type: '',
         api: draft.apis[0]?.id ?? '',
       },
     ]);
+  }
+
+  function changeModelModality(index: number, modality: ModelModality) {
+    if (!draft) return;
+    const vision = modalitySupports(modality, 'vision');
+    const embedding = modality === 'embedding';
+    const model = draft.models[index];
+    if (!model) return;
+    updateModel(index, {
+      modality,
+      supports_image: vision,
+      multimodal: modality === 'multimodal',
+      ...(embedding
+        ? { tier: 'embedding', kind: 'embedding' }
+        : model.tier === 'embedding'
+          ? { tier: 'fast', kind: 'chat' }
+          : {}),
+    });
   }
 
   function removeModel(index: number) {
@@ -846,7 +887,6 @@ export default function LlmSettingsPage({
             model: string;
             fallback_backend: string;
             fallback_model: string;
-            tier: string;
           }
         > = {};
         for (const op of opsRef.current) {
@@ -855,7 +895,6 @@ export default function LlmSettingsPage({
             model: op.model.trim(),
             fallback_backend: op.fallback_backend.trim(),
             fallback_model: op.fallback_model.trim(),
-            tier: op.tier.trim(),
           };
         }
         const res = await fetch('/api/settings/llm-operations', {
@@ -978,11 +1017,53 @@ export default function LlmSettingsPage({
     setMessage(null);
   }
 
+  // 批量选择：把选中的模型批量应用到指定操作（主模型 / 副模型）
+  const [batchModelValue, setBatchModelValue] = useState('');
+  const [batchTarget, setBatchTarget] = useState<'primary' | 'fallback'>('primary');
+  const [batchSelected, setBatchSelected] = useState<Set<string>>(new Set());
+  const batchChoice = modelChoices.find((choice) => choice.value === batchModelValue);
+  const batchEligibleOps = ops.filter((op) => {
+    if (!batchChoice) return true;
+    return choiceSupportsOp(batchChoice, op);
+  });
+  const batchDisabledOps = ops.filter((op) => {
+    if (!batchChoice) return false;
+    return !choiceSupportsOp(batchChoice, op);
+  });
+
+  function toggleBatchOp(key: string) {
+    setBatchSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function applyBatch() {
+    if (!batchChoice || batchSelected.size === 0) return;
+    const { backend, model } = splitModelValue(batchChoice.value);
+    opsRevRef.current += 1;
+    setOps((prev) =>
+      prev.map((op) => {
+        if (!batchSelected.has(op.key)) return op;
+        if (!choiceSupportsOp(batchChoice, op)) return op;
+        if (batchTarget === 'primary') {
+          return { ...op, backend, model };
+        }
+        return { ...op, fallback_backend: backend, fallback_model: model };
+      })
+    );
+    setOpsDirty(true);
+    setSaveError(false);
+    setMessage(null);
+  }
+
   const operationsPanel = (
     <Section
       icon={<FlaskConical className="h-5 w-5" />}
       title="操作模型"
-      description="给单个语义操作指定模型，选项来自所有启用的供应商，选中后自动匹配后端；留空就按默认层级调度。标「可慢速」的操作可以分配给天翼这类响应慢的模型，标「响应敏感」的不要用慢模型。"
+      description="给每个模型操作指定主模型和副模型，选项来自所有启用的供应商，选中后自动匹配后端；留空就按默认模型调度。标「可慢速」的操作可以分配给天翼这类响应慢的模型，标「响应敏感」的不要用慢模型。带模态要求的操作只能选择符合要求的模型。"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-muted-foreground">
@@ -1006,9 +1087,111 @@ export default function LlmSettingsPage({
       </div>
 
       <p className="mb-4 rounded-lg border border-border/60 bg-background/40 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
-        这里只覆盖登记在 cortexia_llm_ops 的 {ops.length} 个语义操作（路由、分词、重排、分面、写作检查等）。
-        主回答、工具循环、三层提取、晨报/摘要等走 fast / capable 层级调度，不在此列表。
+        这里覆盖登记在 cortexia_llm_ops 的全部 {ops.length} 个模型操作，包括主回答、工具循环、
+        三层提取、晨报/摘要、路由、分词、重排、图片识别等。留空的操作按默认模型调度。
       </p>
+
+      {ops.length > 0 && (
+        <div className="mb-5 rounded-lg border border-primary/30 bg-primary/5 p-3">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="block min-w-[220px] flex-1">
+              <span className="mb-1 block text-xs font-medium text-foreground">批量选择模型</span>
+              <select
+                value={batchModelValue}
+                onChange={(e) => {
+                  setBatchModelValue(e.target.value);
+                  setBatchSelected(new Set());
+                }}
+                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
+              >
+                <option value="">选择要批量应用的模型</option>
+                {modelChoices.map((choice) => (
+                  <option key={choice.value} value={choice.value}>
+                    {choice.label} · {modalityLabel(choice.modality)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs font-medium text-foreground">应用到</span>
+              <select
+                value={batchTarget}
+                onChange={(e) => setBatchTarget(e.target.value as 'primary' | 'fallback')}
+                className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
+              >
+                <option value="primary">主模型</option>
+                <option value="fallback">副模型</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={applyBatch}
+              disabled={!batchChoice || batchSelected.size === 0}
+              className="rounded-lg bg-primary/15 px-4 py-2 text-sm font-medium text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              应用到已选 {batchSelected.size} 个操作
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setBatchSelected(
+                  new Set(batchEligibleOps.map((op) => op.key))
+                )
+              }
+              disabled={!batchChoice || batchEligibleOps.length === 0}
+              className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              全选可用
+            </button>
+            <button
+              type="button"
+              onClick={() => setBatchSelected(new Set())}
+              disabled={batchSelected.size === 0}
+              className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              清空
+            </button>
+          </div>
+          {batchChoice && (
+            <div className="mt-3">
+              <p className="mb-2 text-[11px] text-muted-foreground">
+                已选模型：{batchChoice.label} · {modalityLabel(batchChoice.modality)}
+                {batchDisabledOps.length > 0
+                  ? `；有 ${batchDisabledOps.length} 个操作对模态有要求，不可用`
+                  : ''}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {ops.map((op) => {
+                  const eligible = choiceSupportsOp(batchChoice, op);
+                  const selected = batchSelected.has(op.key);
+                  return (
+                    <button
+                      key={op.key}
+                      type="button"
+                      disabled={!eligible}
+                      onClick={() => toggleBatchOp(op.key)}
+                      title={
+                        eligible
+                          ? op.label
+                          : `${op.label}：${opModalityLabel(op)}，当前模型不符合`
+                      }
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                        !eligible
+                          ? 'cursor-not-allowed border-border/40 text-muted-foreground/40'
+                          : selected
+                            ? 'border-primary bg-primary/20 text-primary'
+                            : 'border-border text-muted-foreground hover:border-primary/50 hover:text-primary'
+                      }`}
+                    >
+                      {op.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {ops.length === 0 ? (
         <p className="text-sm text-muted-foreground">暂无可配置的操作。</p>
@@ -1030,10 +1213,10 @@ export default function LlmSettingsPage({
                   .filter((op) => op.group === group)
                   .map((op) => {
                     const meta = RECOMMEND_META[op.recommend];
-                    const opChoices =
-                      op.key === 'vision.recognize'
-                        ? modelChoices.filter((choice) => choice.supportsImage)
-                        : modelChoices;
+                    const opChoices = modelChoices.filter((choice) =>
+                      choiceSupportsOp(choice, op)
+                    );
+                    const modalityText = opModalityLabel(op);
                     const primaryValue = modelValue(op.backend, op.model);
                     const primaryOptions = modelOptionsWithCurrent(
                       opChoices,
@@ -1049,16 +1232,17 @@ export default function LlmSettingsPage({
                       op.fallback_backend,
                       op.fallback_model
                     );
-                    const invalidVision =
-                      op.key === 'vision.recognize' &&
+                    const invalidPrimary =
                       Boolean(op.backend || op.model) &&
                       !opChoices.some((choice) => choice.value === primaryValue);
+                    const invalidFallback =
+                      Boolean(op.fallback_backend || op.fallback_model) &&
+                      !opChoices.some((choice) => choice.value === fallbackValue);
                     const customized = Boolean(
                       op.backend ||
                         op.model ||
                         op.fallback_backend ||
-                        op.fallback_model ||
-                        op.tier
+                        op.fallback_model
                     );
                     return (
                       <div
@@ -1093,6 +1277,14 @@ export default function LlmSettingsPage({
                                 响应敏感
                               </span>
                             )}
+                            {modalityText && (
+                              <span
+                                className="rounded bg-[#ffb347]/15 px-1.5 py-0.5 text-[11px] text-[#ffb347]"
+                                title="该操作只能选择符合模态要求的模型"
+                              >
+                                {modalityText}
+                              </span>
+                            )}
                             {customized && (
                               <button
                                 onClick={() =>
@@ -1101,7 +1293,6 @@ export default function LlmSettingsPage({
                                     model: '',
                                     fallback_backend: '',
                                     fallback_model: '',
-                                    tier: '',
                                   })
                                 }
                                 className="text-[11px] text-muted-foreground underline-offset-2 hover:text-primary hover:underline"
@@ -1113,14 +1304,25 @@ export default function LlmSettingsPage({
                           <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
                             {op.description}
                           </p>
-                          {op.key === 'vision.recognize' && opChoices.length === 0 && (
+                          {opChoices.length === 0 && (
                             <p className="mt-1 text-xs text-[#ffb347]">
-                              没有模型勾选「支持图片输入」，请先到模型页勾选。
+                              {modalityText
+                                ? `没有符合「${modalityText}」的模型，请先到模型页设置模型模态。`
+                                : '没有可用模型，请先到模型页添加模型。'}
                             </p>
                           )}
-                          {invalidVision && (
+                          {invalidPrimary && (
                             <p className="mt-1 text-xs text-[#ff4757]">
-                              当前模型未标记「支持图片输入」，请重新选择视觉模型。
+                              {modalityText
+                                ? `当前主模型不符合「${modalityText}」，请重新选择。`
+                                : '当前主模型不可用，请重新选择。'}
+                            </p>
+                          )}
+                          {invalidFallback && (
+                            <p className="mt-1 text-xs text-[#ff4757]">
+                              {modalityText
+                                ? `当前副模型不符合「${modalityText}」，请重新选择。`
+                                : '当前副模型不可用，请重新选择。'}
                             </p>
                           )}
                         </div>
@@ -1132,7 +1334,6 @@ export default function LlmSettingsPage({
                               updateOp(op.key, {
                                 backend: '',
                                 model: '',
-                                tier: '',
                               });
                               return;
                             }
@@ -1141,7 +1342,7 @@ export default function LlmSettingsPage({
                           }}
                           className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
                         >
-                          <option value="">默认（{op.default_tier} 档）</option>
+                          <option value="">默认模型</option>
                           {primaryOptions.map((choice) => (
                             <option key={choice.value} value={choice.value}>
                               {choice.label}
@@ -1167,7 +1368,7 @@ export default function LlmSettingsPage({
                           }}
                           className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
                         >
-                          <option value="">无（失败后按层级兜底）</option>
+                          <option value="">无（失败后按默认模型兜底）</option>
                           {fallbackOptions.map((choice) => (
                             <option key={choice.value} value={choice.value}>
                               {choice.label}
@@ -1478,7 +1679,6 @@ export default function LlmSettingsPage({
                         {API_FORMATS.find((f) => f.value === provider.type)?.label ??
                           provider.type}
                       </span>
-                      <span className="rounded bg-muted px-1.5 py-0.5">{provider.tier}</span>
                       {!isEnabled && (
                         <span className="rounded bg-[#ff4757]/15 px-1.5 py-0.5 text-[#ff4757]">
                           已禁用
@@ -1761,7 +1961,7 @@ export default function LlmSettingsPage({
                 <Section
                   icon={<Brain className="h-5 w-5" />}
                   title="模型"
-                  description="每个模型单独填写 ID 并选择层级；视觉能力按模型标注，点「测试」测响应速度"
+                  description="每个模型单独填写 ID、用途和模态类型；点「测试」测响应速度"
                 >
                   <div className="space-y-3">
                     {draft.models.map((model, index) => {
@@ -1784,26 +1984,26 @@ export default function LlmSettingsPage({
                               />
                             </label>
                             <label className="block">
-                              <span className={labelCls}>用于</span>
+                              <span className={labelCls}>用途</span>
                               <select
-                                value={model.tier}
+                                value={model.tier === 'embedding' ? 'embedding' : 'chat'}
                                 onChange={(e) => {
-                                  const tier = e.target.value;
+                                  const kind = e.target.value;
                                   updateModel(index, {
-                                    tier:
-                                      tier === 'capable'
-                                        ? 'capable'
-                                        : tier === 'embedding'
-                                          ? 'embedding'
-                                          : 'fast',
-                                    kind: tier === 'embedding' ? 'embedding' : 'chat',
+                                    tier: kind === 'embedding' ? 'embedding' : 'fast',
+                                    kind: kind === 'embedding' ? 'embedding' : 'chat',
+                                    modality:
+                                      kind === 'embedding'
+                                        ? 'embedding'
+                                        : deriveModality(model) === 'embedding'
+                                          ? 'text'
+                                          : deriveModality(model),
                                   });
                                 }}
                                 className={inputCls}
                               >
-                                <option value="fast">fast</option>
-                                <option value="capable">capable</option>
-                                <option value="embedding">embedding</option>
+                                <option value="chat">对话</option>
+                                <option value="embedding">向量</option>
                               </select>
                             </label>
                             <label className="block">
@@ -1862,32 +2062,27 @@ export default function LlmSettingsPage({
                               </button>
                             </div>
                           </div>
-                          <div className="mt-3 flex flex-wrap gap-5">
-                            <label className="flex items-center gap-2 text-sm text-foreground">
-                              <input
-                                type="checkbox"
-                                checked={model.supports_image === true}
+                          <div className="mt-3 flex flex-wrap items-end gap-5">
+                            <label className="block">
+                              <span className={labelCls}>模态类型</span>
+                              <select
+                                value={deriveModality(model)}
                                 onChange={(e) =>
-                                  updateModel(index, {
-                                    supports_image: e.target.checked,
-                                  })
+                                  changeModelModality(
+                                    index,
+                                    e.target.value as ModelModality
+                                  )
                                 }
-                              />
-                              支持图片输入
+                                className={inputCls}
+                              >
+                                {MODEL_MODALITIES.map((item) => (
+                                  <option key={item.value} value={item.value}>
+                                    {item.label}
+                                  </option>
+                                ))}
+                              </select>
                             </label>
-                            <label className="flex items-center gap-2 text-sm text-foreground">
-                              <input
-                                type="checkbox"
-                                checked={model.multimodal === true}
-                                onChange={(e) =>
-                                  updateModel(index, {
-                                    multimodal: e.target.checked,
-                                  })
-                                }
-                              />
-                              多模态
-                            </label>
-                            <label className="flex items-center gap-2 text-sm text-foreground">
+                            <label className="flex items-center gap-2 pb-2.5 text-sm text-foreground">
                               <span className="whitespace-nowrap">最大输出</span>
                               <input
                                 type="number"
@@ -1948,11 +2143,11 @@ export default function LlmSettingsPage({
                     增加模型
                   </button>
                   <p className={hintCls}>
-                    图像识别操作只能选择勾选「支持图片输入」的模型。层级决定
-                    fast / capable 调度，capable 模型会优先作为主力。点每个模型的「测试」
-                    会发一次 ping，完成后显示响应耗时。同一个供应商下的模型可以单独覆盖
-                    协议，例如天翼的 xing-vl2.0 要选「OpenAI 兼容」。最大输出留空则使用全局
-                    上限，模型接口有更小限制时在这里填。
+                    模态类型决定模型能承担哪些操作：图像理解类操作（图片识别、界面定位、操作验证、
+                    桌面任务督导）只能选择「多模态 / 图像（理解）/ 图像（理解+生成）」的模型；
+                    向量模型不进对话调度。点每个模型的「测试」会发一次 ping，完成后显示响应耗时。
+                    同一个供应商下的模型可以单独覆盖协议，例如天翼的 xing-vl2.0 要选「OpenAI 兼容」。
+                    最大输出留空则使用全局上限，模型接口有更小限制时在这里填。
                   </p>
                 </Section>
               )}
@@ -1963,7 +2158,7 @@ export default function LlmSettingsPage({
                 <Section
                   icon={<Zap className="h-5 w-5" />}
                   title="调度参数"
-                  description="多个供应商同时可用时，Cortexia 按这些参数决定用哪个、并发多少；模型层级在「模型」页设置"
+                  description="多个供应商同时可用时，Cortexia 按这些参数决定用哪个、并发多少"
                 >
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                     <label className="block">

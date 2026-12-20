@@ -918,8 +918,17 @@ def _parse_review(raw: object) -> dict | None:
 
 
 def _default_call_llm(system: str, user: str) -> str:
+    try:
+        import cortexia_llm_ops as llm_ops
+
+        if llm_ops.enabled():
+            text = llm_ops.call_operation("experience.review", system, user)
+            if text:
+                return text
+    except Exception:
+        pass
     from cortexia_session_extract import _call_llm
-    return _call_llm(system, user, "fast")
+    return _call_llm(system, user)
 
 
 def review(root: str | Path | None = None, now: datetime | None = None,

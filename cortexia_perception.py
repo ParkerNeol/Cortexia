@@ -112,7 +112,7 @@ def vision_available() -> bool:
         mod = ops._ai()
         if mod is None or not hasattr(mod, "_select_call_backends"):
             return False
-        return bool(mod._select_call_backends(cfg, "fast", requires_vision=True))
+        return bool(mod._select_call_backends(cfg, requires_vision=True))
     except Exception:
         return False
 

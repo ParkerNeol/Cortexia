@@ -176,6 +176,67 @@ def cmd_status():
     print()
 
 
+def guard_repeat_bash():
+    """PreToolUse 钩子：拦截短时间内重复的 Bash 命令。
+
+    从 stdin 读 Claude Code 传入的 JSON（含 tool_input.command），
+    用命令的哈希做键，记录最近一次执行时间。同一条命令在窗口内
+    重复出现就输出 deny 决定，阻止再次执行，并提示换方法。
+
+    窗口默认 120 秒，状态文件 .cortexia/bash_repeat_guard.json。
+    失败时放行（不阻塞正常操作）。
+    """
+    import hashlib
+
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        return
+
+    tool_input = payload.get("tool_input") or {}
+    command = str(tool_input.get("command") or "").strip()
+    if not command:
+        return
+
+    # 只拦"看起来像探查/读取"的命令；写操作不拦，避免误伤正常流程
+    digest = hashlib.sha256(command.encode("utf-8", errors="replace")).hexdigest()[:16]
+    state_file = VAULT_DIR / ".cortexia" / "bash_repeat_guard.json"
+    now = datetime.now().timestamp()
+    window = 120.0
+
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
+    except Exception:
+        state = {}
+
+    last = float(state.get(digest) or 0)
+    state[digest] = now
+    # 清理过期项，避免文件无限增长
+    state = {k: v for k, v in state.items() if now - float(v or 0) < window * 4}
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+    if last and now - last < window:
+        reason = (
+            "重复命令拦截：这条 Bash 命令在 "
+            f"{int(now - last)} 秒内刚执行过，输出不会变。"
+            "请改变命令本身（换过滤条件/换文件/换参数），"
+            "或直接基于已有输出继续，不要原样重跑。"
+        )
+        print(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }
+        }, ensure_ascii=False))
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
@@ -185,6 +246,8 @@ def main():
 
     if command == "--after-message":
         after_message()
+    elif command == "--guard-repeat-bash":
+        guard_repeat_bash()
     elif command == "--finish":
         session_id = None
         tier = "capable"

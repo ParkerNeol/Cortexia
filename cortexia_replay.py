@@ -43,7 +43,7 @@ def load_replay() -> list[dict]:
     return out
 
 
-def _call_llm(system: str, user: str, tier: str = "fast") -> str:
+def _call_llm(system: str, user: str, tier: str = "") -> str:
     """调 LLM。复用 cortexia-ai 的 failover。"""
     import importlib.util
     spec = importlib.util.spec_from_file_location("cortexia_ai_mod", str(CODE_DIR / "cortexia-ai.py"))
@@ -57,7 +57,7 @@ def _call_llm(system: str, user: str, tier: str = "fast") -> str:
     cfg = mod.get_config()
     if not cfg:
         return ""
-    return mod.call_llm_with_failover(cfg, tier, system, user).strip()
+    return mod.call_llm_with_failover(cfg, system, user).strip()
 
 
 JUDGE_SYSTEM = """你是一个回答质量评审。给下面这条回答打分，只输出 JSON：

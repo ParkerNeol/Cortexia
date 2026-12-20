@@ -90,27 +90,27 @@ def test_provider_models_legacy():
 def test_get_backends_for_tier_expands_models():
     cx = _main()
     cfg = _cfg()
-    fast = cx.get_backends_for_tier(cfg, "fast")
-    capable = cx.get_backends_for_tier(cfg, "capable")
-    assert [e["model"] for e in fast] == ["alpha-fast"], fast
-    assert [e["model"] for e in capable] == ["alpha-capable", "beta-capable"], capable
-    alpha = next(e for e in capable if e["model"] == "alpha-capable")
+    all_backends = cx.get_backends_for_tier(cfg)
+    assert [e["model"] for e in all_backends] == [
+        "alpha-fast", "alpha-capable", "beta-capable",
+    ], all_backends
+    alpha = next(e for e in all_backends if e["model"] == "alpha-capable")
     assert alpha["supports_vision"] is True, alpha
 
 
 def test_select_call_backends_prefers_configured_op():
     cx = _main()
     cfg = _cfg()
-    default = cx._select_call_backends(cfg, "capable")
-    assert default[0]["model"] == "alpha-capable", default
-    picked = cx._select_call_backends(cfg, "capable",
+    default = cx._select_call_backends(cfg)
+    assert default[0]["model"] == "alpha-fast", default
+    picked = cx._select_call_backends(cfg,
                                       backend_name="beta", model="beta-capable")
     assert picked[0]["model"] == "beta-capable", picked
-    assert any(e["model"] == "alpha-capable" for e in picked[1:]), picked
-    synth = cx._select_call_backends(cfg, "capable",
+    assert any(e["model"] == "alpha-fast" for e in picked[1:]), picked
+    synth = cx._select_call_backends(cfg,
                                      backend_name="beta", model="beta-other")
     assert synth[0]["model"] == "beta-other", synth
-    vision = cx._select_call_backends(cfg, "capable", requires_vision=True,
+    vision = cx._select_call_backends(cfg, requires_vision=True,
                                       backend_name="beta", model="beta-capable")
     assert vision and all(e.get("supports_vision") for e in vision), vision
     assert "beta-capable" not in [e["model"] for e in vision], vision
@@ -125,7 +125,7 @@ def test_tier_fallback_to_all_models():
             "models": [{"id": "c", "tier": "capable", "supports_image": False}],
         }]
     }
-    assert [e["model"] for e in cx.get_backends_for_tier(cfg, "fast")] == ["c"]
+    assert [e["model"] for e in cx.get_backends_for_tier(cfg)] == ["c"]
 
 
 def test_config_has_vision_backend_per_model():
@@ -144,8 +144,8 @@ def test_primary_prefers_capable_model():
     cx = _main()
     primary = cx.get_primary_backend(_cfg())
     assert primary["name"] == "alpha", primary
-    assert primary["model"] == "alpha-capable", primary
-    assert primary["supports_vision"] is True, primary
+    assert primary["model"] == "alpha-fast", primary
+    assert primary["supports_vision"] is False, primary
 
 
 def test_ops_backend_model_from_models():
@@ -156,9 +156,8 @@ def test_ops_backend_model_from_models():
             {"id": "c", "tier": "capable"},
         ],
     }
-    assert ops._backend_model(backend, "fast") == "f"
-    assert ops._backend_model(backend, "capable") == "c"
-    assert ops._backend_model(backend, "primary") == "c"
+    assert ops._backend_model(backend) == "f"
+    assert ops._backend_model(backend, "vision") == ""
 
 
 def test_openai_chat_url_does_not_double_append():
@@ -188,7 +187,7 @@ def test_model_type_and_max_tokens_override():
             }],
         }]
     }
-    entry = cx.get_backends_for_tier(cfg, "capable")[0]
+    entry = cx.get_backends_for_tier(cfg)[0]
     assert entry["type"] == "openai_compat", entry
     assert entry["max_tokens"] == 4096, entry
     assert entry["supports_vision"] is True, entry

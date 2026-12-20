@@ -25,7 +25,7 @@ def _run(user_prompt, responses, cfg=None, max_steps=10):
     queue = list(responses)
     calls_seen = []
 
-    def fake_llm(cfg_, tier, system_prompt, messages, tools, requires_vision=False, **kwargs):
+    def fake_llm(cfg_, system_prompt, messages, tools, requires_vision=False, **kwargs):
         if not queue:
             return "没有更多脚本", [], ""
         return queue.pop(0)
@@ -38,7 +38,7 @@ def _run(user_prompt, responses, cfg=None, max_steps=10):
     cx.call_llm_with_tools = fake_llm
     try:
         text, trace = cx.run_tool_loop(
-            cfg or {}, "fast", "system", user_prompt, [{"name": "dummy"}],
+            cfg or {}, "system", user_prompt, [{"name": "dummy"}],
             fake_execute, max_steps=max_steps,
         )
     finally:
@@ -195,7 +195,7 @@ def test_repeated_tool_failure_forces_strategy_change():
         for i in range(10)
     ]
 
-    def fake_llm(cfg_, tier, system_prompt, messages, tools, requires_vision=False, **kwargs):
+    def fake_llm(cfg_, system_prompt, messages, tools, requires_vision=False, **kwargs):
         if not queue:
             return "结束", [], ""
         return queue.pop(0)
@@ -204,7 +204,7 @@ def test_repeated_tool_failure_forces_strategy_change():
     cx.call_llm_with_tools = fake_llm
     try:
         text, trace = cx.run_tool_loop(
-            {}, "fast", "system", "用户消息：继续", [{"name": "dummy"}],
+            {}, "system", "用户消息：继续", [{"name": "dummy"}],
             failing_execute, max_steps=20)
     finally:
         cx.call_llm_with_tools = original

@@ -16,11 +16,48 @@ export type ProviderModelApiType =
   | 'openai_compat'
   | 'anthropic';
 
+export type ModelModality =
+  | 'multimodal'
+  | 'text'
+  | 'image_understand'
+  | 'image_generate'
+  | 'image_both'
+  | 'decision'
+  | 'embedding';
+
+export const MODEL_MODALITIES: { value: ModelModality; label: string }[] = [
+  { value: 'multimodal', label: '多模态' },
+  { value: 'text', label: '纯文本' },
+  { value: 'image_understand', label: '图像（理解）' },
+  { value: 'image_generate', label: '图像（生成）' },
+  { value: 'image_both', label: '图像（理解+生成）' },
+  { value: 'decision', label: '决策' },
+  { value: 'embedding', label: '向量' },
+];
+
+export function modalityLabel(value: string | undefined): string {
+  return MODEL_MODALITIES.find((item) => item.value === value)?.label ?? '';
+}
+
+export function modalitySupports(modality: string | undefined, requirement: string | undefined): boolean {
+  const req = (requirement ?? '').trim().toLowerCase();
+  if (!req) return true;
+  const mod = modality || 'text';
+  if (req === 'chat') return mod !== 'embedding';
+  if (req === 'vision') {
+    return mod === 'multimodal' || mod === 'image_understand' || mod === 'image_both';
+  }
+  if (req === 'embedding') return mod === 'embedding';
+  return true;
+}
+
 export interface ProviderModel {
   id: string;
   tier: 'fast' | 'capable' | 'embedding';
   supports_image: boolean;
   multimodal: boolean;
+  /** 模型模态：多模态/纯文本/图像理解/图像生成/图像理解+生成/决策/向量 */
+  modality?: ModelModality;
   /** 空字符串表示跟随供应商的 API 格式（旧字段，仅作兼容） */
   type: ProviderModelApiType;
   /** 选用的 API 格式 id，对应 provider.apis[].id */
@@ -29,6 +66,22 @@ export interface ProviderModel {
   kind?: 'chat' | 'embedding';
   /** 留空表示使用全局 LLM_MAX_TOKENS */
   max_tokens?: number;
+}
+
+export function deriveModality(model: {
+  modality?: unknown;
+  kind?: unknown;
+  tier?: unknown;
+  supports_image?: unknown;
+  multimodal?: unknown;
+}): ModelModality {
+  const explicit = typeof model.modality === 'string' ? model.modality : '';
+  if (MODEL_MODALITIES.some((item) => item.value === explicit)) {
+    return explicit as ModelModality;
+  }
+  if (model.kind === 'embedding' || model.tier === 'embedding') return 'embedding';
+  if (model.supports_image === true || model.multimodal === true) return 'multimodal';
+  return 'text';
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -50,7 +103,8 @@ export function normalizeProviderModels(
     apiType: unknown = '',
     maxTokens: unknown = 0,
     api: unknown = '',
-    kind: unknown = 'chat'
+    kind: unknown = 'chat',
+    modality: unknown = ''
   ) => {
     const modelId = typeof id === 'string' ? id.trim() : '';
     if (!modelId || seen.has(modelId)) return;
@@ -70,11 +124,19 @@ export function normalizeProviderModels(
         : tier === 'capable'
           ? 'capable'
           : 'fast';
+    const modelModality = deriveModality({
+      modality,
+      kind: modelKind,
+      tier: modelTier,
+      supports_image: supports,
+      multimodal,
+    });
     models.push({
       id: modelId,
       tier: modelTier,
       supports_image: supports,
       multimodal,
+      modality: modelModality,
       type,
       api: typeof api === 'string' ? api.trim() : '',
       kind: modelKind,
@@ -98,7 +160,8 @@ export function normalizeProviderModels(
         item.type ?? item.api_type,
         item.max_tokens,
         item.api ?? item.api_id,
-        item.kind
+        item.kind,
+        item.modality
       );
     }
   }
@@ -118,6 +181,7 @@ export function normalizeProviderModels(
       tier: defaultTier,
       supports_image: false,
       multimodal: false,
+      modality: 'text',
       type: '',
     });
   }

@@ -12,10 +12,19 @@ import {
   Check,
   X,
   Trash2,
+  List,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PendingPermission, ToolMode } from '@/lib/python-backend';
-import { consumePending, getStream, startStream, subscribe } from '@/lib/chat-stream';
+import {
+  listSessionTasks,
+  markTaskDelivered,
+  startStream,
+  subscribe,
+  type TaskSnapshot,
+} from '@/lib/chat-stream';
 import { desktop } from '@/lib/runtime';
 import { AtomLogo } from '@/components/AtomLogo';
 
@@ -29,8 +38,25 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   time: string;
+  id?: string;
+  replyTo?: string;
   intent?: IntentInfo | null;
   files?: string[];
+  process?: LiveEvent[];
+  externalRunId?: string;
+}
+
+interface ExternalRunSummary {
+  id: string;
+  platform: string;
+  task: string;
+  status: string;
+  started_at: string;
+  finished_at?: string;
+  steps_count?: number;
+  last_step?: { tool: string; input: string } | null;
+  session_id?: string;
+  acceptance?: { status?: string; method?: string; reason?: string };
 }
 
 interface ChatFile {
@@ -54,6 +80,7 @@ interface LiveEvent {
   ms?: number;
   tokens?: number;
   stage?: string;
+  subagent?: number;
 }
 
 const PHASE_LABELS: Record<string, string> = {
@@ -61,6 +88,7 @@ const PHASE_LABELS: Record<string, string> = {
   memory: '记忆',
   tools: '工具',
   answer: '回答',
+  external: '外部智能体',
 };
 
 const TOOL_LABELS: Record<string, string> = {
@@ -89,6 +117,10 @@ const TOOL_LABELS: Record<string, string> = {
   claw_find_text: '找文字',
   claw_click: '点击',
   claw_wait_for: '等界面',
+  ext_dispatch: '派发外部智能体',
+  ext_status: '查外部进度',
+  ext_accept: '验收外部任务',
+  ext_cancel: '取消外部任务',
 };
 
 function toolLabel(name?: string): string {
@@ -98,6 +130,11 @@ function toolLabel(name?: string): string {
     return `子代理 · ${TOOL_LABELS[inner] ?? inner}`;
   }
   return TOOL_LABELS[name] ? `${TOOL_LABELS[name]}（${name}）` : name;
+}
+
+function subagentTag(event: LiveEvent): string {
+  if (typeof event.subagent === 'number') return `#${event.subagent + 1} `;
+  return '';
 }
 
 function toolDetail(input?: Record<string, unknown>): string {
@@ -151,12 +188,12 @@ function ProcessList({ events }: { events: LiveEvent[] }) {
           )}
           {event.type === 'tool_start' && (
             <span className="text-[#ffb347]">
-              → {toolLabel(event.tool)} {toolDetail(event.input)}
+              → {subagentTag(event)}{toolLabel(event.tool)} {toolDetail(event.input)}
             </span>
           )}
           {event.type === 'tool_result' && (
             <span className={event.ok ? 'text-muted-foreground' : 'text-[#ff4757]'}>
-              {event.ok ? '✓' : '✗'} {toolLabel(event.tool)}
+              {event.ok ? '✓' : '✗'} {subagentTag(event)}{toolLabel(event.tool)}
               {event.preview ? ` ${event.preview.slice(0, 120)}` : ''}
             </span>
           )}
@@ -237,19 +274,102 @@ function fmtTime(iso: string): string {
   return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 }
 
+interface SessionEntry {
+  id: string;
+  title: string;
+  updatedAt: string;
+}
+
+const SESSIONS_KEY = 'cortexia.web.sessions';
+
+function loadSessionEntries(): SessionEntry[] {
+  const entries: SessionEntry[] = [];
+  const seen = new Set<string>();
+  try {
+    const raw = window.localStorage.getItem(SESSIONS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item.id !== 'string' || !/^[\w.-]{1,80}$/.test(item.id)) continue;
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          entries.push({
+            id: item.id,
+            title: typeof item.title === 'string' ? item.title : '',
+            updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+          });
+        }
+      }
+    }
+  } catch {
+    // 清单损坏时退回扫描
+  }
+  // 旧版本没有清单：从已有消息记录补全
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (!key || !key.startsWith(MESSAGE_PREFIX)) continue;
+      const id = key.slice(MESSAGE_PREFIX.length);
+      if (!id || seen.has(id) || !/^[\w.-]{1,80}$/.test(id)) continue;
+      seen.add(id);
+      const title = window.localStorage.getItem(titleKey(id)) ?? '';
+      let updatedAt = '';
+      try {
+        const parsed = JSON.parse(window.localStorage.getItem(key) ?? '[]');
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const last = parsed[parsed.length - 1];
+          updatedAt = typeof last?.time === 'string' ? last.time : '';
+        }
+      } catch {
+        // 忽略单条损坏记录
+      }
+      entries.push({ id, title, updatedAt });
+    }
+  } catch {
+    // 忽略扫描失败
+  }
+  return entries;
+}
+
+function saveSessionEntries(entries: SessionEntry[]): void {
+  try {
+    window.localStorage.setItem(SESSIONS_KEY, JSON.stringify(entries));
+  } catch {
+    // 存不下就靠内存态
+  }
+}
+
+function sortSessionEntries(entries: SessionEntry[]): SessionEntry[] {
+  return [...entries].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+}
+
+function readStoredMessages(sid: string): ChatMessage[] {
+  try {
+    const raw = window.localStorage.getItem(messagesKey(sid));
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as ChatMessage[];
+    }
+  } catch {
+    // 忽略损坏的本地记录
+  }
+  return [];
+}
+
 export default function SessionPage() {
   const [sessionId, setSessionId] = useState('');
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
   const [status, setStatus] = useState<BackendStatus>('starting');
   const [statusError, setStatusError] = useState<string | null>(null);
   const [backendWarning, setBackendWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [toolMode, setToolMode] = useState<ToolMode>('ask');
   const [planMode, setPlanMode] = useState(false);
-  const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
-  const [lastProcess, setLastProcess] = useState<LiveEvent[]>([]);
+  const [activeTasks, setActiveTasks] = useState<TaskSnapshot[]>([]);
+  const [externalRuns, setExternalRuns] = useState<ExternalRunSummary[]>([]);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [attachNotice, setAttachNotice] = useState<string | null>(null);
   const [chatFiles, setChatFiles] = useState<ChatFile[]>([]);
@@ -262,10 +382,59 @@ export default function SessionPage() {
   const [titleDraft, setTitleDraft] = useState('');
   const [editingTitle, setEditingTitle] = useState(false);
   const [awaySummary, setAwaySummary] = useState('');
+  const [sessionEntries, setSessionEntries] = useState<SessionEntry[]>([]);
+  const [showSessionList, setShowSessionList] = useState(false);
+  const [showQuestionList, setShowQuestionList] = useState(false);
+  const [runningIds, setRunningIds] = useState<Set<string>>(new Set());
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const addChatFilesRef = useRef<(paths: string[]) => void>(() => {});
   const lastActiveRef = useRef<number>(Date.now());
+  const sessionEntriesRef = useRef<SessionEntry[]>([]);
+  const sessionIdRef = useRef('');
+  const deliveredRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  function persistSessionEntries(next: SessionEntry[]) {
+    const sorted = sortSessionEntries(next);
+    sessionEntriesRef.current = sorted;
+    setSessionEntries(sorted);
+    saveSessionEntries(sorted);
+  }
+
+  function touchSessionEntry(id: string, patch: Partial<Omit<SessionEntry, 'id'>> = {}) {
+    const existing = sessionEntriesRef.current.find((e) => e.id === id);
+    const next: SessionEntry = {
+      id,
+      title: patch.title !== undefined ? patch.title : existing?.title ?? '',
+      updatedAt: patch.updatedAt ?? nowIso(),
+    };
+    persistSessionEntries([next, ...sessionEntriesRef.current.filter((e) => e.id !== id)]);
+  }
+
+  function switchSession(sid: string) {
+    setShowSessionList(false);
+    if (!sid || sid === sessionId) return;
+    window.localStorage.setItem(SESSION_KEY, sid);
+    const title = window.localStorage.getItem(titleKey(sid)) ?? '';
+    setSessionId(sid);
+    setSessionTitle(title);
+    setTitleDraft(title);
+    setEditingTitle(false);
+    setMessages(readStoredMessages(sid));
+    setInput(window.localStorage.getItem(draftKey(sid)) ?? '');
+    setChatFiles([]);
+    setError(null);
+    setAwaySummary('');
+    setPendingPermission(null);
+    setExpandedTaskId(null);
+    setActiveTasks(listSessionTasks(sid).filter((t) => t.active));
+    setExternalRuns([]);
+    lastActiveRef.current = Date.now();
+  }
 
   const checkStatus = useCallback(async () => {
     try {
@@ -301,9 +470,16 @@ export default function SessionPage() {
     const savedTitle = window.localStorage.getItem(titleKey(sid));
     const title = savedTitle || (autoCreated ? sessionDayKey() : '');
     setSessionTitle(title);
+    setTitleDraft(title);
     if (autoCreated && !savedTitle) {
       window.localStorage.setItem(titleKey(sid), title);
     }
+
+    const entries = loadSessionEntries();
+    if (!entries.some((e) => e.id === sid)) {
+      entries.unshift({ id: sid, title, updatedAt: nowIso() });
+    }
+    persistSessionEntries(entries);
 
     // Web 壳不允许本机工具，Desktop 壳才恢复用户上次的选择
     const storedMode = window.localStorage.getItem(TOOL_MODE_KEY);
@@ -315,20 +491,130 @@ export default function SessionPage() {
       setToolMode('off');
     }
 
-    try {
-      const raw = window.localStorage.getItem(messagesKey(sid));
-      if (raw) {
-        const parsed = JSON.parse(raw) as ChatMessage[];
-        if (Array.isArray(parsed)) setMessages(parsed);
-      }
-    } catch {
-      // 忽略损坏的本地记录
-    }
-
+    setMessages(readStoredMessages(sid));
     setInput(window.localStorage.getItem(draftKey(sid)) ?? '');
+
+    // 页面挂载时把已在进行中的会话标记到清单里
+    const running = new Set<string>();
+    for (const entry of sessionEntriesRef.current) {
+      if (listSessionTasks(entry.id).some((t) => t.active)) running.add(entry.id);
+    }
+    if (running.size > 0) setRunningIds(running);
+    setActiveTasks(listSessionTasks(sid).filter((t) => t.active));
 
     void checkStatus();
   }, [checkStatus]);
+
+  // 所有会话的任务状态都订阅：切到别的会话时，旧会话仍在跑也能在清单里看到
+  useEffect(() => {
+    return subscribe((taskId, snap) => {
+      const sid = snap.sessionId;
+      if (!snap.active) {
+        const exists = sessionEntriesRef.current.some((e) => e.id === sid);
+        if (exists) touchSessionEntry(sid, { updatedAt: nowIso() });
+      }
+      setRunningIds((prev) => {
+        const has = prev.has(sid);
+        if (snap.active === has) return prev;
+        const next = new Set(prev);
+        if (snap.active) next.add(sid);
+        else next.delete(sid);
+        return next;
+      });
+      if (sid !== sessionIdRef.current) return;
+      setActiveTasks((prev) => {
+        if (snap.active) {
+          if (prev.some((t) => t.taskId === taskId)) {
+            return prev.map((t) => (t.taskId === taskId ? snap : t));
+          }
+          return [...prev, snap];
+        }
+        return prev.filter((t) => t.taskId !== taskId);
+      });
+      if (!snap.active && !deliveredRef.current.has(taskId)) {
+        if (snap.finalResponse != null) {
+          deliveredRef.current.add(taskId);
+          markTaskDelivered(taskId);
+          setMessages((prev) => [
+            ...prev,
+            {
+              role: 'assistant',
+              content: snap.finalResponse ?? '',
+              time: nowIso(),
+              replyTo: snap.questionId,
+              intent: snap.finalIntent,
+              process: snap.liveEvents,
+            },
+          ]);
+          setStatus('ready');
+          setBackendWarning(null);
+          setPendingPermission(null);
+        } else if (snap.error) {
+          deliveredRef.current.add(taskId);
+          markTaskDelivered(taskId);
+          setError(snap.error);
+          setPendingPermission(null);
+        }
+      }
+    });
+  }, []);
+
+  // 工作台计时：有进行中的任务或外部 run 时每秒刷新一次，让卡片上的耗时走起来
+  const [, setClockTick] = useState(0);
+  useEffect(() => {
+    if (activeTasks.length === 0 && externalRuns.length === 0) return;
+    const timer = window.setInterval(() => setClockTick((n) => n + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTasks.length, externalRuns.length]);
+
+  // 外部智能体 run 轮询：有内联任务或外部 run 时每 3 秒拉一次本会话的进行中 run；
+  // 没有内联任务时也低频轮询（15 秒），接住模型刚派出去、工作台还没刷到的 run。
+  const externalPollBusyRef = useRef(false);
+  externalPollBusyRef.current = activeTasks.length > 0 || externalRuns.length > 0;
+  useEffect(() => {
+    if (!sessionId) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await fetch(
+          `/api/external/runs?session=${encodeURIComponent(sessionId)}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok) return;
+        const json = (await res.json()) as { runs?: ExternalRunSummary[] };
+        if (cancelled) return;
+        const runs = Array.isArray(json.runs) ? json.runs : [];
+        setExternalRuns(runs);
+        if (runs.length > 0) {
+          const run = runs[0];
+          const text = `外部智能体任务进行中（${run.id}）：${run.task.slice(0, 80)}`;
+          setMessages((prev) => {
+            if (prev.some((m) => m.externalRunId === run.id)) return prev;
+            return [
+              ...prev,
+              {
+                role: 'assistant',
+                content: text,
+                time: nowIso(),
+                externalRunId: run.id,
+              },
+            ];
+          });
+        }
+      } catch {
+        // 轮询失败不打断聊天
+      }
+    };
+    void tick();
+    const timer = window.setInterval(
+      () => void tick(),
+      externalPollBusyRef.current ? 3000 : 15000
+    );
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [sessionId, activeTasks.length, externalRuns.length]);
 
   // 每天 07:30 自动开新会话：旧记录仍在历史里，界面从空对话开始。
   useEffect(() => {
@@ -342,13 +628,15 @@ export default function SessionPage() {
       const title = sessionDayKey();
       window.localStorage.setItem(SESSION_KEY, newId);
       window.localStorage.setItem(titleKey(newId), title);
+      touchSessionEntry(newId, { title });
       setSessionId(newId);
       setMessages([]);
       setSessionTitle(title);
       setTitleDraft(title);
       setEditingTitle(false);
-      setLiveEvents([]);
-      setLastProcess([]);
+      setActiveTasks([]);
+      setExternalRuns([]);
+      setExpandedTaskId(null);
       setError(null);
     }, next.getTime() - now.getTime());
     return () => window.clearTimeout(timer);
@@ -357,6 +645,10 @@ export default function SessionPage() {
   useEffect(() => {
     if (!sessionId) return;
     window.localStorage.setItem(messagesKey(sessionId), JSON.stringify(messages));
+    if (messages.length > 0) {
+      const last = messages[messages.length - 1];
+      if (last?.time) touchSessionEntry(sessionId, { updatedAt: last.time });
+    }
   }, [messages, sessionId]);
 
   // 草稿跟着会话走，切页、重启都不丢
@@ -369,10 +661,12 @@ export default function SessionPage() {
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, sending]);
+  }, [messages, activeTasks.length]);
+
+  const hasActiveTasks = activeTasks.length > 0;
 
   useEffect(() => {
-    if (!sending) {
+    if (!hasActiveTasks) {
       setPendingPermission(null);
       return;
     }
@@ -402,66 +696,31 @@ export default function SessionPage() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [sending, sessionId]);
+  }, [hasActiveTasks, sessionId]);
 
-  // 挂载时接住进行中的流 + 未投递的回复
+  // 挂载时接住进行中的任务（订阅在全局 effect 里已处理）
   useEffect(() => {
     if (!sessionId) return;
-
-    const initial = getStream(sessionId);
-    if (initial.active) {
-      setSending(true);
-      setLiveEvents(initial.liveEvents);
-    } else if (initial.error) {
-      setError(initial.error);
-      setStatus('error');
-      setStatusError(initial.error);
-    } else {
-      const reply = consumePending(sessionId);
-      if (reply) {
+    const tasks = listSessionTasks(sessionId);
+    const running = tasks.filter((t) => t.active);
+    setActiveTasks(running);
+    for (const t of tasks) {
+      if (!t.active && t.finalResponse != null && !t.delivered && !deliveredRef.current.has(t.taskId)) {
+        deliveredRef.current.add(t.taskId);
+        markTaskDelivered(t.taskId);
         setMessages((prev) => [
           ...prev,
           {
             role: 'assistant',
-            content: reply.response,
+            content: t.finalResponse ?? '',
             time: nowIso(),
-            intent: reply.intent,
+            replyTo: t.questionId,
+            intent: t.finalIntent,
+            process: t.liveEvents,
           },
         ]);
       }
     }
-
-    const unsubscribe = subscribe((sid, snap) => {
-      if (sid !== sessionId) return;
-      setSending(snap.active);
-      setLiveEvents(snap.active ? snap.liveEvents : []);
-      if (!snap.active) {
-        setLastProcess(snap.liveEvents);
-        if (snap.pending) {
-          const reply = consumePending(sid);
-          if (reply) {
-            setMessages((prev) => [
-              ...prev,
-              {
-                role: 'assistant',
-                content: reply.response,
-                time: nowIso(),
-                intent: reply.intent,
-              },
-            ]);
-            setStatus('ready');
-            setBackendWarning(null);
-            setPendingPermission(null);
-          }
-        } else if (snap.error) {
-          setError(snap.error);
-          setStatus('error');
-          setStatusError(snap.error);
-          setPendingPermission(null);
-        }
-      }
-    });
-    return unsubscribe;
   }, [sessionId]);
 
   // 离开超过 10 分钟再回来时，抓一句续接摘要
@@ -505,12 +764,14 @@ export default function SessionPage() {
   async function send() {
     const text = input.trim();
     const files = chatFiles;
-    if ((!text && files.length === 0) || sending || !sessionId) return;
+    if ((!text && files.length === 0) || !sessionId) return;
 
+    const questionId = `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const userMessage: ChatMessage = {
       role: 'user',
       content: text || '（见附件）',
       time: nowIso(),
+      id: questionId,
       files: files.length > 0 ? files.map((f) => f.name) : undefined,
     };
     const priorHistory = messages
@@ -519,13 +780,13 @@ export default function SessionPage() {
     setMessages((prev) => [...prev, userMessage]);
     setInput('');
     setChatFiles([]);
-    setSending(true);
     setError(null);
-    setLiveEvents([]);
     setAwaySummary('');
     lastActiveRef.current = Date.now();
 
     startStream({
+      taskId: questionId,
+      questionId,
       message: text || '请查看我附上的文件，并按我的要求处理。',
       sessionId,
       toolMode,
@@ -623,6 +884,31 @@ export default function SessionPage() {
     }
   }
 
+  async function cancelTask(taskId: string) {
+    try {
+      await fetch('/api/abort', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ task_id: taskId }),
+      });
+    } catch {
+      // 取消失败不打断会话
+    }
+  }
+
+  async function cancelExternalRun(runId: string) {
+    try {
+      await fetch('/api/external/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: runId }),
+      });
+      setExternalRuns((prev) => prev.filter((r) => r.id !== runId));
+    } catch {
+      // 取消失败不打断会话
+    }
+  }
+
   async function answerPermission(decision: 'once' | 'always' | 'reject') {
     if (!pendingPermission || permissionBusy) return;
     setPermissionBusy(true);
@@ -646,19 +932,23 @@ export default function SessionPage() {
   }
 
   function newSession() {
-    if (
-      messages.length > 0 &&
-      !window.confirm('开始新会话？当前对话会保留在本地记录里。')
-    ) {
-      return;
-    }
     const sid = createSessionId();
     window.localStorage.setItem(SESSION_KEY, sid);
+    touchSessionEntry(sid, { title: '' });
     setSessionId(sid);
     setSessionTitle('');
+    setTitleDraft('');
     setEditingTitle(false);
     setMessages([]);
+    setInput('');
+    setChatFiles([]);
     setError(null);
+    setAwaySummary('');
+    setPendingPermission(null);
+    setActiveTasks([]);
+    setExternalRuns([]);
+    setExpandedTaskId(null);
+    setShowSessionList(false);
   }
 
   function saveSessionTitle() {
@@ -667,6 +957,7 @@ export default function SessionPage() {
     setEditingTitle(false);
     if (!sessionId) return;
     window.localStorage.setItem(titleKey(sessionId), clean);
+    touchSessionEntry(sessionId, { title: clean });
     // 同步写进日志头，历史页靠 `# 名称:` 读标题
     void pushSessionTitle(sessionId, clean).catch((err) => {
       setError(`会话命名没能写进日志：${err instanceof Error ? err.message : String(err)}`);
@@ -722,6 +1013,21 @@ export default function SessionPage() {
       : status === 'starting'
         ? '正在启动后端…'
         : '后端不可用';
+
+  // 问题编号：按用户消息顺序 #1 #2 ...；回复按 replyTo 找到它回答的是哪个问题
+  const questionOrder = new Map<string, number>();
+  const questionTexts = new Map<string, string>();
+  let questionSeq = 0;
+  for (const message of messages) {
+    if (message.role === 'user' && message.id) {
+      questionSeq += 1;
+      questionOrder.set(message.id, questionSeq);
+      questionTexts.set(
+        message.id,
+        message.content.length > 24 ? `${message.content.slice(0, 24)}…` : message.content
+      );
+    }
+  }
 
   return (
     <div className="flex h-screen flex-col px-5 py-3">
@@ -836,6 +1142,126 @@ export default function SessionPage() {
           <h1 className="text-sm font-semibold leading-tight text-foreground">会话</h1>
         </div>
         <div className="ml-auto flex items-center gap-2">
+          {questionOrder.size > 0 && (
+            <div className="relative">
+              <button
+                onClick={() => setShowQuestionList((v) => !v)}
+                title="快速跳到某个问题"
+                className="flex items-center gap-1 rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground hover:bg-primary hover:text-primary-foreground transition-all"
+              >
+                <span>问题 {questionOrder.size}</span>
+                <ChevronDown className="w-3 h-3" />
+              </button>
+              {showQuestionList && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setShowQuestionList(false)}
+                  />
+                  <div className="absolute right-0 top-full z-50 mt-1 w-72 rounded-lg border border-border bg-background shadow-lg">
+                    <div className="max-h-80 overflow-y-auto p-1">
+                      {[...questionOrder.entries()].map(([qid, no]) => (
+                        <button
+                          key={qid}
+                          onClick={() => {
+                            setShowQuestionList(false);
+                            document
+                              .getElementById(`q-${qid}`)
+                              ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          }}
+                          className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left text-xs text-muted-foreground hover:bg-muted"
+                        >
+                          <span className="shrink-0 rounded bg-primary/15 px-1 text-[10px] text-primary">
+                            #{no}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {questionTexts.get(qid) || ''}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+          <div className="relative">
+            <button
+              onClick={() => setShowSessionList((v) => !v)}
+              title="切换会话（其他会话可同时在后台运行）"
+              className="flex items-center gap-1 rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground hover:bg-primary hover:text-primary-foreground transition-all"
+            >
+              <List className="w-3 h-3" />
+              <span>会话</span>
+              {runningIds.size > 0 && (
+                <span className="rounded bg-[#00d4ff]/20 px-1 text-[10px] text-[#00d4ff]">
+                  {runningIds.size} 运行中
+                </span>
+              )}
+            </button>
+            {showSessionList && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setShowSessionList(false)}
+                />
+                <div className="absolute right-0 top-full z-50 mt-1 w-80 rounded-lg border border-border bg-background shadow-lg">
+                  <div className="max-h-96 overflow-y-auto p-1">
+                    {sessionEntries.map((entry) => {
+                      const active = entry.id === sessionId;
+                      const running = runningIds.has(entry.id);
+                      return (
+                        <button
+                          key={entry.id}
+                          onClick={() => switchSession(entry.id)}
+                          className={`flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-all ${
+                            active
+                              ? 'bg-primary/15 text-foreground'
+                              : 'text-muted-foreground hover:bg-muted'
+                          }`}
+                        >
+                          <span
+                            className={`mt-1 h-1.5 w-1.5 flex-shrink-0 rounded-full ${
+                              running
+                                ? 'animate-pulse bg-[#00d4ff]'
+                                : active
+                                  ? 'bg-primary'
+                                  : 'bg-muted-foreground/40'
+                            }`}
+                          />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate">
+                              {entry.title || '未命名会话'}
+                            </span>
+                            <span className="block truncate font-mono text-[10px] text-muted-foreground/70">
+                              {entry.id}
+                            </span>
+                          </span>
+                          {running && (
+                            <span className="flex-shrink-0 rounded bg-[#00d4ff]/15 px-1 text-[10px] text-[#00d4ff]">
+                              运行中
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="border-t border-border p-1">
+                    <button
+                      onClick={() => {
+                        setShowSessionList(false);
+                        newSession();
+                      }}
+                      className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                    >
+                      <Plus className="w-3 h-3" />
+                      新会话
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
           {editingTitle ? (
             <>
               <input
@@ -906,6 +1332,111 @@ export default function SessionPage() {
         </div>
       )}
 
+      {activeTasks.length > 0 || externalRuns.length > 0 ? (
+        <div className="mb-2 rounded-xl border border-primary/25 bg-primary/5 px-3 py-2">
+          <div className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
+            <AtomLogo className="h-3.5 w-3.5 animate-pulse" />
+            <span className="font-medium text-foreground">工作台</span>
+            <span>
+              {activeTasks.length + externalRuns.length} 个任务进行中
+              {externalRuns.length > 0 ? `（${externalRuns.length} 个外部智能体）` : ''}
+            </span>
+            <span className="ml-auto text-[11px]">可以继续发新问题，完成后回答会挂到对应问题下</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {externalRuns.map((run) => {
+              const elapsed = Math.max(
+                0,
+                Math.round((Date.now() - new Date(run.started_at).getTime()) / 1000)
+              );
+              const last = run.last_step;
+              return (
+                <div
+                  key={run.id}
+                  className="min-w-[220px] max-w-[360px] flex-1 rounded-lg border border-[#00d4ff]/40 bg-background/70 p-2 text-xs"
+                >
+                  <span className="block truncate text-foreground">
+                    监督 WorkBuddy：{run.task.length > 40 ? `${run.task.slice(0, 40)}…` : run.task}
+                  </span>
+                  <span className="mt-0.5 block truncate font-mono text-[11px] text-muted-foreground">
+                    {run.id} · 已运行 {elapsed}s
+                  </span>
+                  <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+                    {last
+                      ? `最近工具：${last.tool} ${last.input}`
+                      : '等待外部智能体开始…'}
+                  </span>
+                  <button
+                    onClick={() => void cancelExternalRun(run.id)}
+                    className="mt-1.5 rounded bg-[#ff4757]/10 px-2 py-0.5 text-[11px] text-[#ff4757] hover:bg-[#ff4757]/20"
+                  >
+                    取消
+                  </button>
+                </div>
+              );
+            })}
+            {activeTasks.map((task) => {
+              const questionNo = questionOrder.get(task.questionId);
+              const expanded = expandedTaskId === task.taskId;
+              const lastEvent = task.liveEvents[task.liveEvents.length - 1];
+              const elapsed = Math.max(
+                0,
+                Math.round((Date.now() - task.startedAt) / 1000)
+              );
+              return (
+                <div
+                  key={task.taskId}
+                  className={`min-w-[220px] max-w-[360px] flex-1 rounded-lg border bg-background/70 p-2 text-xs ${
+                    expanded ? 'border-primary' : 'border-border'
+                  }`}
+                >
+                  <button
+                    onClick={() => setExpandedTaskId(expanded ? null : task.taskId)}
+                    className="flex w-full items-start gap-1.5 text-left"
+                  >
+                    {expanded ? (
+                      <ChevronDown className="mt-0.5 h-3 w-3 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="mt-0.5 h-3 w-3 shrink-0 text-muted-foreground" />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-foreground">
+                        {questionNo !== undefined ? `#${questionNo} ` : ''}
+                        {task.message.length > 40 ? `${task.message.slice(0, 40)}…` : task.message}
+                      </span>
+                      <span className="mt-0.5 block truncate text-[11px] text-muted-foreground">
+                        {task.liveEvents.length === 0
+                          ? '正在思考…'
+                          : lastEvent?.type === 'tool_start'
+                            ? `→ ${toolLabel(lastEvent.tool)} ${toolDetail(lastEvent.input)}`
+                            : lastEvent?.type === 'phase'
+                              ? `◆ ${PHASE_LABELS[lastEvent.phase || ''] || lastEvent.phase}`
+                              : lastEvent?.type === 'llm'
+                                ? `◇ ${lastEvent.stage?.replace(/^操作 /, '') || 'LLM'}`
+                                : `处理中 · ${task.liveEvents.length} 条事件`}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-muted-foreground">{elapsed}s</span>
+                  </button>
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void cancelTask(task.taskId);
+                    }}
+                    className="mt-1.5 rounded bg-[#ff4757]/10 px-2 py-0.5 text-[11px] text-[#ff4757] hover:bg-[#ff4757]/20"
+                  >
+                    取消
+                  </button>
+                  {expanded && task.liveEvents.length > 0 && (
+                    <ProcessList events={task.liveEvents} />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : null}
+
       <div className="flex min-h-0 flex-1 flex-col">
           <div className="neural-card no-hover flex min-h-0 flex-1 flex-col p-0 overflow-hidden">
             <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3">
@@ -950,9 +1481,16 @@ export default function SessionPage() {
               ) : (
                 messages.map((message, index) => {
                   const isUser = message.role === 'user';
+                  const questionNumber = message.replyTo
+                    ? questionOrder.get(message.replyTo)
+                    : undefined;
+                  const questionText = message.replyTo
+                    ? questionTexts.get(message.replyTo)
+                    : undefined;
                   return (
                     <div
                       key={`${message.time}-${index}`}
+                      id={isUser && message.id ? `q-${message.id}` : undefined}
                       className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}
                     >
                       <div className={isUser ? 'max-w-[80%]' : 'w-full max-w-5xl'}>
@@ -961,6 +1499,25 @@ export default function SessionPage() {
                             <AtomLogo className="w-4 h-4 flex-shrink-0 mt-0.5" />
                           )}
                           <div className="min-w-0 flex-1">
+                            {!isUser && questionNumber !== undefined && (
+                              <button
+                                onClick={() =>
+                                  message.replyTo &&
+                                  document
+                                    .getElementById(`q-${message.replyTo}`)
+                                    ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+                                }
+                                title="跳到对应的问题"
+                                className="mb-1 flex max-w-full items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 text-[11px] text-primary hover:bg-primary/20"
+                              >
+                                <span className="shrink-0">回复 #{questionNumber}</span>
+                                {questionText && (
+                                  <span className="truncate text-primary/80">
+                                    · {questionText}
+                                  </span>
+                                )}
+                              </button>
+                            )}
                             <div
                               className={
                                 isUser
@@ -994,6 +1551,11 @@ export default function SessionPage() {
                                 isUser ? 'justify-end' : ''
                               }`}
                             >
+                              {isUser && message.id && questionOrder.get(message.id) !== undefined && (
+                                <span className="rounded bg-muted px-1.5 py-0.5 text-muted-foreground">
+                                  #{questionOrder.get(message.id)}
+                                </span>
+                              )}
                               <span>{fmtTime(message.time)}</span>
                               {message.intent?.task_type && (
                                 <span className="px-1.5 py-0.5 rounded bg-primary/10 text-primary">
@@ -1005,37 +1567,20 @@ export default function SessionPage() {
                                 </span>
                               )}
                             </div>
+                            {!isUser && message.process && message.process.length > 0 && (
+                              <details className="mt-1 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+                                <summary className="cursor-pointer select-none">
+                                  处理过程（{message.process.length} 条）
+                                </summary>
+                                <ProcessList events={message.process} />
+                              </details>
+                            )}
                           </div>
                         </div>
                       </div>
                     </div>
                   );
                 })
-              )}
-
-              {!sending && lastProcess.length > 0 && (
-                <details className="rounded-xl bg-muted/50 px-4 py-3 text-xs text-muted-foreground">
-                  <summary className="cursor-pointer select-none">
-                    上次处理过程（{lastProcess.length} 条）
-                  </summary>
-                  <ProcessList events={lastProcess} />
-                </details>
-              )}
-
-              {sending && (
-                <div className="flex justify-start">
-                  <div className="w-full max-w-2xl rounded-xl bg-muted px-4 py-3 text-sm text-muted-foreground">
-                    <div className="flex items-center gap-3">
-                      <AtomLogo className="w-4 h-4 animate-pulse" />
-                      <span>
-                        {liveEvents.length === 0
-                          ? 'Cortexia 正在思考…'
-                          : `正在处理 · ${liveEvents.length} 条事件`}
-                      </span>
-                    </div>
-                    {liveEvents.length > 0 && <ProcessList events={liveEvents} />}
-                  </div>
-                </div>
               )}
 
               {error && (
@@ -1087,7 +1632,7 @@ export default function SessionPage() {
                 />
                 <button
                   onClick={() => void send()}
-                  disabled={sending || (!input.trim() && chatFiles.length === 0) || !sessionId}
+                  disabled={(!input.trim() && chatFiles.length === 0) || !sessionId}
                   className="flex items-center gap-1.5 rounded-lg bg-primary px-4 py-2.5 text-sm text-primary-foreground transition-all hover:bg-primary/90 disabled:opacity-40"
                 >
                   <Send className="w-4 h-4" />

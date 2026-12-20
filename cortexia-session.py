@@ -505,7 +505,7 @@ class ConversationCompressor:
             f"对话记录：\n{conv_text}"
         )
         try:
-            summary_text = cx.call_llm_with_failover(self.cfg, self.tier, "你擅长提炼对话中的关键信息。", prompt).strip()
+            summary_text = cx.call_llm_with_failover(self.cfg, "你擅长提炼对话中的关键信息。", prompt).strip()
             if not summary_text:
                 return messages
             summary_msg = {
@@ -648,7 +648,7 @@ def generate_response(session: SessionState, user_text: str, on_token: callable 
     _pc = _time_mod.perf_counter
     _T0 = _pc()
 
-    intent = parse_intent(user_text, call_llm_fn=lambda p: cx.call_llm_with_failover(session.cfg, "primary", "你只输出 JSON，不回答任何其他问题。", p))
+    intent = parse_intent(user_text, call_llm_fn=lambda p: cx.call_llm_with_failover(session.cfg, "你只输出 JSON，不回答任何其他问题。", p))
     _T_last = _pc()
 
     COMPLEXITY_KW = ["分析", "对比", "为什么", "如何实现", "差异", "优缺点",
@@ -671,7 +671,7 @@ def generate_response(session: SessionState, user_text: str, on_token: callable 
                 "confidence 不应超过 0.65。\n"
                 f"用户消息：{user_text}"
             )
-            refine_result = cx.call_llm_with_failover(session.cfg, "capable",
+            refine_result = cx.call_llm_with_failover(session.cfg,
                                                        "你只输出 JSON，不回答其他问题。", refine_prompt).strip()
             if refine_result:
                 import json as _json
@@ -728,7 +728,7 @@ def generate_response(session: SessionState, user_text: str, on_token: callable 
         )
         try:
             response = cx.call_llm_with_failover(
-                session.cfg, session.tier,
+                session.cfg,
                 "你是一个友好的 AI 助手，当不确定用户意图时会礼貌地反问澄清。",
                 clarify_prompt
             ).strip()
@@ -744,7 +744,7 @@ def generate_response(session: SessionState, user_text: str, on_token: callable 
         print(f"\n{_DIM}  [brain] 检测到操作请求: {intent.task_type}/{intent.action}{_RST}")
 
         def _llm_wrapper(prompt: str) -> str:
-            return cx.call_llm_with_failover(session.cfg, session.tier,
+            return cx.call_llm_with_failover(session.cfg,
                                               "你是一个任务规划器，只输出 JSON，不要其他内容。", prompt) or "{}"
 
         try:
@@ -808,7 +808,7 @@ def generate_response(session: SessionState, user_text: str, on_token: callable 
             import concurrent.futures as _cf
             _llm_future = _cf.ThreadPoolExecutor(max_workers=1).submit(
                 cx.call_llm_with_failover,
-                session.cfg, session.tier,
+                session.cfg,
                 "你是一个能调用工具执行操作的 AI 助手。回答要简洁直接。",
                 final_prompt
             )
@@ -961,7 +961,7 @@ def generate_response(session: SessionState, user_text: str, on_token: callable 
     if intent.task_type == "chat":
         try:
             response = cx.call_llm_with_failover(
-                session.cfg, session.tier,
+                session.cfg,
                 "你是一个友好的AI助手。回答简洁自然，不要提及知识库、检索等内部信息。",
                 "对话上下文：" + str(conv_context) + "\n\n用户消息：" + str(user_text),
                 on_token=on_token,
@@ -1036,7 +1036,7 @@ def generate_response(session: SessionState, user_text: str, on_token: callable 
 
     try:
         response = cx.call_llm_with_failover(
-            session.cfg, session.tier,
+            session.cfg,
             system_prompt_tool, user_prompt,
             on_token=on_token,
             primary_override=session.primary_model or "",
@@ -1084,7 +1084,7 @@ def _analyze_turn(session: SessionState, user_text: str) -> dict:
     )
     try:
         result = cx.call_llm_with_failover(
-            session.cfg, session.tier, "你只输出 JSON，不回答任何其他问题。", prompt,
+            session.cfg, "你只输出 JSON，不回答任何其他问题。", prompt,
             primary_override=session.primary_model or "",
         ).strip()
         if result.startswith("```"):
@@ -1122,7 +1122,7 @@ def post_process(session: SessionState):
     print("正在从对话中提取笔记...")
     try:
         user_prompt = cx._EXTRACTION_USER_PROMPT.format(extracted_text=full_text[:8000])
-        result = cx.call_llm_with_failover(session.cfg, session.tier, cx._EXTRACTION_SYSTEM_PROMPT, user_prompt).strip()
+        result = cx.call_llm_with_failover(session.cfg, cx._EXTRACTION_SYSTEM_PROMPT, user_prompt).strip()
         if result and result != "NO_EXPERIENCE_FOUND":
             blocks = cx.parse_multi_type_result(result)
             if blocks:
@@ -1137,7 +1137,7 @@ def post_process(session: SessionState):
     print("\n正在生成会话总结...")
     try:
         response = cx.call_llm_with_failover(
-            session.cfg, session.tier,
+            session.cfg,
             "你是一位对话分析师。请严格按以下格式输出。",
             f"从以下对话提炼关键内容。\n\n{full_text[:4000]}\n\n"
             f"先写一段总结（主题、讨论了什么、经验引用、偏好变化）。\n"
@@ -1222,7 +1222,7 @@ def post_process(session: SessionState):
                 "5. 只输出 JSON：{\"keywords\": [{\"keyword\": \"词1\", \"dimension\": \"knowledge\"}, ...]}\n"
             )
             kw_result = cx.call_llm_with_failover(
-                session.cfg, session.tier, kw_prompt,
+                session.cfg, kw_prompt,
                 f"对话内容：\n{full_text[:6000]}"
             ).strip()
             import re as _re_chain
@@ -1457,7 +1457,7 @@ def _record_last_exchange_as_experience(session: SessionState, praise_text: str,
         '  "confidence": <0.0~1.0, 根据反馈强度和回答质量>,\n  "tags": ["标签1", "标签2"]\n}'
     )
     try:
-        result = cx.call_llm_with_failover(session.cfg, session.tier, "你只输出 JSON，不回答其他问题。", prompt).strip()
+        result = cx.call_llm_with_failover(session.cfg, "你只输出 JSON，不回答其他问题。", prompt).strip()
         if result.startswith("```"):
             result = result.split("\n", 1)[1] if "\n" in result else result[3:]
             result = result.rsplit("\n```", 1)[0] if "\n```" in result else result
@@ -1521,7 +1521,7 @@ def _analyze_feedback(session: SessionState, user_text: str, is_praise: bool, in
         "- behavior_rule: 如果用户给出了明确指令则填写，否则留空"
     )
     try:
-        result = cx.call_llm_with_failover(session.cfg, session.tier, "你只输出 JSON，不回答其他问题。", prompt).strip()
+        result = cx.call_llm_with_failover(session.cfg, "你只输出 JSON，不回答其他问题。", prompt).strip()
         if result.startswith("```"):
             result = result.split("\n", 1)[1] if "\n" in result else result[3:]
             result = result.rsplit("\n```", 1)[0] if "\n```" in result else result

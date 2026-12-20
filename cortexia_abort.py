@@ -25,6 +25,9 @@ _aborted = False
 _lock = threading.Lock()
 _monitor: threading.Thread | None = None
 _monitor_running = False
+# 按任务取消：question_id → 取消标志。全局标志之外支持只中止某一个任务，
+# 同一会话里其它任务不受影响（工作台卡片上的「取消」按钮用这个）。
+_task_aborted: dict[str, bool] = {}
 
 
 class Aborted(Exception):
@@ -78,14 +81,16 @@ def reset() -> None:
         _aborted = False
 
 
-def is_aborted() -> bool:
+def is_aborted(task_id: str | None = None) -> bool:
     with _lock:
+        if task_id and _task_aborted.get(task_id):
+            return True
         return _aborted
 
 
-def check() -> None:
+def check(task_id: str | None = None) -> None:
     """已中断则抛 Aborted。工具执行前调用。"""
-    if is_aborted():
+    if is_aborted(task_id):
         raise Aborted("用户中止了操作")
 
 
@@ -94,3 +99,27 @@ def abort() -> None:
     global _aborted
     with _lock:
         _aborted = True
+
+
+def abort_task(task_id: str) -> None:
+    """只中止某个任务（question_id），不影响同进程里的其它任务。"""
+    if not task_id:
+        return
+    with _lock:
+        _task_aborted[task_id] = True
+
+
+def reset_task(task_id: str) -> None:
+    """任务开始时清掉它自己的取消标志（全局标志不动）。"""
+    if not task_id:
+        return
+    with _lock:
+        _task_aborted.pop(task_id, None)
+
+
+def clear_task(task_id: str) -> None:
+    """任务结束后清掉它的取消标志，避免字典无限增长。"""
+    if not task_id:
+        return
+    with _lock:
+        _task_aborted.pop(task_id, None)

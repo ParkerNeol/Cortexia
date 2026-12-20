@@ -140,7 +140,6 @@ def test_capability_bundles():
     knowledge = capability_for(Route.KNOWLEDGE_TOPIC)
     assert knowledge.name == "knowledge"
     assert knowledge.memory_policy == MemoryPolicy.TOPIC
-    assert knowledge.model_tier == "capable"
 
     # 工具由 tool_mode 决定，与路由无关
     workspace = capability_for(Route.WORKSPACE_TOOL, tool_mode="auto")
@@ -183,16 +182,8 @@ def test_capability_bundles():
 
     assert isinstance(chat, CapabilityBundle)
 
-    assert capability_for(Route.SMALLTALK).model_tier == "fast"
     assert capability_for(Route.SMALLTALK).memory_policy == MemoryPolicy.NONE
-    assert capability_for(Route.PROFILE_QUESTION).model_tier == "fast"
     assert capability_for(Route.PROFILE_QUESTION).memory_policy == MemoryPolicy.PROFILE
-    assert capability_for(Route.KNOWLEDGE_TOPIC).model_tier == "capable"
-    assert capability_for(Route.RECALL).model_tier == "capable"
-    assert capability_for(Route.DEFAULT_CHAT).model_tier == "fast"
-    # 带工具时升到 capable：fast 档（xunfei / local-lumen）工具调用能力弱
-    assert capability_for(Route.WORKSPACE_TOOL, "ask").model_tier == "capable"
-    assert capability_for(Route.WORKSPACE_TOOL, "off").model_tier == "fast"
 
     print("  [OK] capability bundles")
 

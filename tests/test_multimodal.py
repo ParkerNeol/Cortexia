@@ -119,10 +119,10 @@ def test_vision_backend_selection_cross_tier():
         ]
     }
     assert cx.config_has_vision_backend(cfg, "fast") is True
-    vision_names = [b["name"] for b in cx._select_call_backends(cfg, "fast", True)]
+    vision_names = [b["name"] for b in cx._select_call_backends(cfg, True)]
     assert vision_names == ["capable-vision"], vision_names
-    text_names = [b["name"] for b in cx._select_call_backends(cfg, "fast", False)]
-    assert text_names == ["fast-text"], text_names
+    text_names = [b["name"] for b in cx._select_call_backends(cfg, False)]
+    assert text_names == ["fast-text", "capable-vision"], text_names
 
 
 def test_no_vision_backend():
@@ -134,7 +134,7 @@ def test_no_vision_backend():
         ]
     }
     assert cx.config_has_vision_backend(cfg, "fast") is False
-    assert cx._select_call_backends(cfg, "fast", True) == []
+    assert cx._select_call_backends(cfg, True) == []
 
 
 def _serve(payload: dict):
@@ -258,7 +258,7 @@ def test_operation_backend_accepts_content_parts():
                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]
         result = ops._call_backend(
             {"name": "x", "type": "openai_compat", "endpoint": "http://example.invalid"},
-            "m", "sys", content, "capable",
+            "m", "sys", content,
         )
     finally:
         ops._ai = original

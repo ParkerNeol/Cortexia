@@ -101,10 +101,19 @@ def _get_config():
 
 
 def _call_llm_with_failover(cfg, tier, system, user):
-    """调用 LLM（封装延迟导入）。"""
+    """调用 LLM（封装延迟导入）。tier 参数保留只为兼容旧调用方。"""
+    try:
+        import cortexia_llm_ops as llm_ops
+
+        if llm_ops.enabled():
+            text = llm_ops.call_operation("session.extract", system, user)
+            if text:
+                return text
+    except Exception:
+        pass
     mod = _load_ai_module()
     if mod and hasattr(mod, "call_llm_with_failover"):
-        return mod.call_llm_with_failover(cfg, tier, system, user)
+        return mod.call_llm_with_failover(cfg, system, user)
     return ""
 
 

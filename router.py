@@ -92,7 +92,6 @@ class CapabilityBundle:
     system_prompt: str
     allowed_tools: tuple[str, ...]
     memory_policy: MemoryPolicy
-    model_tier: str = "fast"
     tool_mode: str = "off"
     inject_user_profile: bool = False
     max_topic_results: int = 3
@@ -537,16 +536,12 @@ def capability_for(
     toolkits = _toolkits_for(route, mode, downgrade)
     tools = _tools_for_toolkits(toolkits)
     suffix = ("\n\n" + CONVERSATIONAL_PROMPT) if downgrade else ""
-    # fast 档（xunfei / local-lumen）工具调用能力弱，带工具时升到 capable
-    tier = "capable" if tools else "fast"
-
     if route in (Route.WORKSPACE_TOOL, Route.SHELL, Route.COMMAND):
         return CapabilityBundle(
             name="workspace",
             system_prompt=WORKSPACE_PROMPT + suffix,
             allowed_tools=tools,
             memory_policy=MemoryPolicy.HISTORY_ONLY,
-            model_tier=tier,
             tool_mode=mode,
             toolkits=toolkits,
         )
@@ -557,7 +552,6 @@ def capability_for(
             system_prompt=PROFILE_PROMPT + suffix,
             allowed_tools=tools,
             memory_policy=MemoryPolicy.PROFILE,
-            model_tier=tier,
             inject_user_profile=True,
             tool_mode=mode,
             toolkits=toolkits,
@@ -569,7 +563,6 @@ def capability_for(
             system_prompt=KNOWLEDGE_PROMPT + suffix,
             allowed_tools=tools,
             memory_policy=MemoryPolicy.TOPIC,
-            model_tier="capable",
             tool_mode=mode,
             toolkits=toolkits,
         )
@@ -580,7 +573,6 @@ def capability_for(
             system_prompt=KNOWLEDGE_PROMPT + suffix,
             allowed_tools=tools,
             memory_policy=MemoryPolicy.RECALL,
-            model_tier="capable",
             tool_mode=mode,
             toolkits=toolkits,
         )
@@ -591,7 +583,6 @@ def capability_for(
             system_prompt=SMALLTALK_PROMPT + suffix,
             allowed_tools=(),
             memory_policy=MemoryPolicy.NONE,
-            model_tier=tier,
         )
 
     return CapabilityBundle(
@@ -599,7 +590,6 @@ def capability_for(
         system_prompt=CHAT_PROMPT + suffix,
         allowed_tools=tools,
         memory_policy=MemoryPolicy.HISTORY_ONLY,
-        model_tier=tier,
         tool_mode=mode,
         toolkits=toolkits,
     )

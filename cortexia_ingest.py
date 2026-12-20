@@ -535,8 +535,8 @@ def ingest_paper(
             _spec.loader.exec_module(_cx_mod)
 
             cfg = _cx_mod.get_config()
-            _fast_bks = _cx_mod.get_backends_for_tier(cfg, "fast")
-            _chunk_bk = _fast_bks[0] if _fast_bks else None
+            _chunk_bks = _cx_mod.get_backends_for_tier(cfg)
+            _chunk_bk = _chunk_bks[0] if _chunk_bks else None
             # Scale chunk size for small-context local models
             _ck_size = 12000
             if _chunk_bk:
@@ -559,7 +559,13 @@ def ingest_paper(
                         _chunk_bk["api_key"], _chunk_bk["type"], _extra,
                     )
                 if not api_result or api_result.startswith("ERROR:"):
-                    api_result = _cx_mod.call_llm_with_failover(cfg, "fast", system_prompt, up)
+                    try:
+                        import cortexia_llm_ops as _llm_ops
+                        api_result = _llm_ops.call_operation("note.ingest", system_prompt, up)
+                    except Exception:
+                        api_result = ""
+                    if not api_result:
+                        api_result = _cx_mod.call_llm_with_failover(cfg, system_prompt, up)
                 if not api_result or api_result.strip() == "NO_EXPERIENCE_FOUND":
                     print(" 无内容", flush=True)
                     continue

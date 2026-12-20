@@ -1176,11 +1176,13 @@ class WorkspaceToolContext:
         workspace: Workspace | None = None,
         allowed_tools: tuple[str, ...] | None = None,
         session_id: str = "",
+        task_id: str = "",
     ):
         self.vault_dir = Path(vault_dir)
         self.workspace = workspace or Workspace()
         self.permission = permission
         self.session_id = session_id
+        self.task_id = task_id
         self.allowed_tools = (
             set(allowed_tools) if allowed_tools is not None else None
         )
@@ -1204,7 +1206,7 @@ class WorkspaceToolContext:
             else:
                 try:
                     import cortexia_abort
-                    cortexia_abort.check()
+                    cortexia_abort.check(self.task_id)
                     result = func(tool_input, self)
                 except PermissionDenied as exc:
                     result = {"error": str(exc), "denied": True}

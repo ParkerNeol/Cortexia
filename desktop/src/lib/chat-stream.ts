@@ -20,110 +20,137 @@ export interface LiveEvent {
   ms?: number;
   tokens?: number;
   stage?: string;
+  subagent?: number;
 }
 
-export interface StreamSnapshot {
+export interface TaskSnapshot {
+  taskId: string;
+  sessionId: string;
+  questionId: string;
+  message: string;
+  startedAt: number;
   active: boolean;
   liveEvents: LiveEvent[];
   finalResponse: string | null;
   finalIntent: IntentInfo | null;
   error: string | null;
-  /** 流结束但页面当时不在，等下次挂载时投递的最终回复 */
-  pending: { response: string; intent: IntentInfo | null } | null;
+  /** 回复是否已经投递进会话消息列表 */
+  delivered: boolean;
 }
 
 /**
- * 聊天流式控制（模块级，不随页面卸载销毁）。
+ * 任务流式控制（模块级，不随页面卸载销毁）。
  *
- * 会话页组件在路由切换时会卸载，但 fetch 流还在后端跑。这里把状态放模块级，
- * 页面只是订阅者：切走时流继续累积，回来时重订阅接上；流在页面不在时结束，
- * 最终回复存进 pending，回挂载后由页面投递进消息列表。
+ * 一个会话可以同时跑多个任务：每个任务一个 taskId（等于对应问题的 questionId），
+ * 各自独立的 fetch 流。会话页按 sessionId 订阅，工作台展示运行中的任务，
+ * 任务完成后由页面把回复挂回它对应的问题下面。
+ *
+ * 页面卸载时 fetch 流仍在后端跑，任务状态留在模块里；切回来重新订阅即可接上。
  */
 
-type Listener = (sessionId: string, snap: StreamSnapshot) => void;
+type Listener = (taskId: string, snap: TaskSnapshot) => void;
 
-const streams = new Map<string, StreamSnapshot>();
+const tasks = new Map<string, TaskSnapshot>();
 const listeners = new Set<Listener>();
+const MAX_TASKS = 60;
 
-function persistKey(sessionId: string): string {
-  return `cortexia.web.stream.${sessionId}`;
+function taskKey(taskId: string): string {
+  return `cortexia.web.task.${taskId}`;
 }
 
-/** 模块启动时恢复上次（整页重载）留下的流快照。
- *
- * 注意：整页重载后旧的 fetch 流已经死了，持久化的 active:true 不可能再
- * 由原循环改写回 false——必须在这里强制视为中断，否则页面永远卡在
- * “Cortexia 正在思考…”。只有 pending（已完成的回复）能跨重载投递。
- */
-function restoreStream(sessionId: string): void {
-  if (streams.has(sessionId)) return;
+function tasksIndexKey(sessionId: string): string {
+  return `cortexia.web.tasks.${sessionId}`;
+}
+
+function persistSnapshot(snap: TaskSnapshot): void {
   try {
-    const raw = window.localStorage.getItem(persistKey(sessionId));
-    if (!raw) return;
-    const data = JSON.parse(raw) as StreamSnapshot;
-    if (!data || typeof data !== 'object') return;
-    const interrupted = Boolean(data.active);
-    streams.set(sessionId, {
-      active: false,
-      liveEvents: [],
-      finalResponse: data.finalResponse ?? null,
-      finalIntent: data.finalIntent ?? null,
-      error: interrupted
-        ? '页面刷新或窗口重建，上一次回复已中断，可以重新发送'
-        : data.error ?? null,
-      pending: interrupted ? null : data.pending ?? null,
-    });
-    if (interrupted) window.localStorage.removeItem(persistKey(sessionId));
+    if (!snap.active && snap.delivered) {
+      window.localStorage.removeItem(taskKey(snap.taskId));
+      return;
+    }
+    window.localStorage.setItem(taskKey(snap.taskId), JSON.stringify(snap));
+  } catch {
+    // 存不下就靠内存态继续
+  }
+}
+
+function rememberInIndex(snap: TaskSnapshot): void {
+  try {
+    const key = tasksIndexKey(snap.sessionId);
+    const raw = window.localStorage.getItem(key);
+    const ids: string[] = Array.isArray(raw ? JSON.parse(raw) : []) ? JSON.parse(raw ?? '[]') : [];
+    if (!ids.includes(snap.taskId)) {
+      ids.push(snap.taskId);
+      window.localStorage.setItem(key, JSON.stringify(ids.slice(-MAX_TASKS)));
+    }
+  } catch {
+    // 索引失败不影响任务
+  }
+}
+
+/** 从 localStorage 恢复某会话留下的任务（整页重载后把进行中的标记为中断）。 */
+function restoreSessionTasks(sessionId: string): void {
+  try {
+    const raw = window.localStorage.getItem(tasksIndexKey(sessionId));
+    const ids = raw ? (JSON.parse(raw) as unknown) : [];
+    if (!Array.isArray(ids)) return;
+    for (const id of ids) {
+      if (typeof id !== 'string' || tasks.has(id)) continue;
+      const savedRaw = window.localStorage.getItem(taskKey(id));
+      if (!savedRaw) continue;
+      const data = JSON.parse(savedRaw) as TaskSnapshot;
+      if (!data || typeof data !== 'object' || !data.taskId) continue;
+      const interrupted = Boolean(data.active);
+      tasks.set(id, {
+        ...data,
+        active: false,
+        error: interrupted
+          ? '页面刷新或窗口重建，上一次回复已中断，可以重新发送'
+          : data.error ?? null,
+      });
+      if (interrupted) window.localStorage.removeItem(taskKey(id));
+    }
   } catch {
     // 损坏的记录忽略
   }
 }
 
-function snapshotOf(sessionId: string): StreamSnapshot {
-  return (
-    streams.get(sessionId) ?? {
-      active: false,
-      liveEvents: [],
-      finalResponse: null,
-      finalIntent: null,
-      error: null,
-      pending: null,
-    }
-  );
+function notify(taskId: string): void {
+  const snap = tasks.get(taskId);
+  if (!snap) return;
+  persistSnapshot(snap);
+  const copy = { ...snap };
+  for (const fn of listeners) fn(taskId, copy);
 }
 
-function notify(sessionId: string) {
-  const snap = { ...snapshotOf(sessionId) };
-  try {
-    window.localStorage.setItem(persistKey(sessionId), JSON.stringify(snap));
-  } catch {
-    // 存不下就靠内存态继续
+export function getTask(taskId: string): TaskSnapshot | null {
+  return tasks.get(taskId) ?? null;
+}
+
+export function listSessionTasks(sessionId: string): TaskSnapshot[] {
+  restoreSessionTasks(sessionId);
+  return Array.from(tasks.values())
+    .filter((t) => t.sessionId === sessionId)
+    .sort((a, b) => a.startedAt - b.startedAt);
+}
+
+export function markTaskDelivered(taskId: string): void {
+  const snap = tasks.get(taskId);
+  if (!snap) return;
+  snap.delivered = true;
+  persistSnapshot(snap);
+}
+
+/** 丢弃某个会话已结束的任务状态（会话列表历史清理时用） */
+export function clearSessionTasks(sessionId: string): void {
+  for (const [id, snap] of tasks) {
+    if (snap.sessionId === sessionId && !snap.active) tasks.delete(id);
   }
-  for (const fn of listeners) fn(sessionId, snap);
-}
-
-export function getStream(sessionId: string): StreamSnapshot {
-  restoreStream(sessionId);
-  return snapshotOf(sessionId);
-}
-
-/** 投递页面不在时结束的那条回复。投递过返回 null。 */
-export function consumePending(sessionId: string):
-  | { response: string; intent: IntentInfo | null }
-  | null {
-  restoreStream(sessionId);
-  const st = streams.get(sessionId);
-  // pending 取走即置空，本身就是一次性标记；不要再按 sessionId 记「已投递」，
-  // 否则同一会话第二次「切页期间完成的回复」会被吞掉。
-  if (!st?.pending) return null;
-  const reply = st.pending;
-  st.pending = null;
   try {
-    window.localStorage.removeItem(persistKey(sessionId));
+    window.localStorage.removeItem(tasksIndexKey(sessionId));
   } catch {
-    // 清理失败不影响投递
+    // 忽略
   }
-  return reply;
 }
 
 export function subscribe(fn: Listener): () => void {
@@ -132,6 +159,8 @@ export function subscribe(fn: Listener): () => void {
 }
 
 export interface StartOptions {
+  taskId: string;
+  questionId: string;
   message: string;
   sessionId: string;
   toolMode: string;
@@ -141,22 +170,36 @@ export interface StartOptions {
 }
 
 export function startStream(opts: StartOptions): void {
-  streams.set(opts.sessionId, {
+  const snap: TaskSnapshot = {
+    taskId: opts.taskId,
+    sessionId: opts.sessionId,
+    questionId: opts.questionId,
+    message: opts.message,
+    startedAt: Date.now(),
     active: true,
     liveEvents: [],
     finalResponse: null,
     finalIntent: null,
     error: null,
-    pending: null,
-  });
+    delivered: false,
+  };
+  tasks.set(opts.taskId, snap);
+  // 控制内存里保留的任务数（丢掉最早的已结束任务）
+  if (tasks.size > MAX_TASKS * 2) {
+    for (const [id, item] of tasks) {
+      if (tasks.size <= MAX_TASKS) break;
+      if (!item.active) tasks.delete(id);
+    }
+  }
+  rememberInIndex(snap);
   // 立即通知：首包 SSE 可能要几十秒才到，不先通知页面会以为没反应
-  notify(opts.sessionId);
+  notify(opts.taskId);
   void runStream(opts);
 }
 
 async function runStream(opts: StartOptions): Promise<void> {
-  const { sessionId } = opts;
-  const st = streams.get(sessionId);
+  const { taskId } = opts;
+  const st = tasks.get(taskId);
   if (!st) return;
   try {
     const res = await fetch('/api/chat/stream', {
@@ -164,7 +207,8 @@ async function runStream(opts: StartOptions): Promise<void> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         message: opts.message,
-        sessionId,
+        sessionId: opts.sessionId,
+        questionId: opts.questionId,
         toolMode: opts.toolMode,
         planMode: opts.planMode,
         history: opts.history,
@@ -213,17 +257,14 @@ async function runStream(opts: StartOptions): Promise<void> {
           st.liveEvents = [...st.liveEvents, event];
         }
       }
-      if (parts.length > 0) notify(sessionId);
+      if (parts.length > 0) notify(taskId);
     }
 
     st.active = false;
-    if (st.finalResponse != null) {
-      st.pending = { response: st.finalResponse, intent: st.finalIntent };
-    }
   } catch (err) {
     st.active = false;
     st.error = err instanceof Error ? err.message : String(err);
   } finally {
-    notify(sessionId);
+    notify(taskId);
   }
 }

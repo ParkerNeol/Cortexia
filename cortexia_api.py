@@ -17,6 +17,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 import uuid
 
 import yaml
@@ -67,7 +68,7 @@ from cortexia_skills import (
     skill_catalog_prompt,
 )
 from cortexia_plugins import plugin_tool_schemas
-from cortexia_subagent import SUBAGENT_TOOL_SCHEMA, run_subagent
+from cortexia_subagent import SUBAGENT_TOOL_SCHEMA, normalize_tasks, run_subagents_parallel
 import cortexia_outbox as proactive_outbox
 import cortexia_schedule as proactive_schedule
 from router import (
@@ -94,6 +95,7 @@ _SESSION_TOOLS_MAX = 500
 class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = None
+    question_id: Optional[str] = None
     stream: bool = False
     log_session: bool = False
     allow_tools: bool = False
@@ -141,6 +143,7 @@ class MemorySearchRequest(BaseModel):
 class ChatResponse(BaseModel):
     response: str
     session_id: str
+    question_id: Optional[str] = None
     intent: Optional[dict] = None
     cloud_result: Optional[dict] = None
 
@@ -216,6 +219,47 @@ app.add_middleware(
 
 # 会话存储（内存中，重启丢失 — 后续可加持久化）
 sessions: dict[str, dict] = {}
+
+# 单会话并发任务上限：多条问题可以同时跑，超出排队（避免把后端线程池打满）
+_SESSION_CONCURRENCY = 3
+_SESSION_SEMS: dict[str, threading.BoundedSemaphore] = {}
+_SESSION_ACTIVE: dict[str, int] = {}
+_sessions_lock = threading.RLock()
+
+
+def _session_sem(session_id: str) -> threading.BoundedSemaphore:
+    with _sessions_lock:
+        sem = _SESSION_SEMS.get(session_id)
+        if sem is None:
+            sem = threading.BoundedSemaphore(_SESSION_CONCURRENCY)
+            _SESSION_SEMS[session_id] = sem
+        return sem
+
+
+def _has_active_jobs(session_id: str) -> bool:
+    with _sessions_lock:
+        return _SESSION_ACTIVE.get(session_id, 0) > 0
+
+
+def _mark_session_job(session_id: str, delta: int) -> None:
+    with _sessions_lock:
+        value = _SESSION_ACTIVE.get(session_id, 0) + delta
+        if value <= 0:
+            _SESSION_ACTIVE.pop(session_id, None)
+        else:
+            _SESSION_ACTIVE[session_id] = value
+
+
+_HISTORY_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _session_history_lock(session_id: str) -> threading.RLock:
+    with _sessions_lock:
+        lock = _HISTORY_LOCKS.get(session_id)
+        if lock is None:
+            lock = threading.RLock()
+            _HISTORY_LOCKS[session_id] = lock
+        return lock
 
 # WebSocket 连接管理
 ws_connections: dict[str, list[WebSocket]] = {}
@@ -600,7 +644,7 @@ def _semantic_context(message: str, session_id: str,
                     "memory.semantic_recall", system_prompt, user_prompt)
             except Exception:
                 return cx.call_llm_with_failover(
-                    cfg, "capable", system_prompt, user_prompt)
+                    cfg, system_prompt, user_prompt)
 
         cg = ChainGraph()
         tails = list(cg.tails.values())
@@ -1479,7 +1523,24 @@ def _tool_system_prompt(bundle: CapabilityBundle, skills: dict | None = None,
         "如果 知识/ 里缺内容而 seed 里有，说明那是旧快照副本，要如实说明，不要否认那些笔记属于用户。"
         "用户已确认保留现状、不恢复旧快照，不要主动提议从 seed 恢复，也不要反复询问。"
         "需要读很多文件或大范围搜索、而你只需要结论时，用 subagent 把调研交给子代理，"
-        "它只返回摘要，不会把大量原始内容塞进你的上下文。"
+        "它只返回摘要，不会把大量原始内容塞进你的上下文；"
+        "互不依赖的多个调研任务可以放进 subagent 的 tasks 数组并行跑。"
+        "用户明确要把任务交给外部 agent 平台（WorkBuddy / CodeBuddy CLI 等）时，"
+        "先用 tool_search 找 ext_dispatch / ext_status / ext_accept；"
+        "外部任务在后台跑，用 ext_status 查进度，结束后用 ext_accept 验收。"
+        "外派判断：适合外派的是自包含的编码、批量处理、长调研、生成文件类任务，"
+        "预计超过 1-2 分钟且结果可验收（能靠文件/测试/构建/明确答案判断）；"
+        "不外派：需要链图/记忆/画像/日程的问题、几分钟内能答完的问答、"
+        "有副作用且需要审批的操作（发消息、删文件、控制本机界面）。"
+        "派发时任务描述必须自包含（路径、目标、验收方式），背景放 context；"
+        "先回复用户「已派给 WorkBuddy，进度看顶部工作台」，再调 ext_dispatch；"
+        "同一平台并发不超过 2 个。派发后用 ext_status 查进度，"
+        "结束后用 ext_accept 验收；验收失败时把 error 和 acceptance.reason 原文带回会话，"
+        "给用户两个选项：重派，或 Cortexia 自己做。"
+        "用户明确说「让 WorkBuddy 做 X」时不要自己动手做 X，直接派发并等验收；"
+        "普通问答不要触发外派。"
+        "用户问外部任务进度或结果时，先调 ext_status（不传 run_id 列出最近运行），"
+        "不要凭记忆回答。"
     )
     prompt += (
         "\n\n日程与提醒：后台会自动从对话里抽取日程并按时提醒，用户只是说「晚点提醒我」"
@@ -1581,7 +1642,8 @@ def _process_chat(message: str, history: list | None = None,
                   permission: ToolPermission | None = None,
                   session_id: str = "",
                   files: list[str] | None = None,
-                  on_event=None) -> tuple[str, dict, dict]:
+                  on_event=None,
+                  task_id: str = "") -> tuple[str, dict, dict]:
     """包一层事件汇：把本轮 LLM 计量和阶段进度推给流式端。"""
     import cortexia_llm_meter as llm_meter
 
@@ -1596,7 +1658,8 @@ def _process_chat(message: str, history: list | None = None,
     llm_meter.set_event_sink(emit if on_event is not None else None)
     try:
         return _process_chat_inner(message, history, allow_tools, tool_mode,
-                                   permission, session_id, files, emit)
+                                   permission, session_id, files, emit,
+                                   task_id=task_id)
     finally:
         llm_meter.clear_event_sink()
 
@@ -1606,7 +1669,8 @@ def _process_chat_inner(message: str, history: list | None = None,
                         permission: ToolPermission | None = None,
                         session_id: str = "",
                         files: list[str] | None = None,
-                        emit=None) -> tuple[str, dict, dict]:
+                        emit=None,
+                        task_id: str = "") -> tuple[str, dict, dict]:
     """处理聊天消息：路由 → 记忆上下文 → 模型原生 Function Calling → 回答。
 
     不做任何关键词意图推断：工具由 tool_mode 决定是否注入，
@@ -1633,7 +1697,6 @@ def _process_chat_inner(message: str, history: list | None = None,
 
     print(
         f"  [route] route={decision.route.value} "
-        f"tier={bundle.model_tier} "
         f"agent={routed.agent} "
         f"conv={decision.conversational} "
         f"tools={','.join(bundle.allowed_tools) or 'none'}",
@@ -1688,12 +1751,20 @@ def _process_chat_inner(message: str, history: list | None = None,
     cfg = cx.get_config()
     direct_vision = False
     try:
-        direct_vision = bool(cx.config_has_vision_backend(cfg, bundle.model_tier))
+        direct_vision = bool(cx.config_has_vision_backend(cfg))
     except Exception:
         direct_vision = False
 
     vision_ops = None
     vision_configured = False
+    try:
+        import cortexia_llm_config as _llm_cfg
+
+        def _modality_supports(modality, requirement):
+            return _llm_cfg.modality_supports(modality, requirement)
+    except Exception:
+        def _modality_supports(modality, requirement):
+            return False
     try:
         import cortexia_llm_ops as vision_ops
 
@@ -1710,12 +1781,16 @@ def _process_chat_inner(message: str, history: list | None = None,
                     models = cx._provider_models(provider)
                     if model_id:
                         vision_configured = any(
-                            model["id"] == model_id and model["supports_image"]
+                            model["id"] == model_id and (
+                                model["supports_image"]
+                                or _modality_supports(model.get("modality"), "vision"))
                             for model in models
                         )
                     else:
                         vision_configured = any(
-                            model["supports_image"] for model in models
+                            model["supports_image"]
+                            or _modality_supports(model.get("modality"), "vision")
+                            for model in models
                         )
                     break
     except Exception:
@@ -1817,7 +1892,8 @@ def _process_chat_inner(message: str, history: list | None = None,
         user_prompt = text_prompt
 
     if (tools or image_tool_available) and permission is not None:
-        ctx = WorkspaceToolContext(VAULT_DIR, permission, session_id=session_id)
+        ctx = WorkspaceToolContext(VAULT_DIR, permission, session_id=session_id,
+                                   task_id=task_id)
         trace: list = []
         skills = discover_skills()
         subagent_depth = 0
@@ -1870,7 +1946,23 @@ def _process_chat_inner(message: str, history: list | None = None,
             else:
                 deferred_registry[sname] = schema
 
+        def _emit_phase(phase: str, detail: str = "") -> None:
+            if emit is None:
+                return
+            try:
+                emit({"type": "phase", "phase": phase, "detail": detail})
+            except Exception:
+                pass
+
         def _execute_tool(name: str, tool_input: dict) -> dict:
+            if name == "ext_dispatch":
+                _emit_phase("external", "派发外部智能体任务")
+            elif name == "ext_status":
+                _emit_phase("external", "查看外部智能体进度")
+            elif name == "ext_accept":
+                _emit_phase("external", "验收外部智能体结果")
+            elif name == "ext_cancel":
+                _emit_phase("external", "取消外部智能体任务")
             if name == TOOL_SEARCH_NAME:
                 query = str(tool_input.get("query") or "")
                 try:
@@ -1945,16 +2037,22 @@ def _process_chat_inner(message: str, history: list | None = None,
             nonlocal subagent_depth
             if subagent_depth >= 1:
                 return {"error": "子代理不能再开子代理", "ok": False}
+            items = normalize_tasks(tool_input)
+            if not items:
+                return {"error": "缺少任务描述", "ok": False}
             subagent_depth += 1
             try:
-                # 子代理用独立的只读权限上下文，不共享主循环的 cwd
-                sub_perm = ToolPermission("readonly", permission.approver)
-                sub_ctx = WorkspaceToolContext(VAULT_DIR, sub_perm)
+                def _make_execute():
+                    # 每个子代理独立的只读权限上下文，不共享主循环的 cwd
+                    sub_perm = ToolPermission("readonly", permission.approver)
+                    sub_ctx = WorkspaceToolContext(VAULT_DIR, sub_perm)
 
-                def _sub_execute(tool_name: str, args: dict) -> dict:
-                    return sub_ctx.execute_one(tool_name, args)
+                    def _sub_execute(tool_name: str, args: dict) -> dict:
+                        return sub_ctx.execute_one(tool_name, args)
 
-                def _sub_event(event: dict) -> None:
+                    return _sub_execute
+
+                def _sub_event(event: dict, index: int) -> None:
                     # 只透传工具级进度，step 事件留给主循环，避免步数计数串位。
                     if emit is None:
                         return
@@ -1965,6 +2063,7 @@ def _process_chat_inner(message: str, history: list | None = None,
                     payload = {
                         "type": kind,
                         "tool": f"subagent:{inner}" if inner else "subagent",
+                        "subagent": index,
                     }
                     if kind == "tool_start":
                         payload["input"] = event.get("input") or {}
@@ -1973,20 +2072,35 @@ def _process_chat_inner(message: str, history: list | None = None,
                         payload["preview"] = event.get("preview") or ""
                     emit(payload)
 
-                res = run_subagent(
-                    str(tool_input.get("task") or ""),
+                results = run_subagents_parallel(
+                    items,
                     cfg,
-                    bundle.model_tier,
-                    _sub_execute,
+                    _make_execute,
                     cx.run_tool_loop,
-                    max_steps=int(tool_input.get("max_steps") or 12),
                     on_event=_sub_event,
                 )
             finally:
                 subagent_depth -= 1
-            if not res.ok:
-                return {"error": res.error, "ok": False}
-            return {"summary": res.summary, "steps": res.steps, "ok": True}
+
+            if len(results) == 1:
+                res = results[0]
+                if not res["ok"]:
+                    return {"error": res["error"], "ok": False}
+                return {"summary": res["summary"], "steps": res["steps"], "ok": True}
+            return {
+                "tasks": [
+                    {
+                        "index": res["index"],
+                        "task": res["task"],
+                        "ok": res["ok"],
+                        "summary": res["summary"] if res["ok"] else "",
+                        "steps": res["steps"],
+                        "error": res["error"],
+                    }
+                    for res in results
+                ],
+                "ok": any(res["ok"] for res in results),
+            }
 
         loop_tools = list(tools)
         if tools:
@@ -2038,7 +2152,6 @@ def _process_chat_inner(message: str, history: list | None = None,
                     loop_user_prompt = f"{loop_user_prompt}\n\n{hint}"
             response, tool_trace = cx.run_tool_loop(
                 cfg,
-                bundle.model_tier,
                 loop_prompt,
                 loop_user_prompt,
                 loop_tools,
@@ -2047,8 +2160,10 @@ def _process_chat_inner(message: str, history: list | None = None,
                 session_id=session_id,
                 on_event=emit,
                 requires_vision=requires_vision,
+                task_id=task_id,
             )
         except Exception as exc:
+            traceback.print_exc()
             response, tool_trace = f"处理出错: {exc}", []
         if trace:
             print(f"  [tools] {', '.join(item['tool'] for item in trace)}", flush=True)
@@ -2069,7 +2184,7 @@ def _process_chat_inner(message: str, history: list | None = None,
             emit({
                 "type": "phase",
                 "phase": "answer",
-                "detail": f"{bundle.model_tier} · {level}",
+                "detail": f"{level}",
             })
         try:
             import cortexia_llm_meter as _meter
@@ -2089,13 +2204,23 @@ def _process_chat_inner(message: str, history: list | None = None,
         else:
             answer_content = f"{user_prompt}\n\n{instruction}\n\n{constraint}"
         try:
-            response = cx.call_llm_with_failover(
-                cfg, bundle.model_tier,
+            import cortexia_llm_ops as _llm_ops
+
+            response = _llm_ops.call_operation(
+                "chat.answer",
                 _with_prefs(bundle.system_prompt, session_id),
                 answer_content,
                 requires_vision=requires_vision,
             ).strip()
+            if not response:
+                response = cx.call_llm_with_failover(
+                    cfg,
+                    _with_prefs(bundle.system_prompt, session_id),
+                    answer_content,
+                    requires_vision=requires_vision,
+                ).strip()
         except Exception as exc:
+            traceback.print_exc()
             response = f"处理出错: {exc}"
         finally:
             if _meter is not None:
@@ -2164,27 +2289,30 @@ def _store_request_attachments(req: ChatRequest, session_id: str) -> None:
 def _prepare_chat(req: ChatRequest) -> tuple[str, list, str, ToolPermission | None]:
     """准备一次聊天：会话、历史、工具模式、权限、附件落盘。chat 和 chat_stream 共用。"""
     session_id = _get_or_create_session(req.session_id)
-    server_history = list(sessions[session_id]["history"])
-    client_history = [
-        {"role": item.get("role"), "content": item.get("content")}
-        for item in (req.history or [])
-        if isinstance(item, dict)
-        and item.get("role") in ("user", "assistant")
-        and isinstance(item.get("content"), str)
-    ][-20:]
-    history = (
-        client_history if len(client_history) >= len(server_history) else server_history
-    )
-    if history:
-        sessions[session_id]["history"] = list(history)
+    with _session_history_lock(session_id):
+        server_history = list(sessions[session_id]["history"])
+        client_history = [
+            {"role": item.get("role"), "content": item.get("content")}
+            for item in (req.history or [])
+            if isinstance(item, dict)
+            and item.get("role") in ("user", "assistant")
+            and isinstance(item.get("content"), str)
+        ][-20:]
+        history = (
+            client_history if len(client_history) >= len(server_history) else server_history
+        )
+        if history:
+            sessions[session_id]["history"] = list(history)
 
     mode = (req.tool_mode or "").strip().lower()
     if mode not in VALID_MODES:
         mode = "auto" if req.allow_tools else "off"
 
     # 每轮对话开始清掉上一轮的 Esc 中断标志，否则一次误按会毒化后续所有操作
+    # 但同一会话里还有别的任务在跑时不 reset，避免把别人刚按下的中止信号吞掉
     import cortexia_abort
-    cortexia_abort.reset()
+    if not _has_active_jobs(session_id):
+        cortexia_abort.reset()
 
     permission = (
         ToolPermission(
@@ -2218,8 +2346,8 @@ def _spawn_background(label: str, fn) -> None:
     threading.Thread(target=run, daemon=True).start()
 
 
-def _background_call(cfg: dict, op_key: str, tier: str = "fast"):
-    """统一的 LLM 调用：优先走 llm_ops 配置，失败退回层级调度。"""
+def _background_call(cfg: dict, op_key: str, tier: str = ""):
+    """统一的 LLM 调用：优先走 llm_ops 配置，失败退回默认调度。"""
     def call(system_prompt: str, user_prompt: str) -> str:
         try:
             import cortexia_llm_ops as llm_ops
@@ -2230,7 +2358,7 @@ def _background_call(cfg: dict, op_key: str, tier: str = "fast"):
                     return text
         except Exception:
             pass
-        return cx.call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+        return cx.call_llm_with_failover(cfg, system_prompt, user_prompt)
 
     return call
 
@@ -2308,7 +2436,7 @@ def _capture_schedule_turn(message: str, session_id: str,
                     if not cfg:
                         return ""
                     return cx.call_llm_with_failover(
-                        cfg, "fast", system_prompt, user_prompt)
+                        cfg, system_prompt, user_prompt)
 
                 made = extract_and_create(
                     message, history=history[-6:],
@@ -2327,6 +2455,84 @@ def _capture_schedule_turn(message: str, session_id: str,
     threading.Thread(target=run, daemon=True).start()
 
 
+def _external_run_report(run: dict) -> str:
+    """外部智能体运行结束后的会话内报告（工作台卡片消失后用户还能看到结果）。"""
+    status = run.get("status") or ""
+    task = str(run.get("task") or "").strip()
+    task_short = task[:80] + ("…" if len(task) > 80 else "")
+    acc = run.get("acceptance") or {}
+    acc_status = str(acc.get("status") or "")
+    lines = [f"外部智能体任务结束（{run.get('id', '')}）：{task_short}"]
+    if status == "succeeded":
+        lines.append(f"状态：成功 · 验收：{acc_status or 'pending'}")
+        if acc.get("reason"):
+            lines.append(f"验收说明：{acc['reason']}")
+        result = str(run.get("result") or "").strip()
+        if result:
+            lines.append(f"结果：{result[:1200]}")
+        wb = run.get("write_back") or {}
+        if wb.get("done"):
+            lines.append(f"已写回链图（{wb.get('tail_id', '')}）")
+        elif acc_status == "failed":
+            lines.append("验收未通过：可以重派，或让 Cortexia 自己做。")
+        elif acc_status == "needs_review":
+            lines.append("验收待人工确认：可让 Cortexia 用 ext_accept 复核。")
+    else:
+        lines.append(f"状态：{status}")
+        if run.get("error"):
+            lines.append(f"错误：{run['error']}")
+        if acc.get("reason"):
+            lines.append(f"验收说明：{acc['reason']}")
+    return "\n".join(lines)
+
+
+def _report_finished_external_runs(session_id: str) -> None:
+    """把本会话派发、已结束但还没报告过的外部运行写进会话日志。
+
+    工作台卡片在 run 结束后消失，结果靠这里落进会话（历史页/日志都能看到）。
+    只处理 origin_session_id 匹配且 finished_at 晚于已报告标记的运行。
+    """
+    try:
+        import cortexia_external_agent as ext
+    except Exception:
+        return
+    try:
+        data = ext.status(None, root=VAULT_DIR)
+    except Exception:
+        return
+    runs = data.get("runs", []) if isinstance(data, dict) else []
+    if not runs:
+        return
+    marker = VAULT_DIR / ".cortexia" / "external_runs" / f"reported_{session_id}.json"
+    try:
+        reported = json.loads(marker.read_text(encoding="utf-8"))
+        if not isinstance(reported, dict):
+            reported = {}
+    except (OSError, ValueError):
+        reported = {}
+    changed = False
+    for run in runs:
+        if run.get("origin_session_id") != session_id:
+            continue
+        if run.get("status") == "running":
+            continue
+        run_id = str(run.get("id") or "")
+        finished = str(run.get("finished_at") or "")
+        if not run_id or not finished or reported.get(run_id) == finished:
+            continue
+        try:
+            _persist_turn(session_id, "assistant", _external_run_report(run))
+        except Exception:
+            continue
+        reported[run_id] = finished
+        changed = True
+    if changed:
+        try:
+            marker.write_text(json.dumps(reported, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+
 def _finalize_chat(session_id: str, req: ChatRequest, response: str,                   intent: dict, cloud_result: dict) -> ChatResponse:
     """记录一轮对话并构造响应。chat 和 chat_stream 共用。"""
     try:
@@ -2336,7 +2542,6 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
     except Exception:
         pass
     response = _idea_reminder(req.message, response, session_id)
-    sessions[session_id]["message_count"] += 1
     files = getattr(req, "files", None) or []
     notes = getattr(req, "attachment_notes", None) or []
     logged_message = req.message
@@ -2353,12 +2558,15 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
         names = [Path(f).name for f in files[:10] if str(f).strip()]
         if names:
             logged_message = f"{req.message}\n\n[附件] {'、'.join(names)}"
-    sessions[session_id]["history"].append({
-        "role": "user", "content": logged_message
-    })
-    sessions[session_id]["history"].append({
-        "role": "assistant", "content": response
-    })
+    with _session_history_lock(session_id):
+        sessions[session_id]["message_count"] += 1
+        sessions[session_id]["history"].append({
+            "role": "user", "content": logged_message
+        })
+        sessions[session_id]["history"].append({
+            "role": "assistant", "content": response
+        })
+        history_snapshot = list(sessions[session_id]["history"][:-2])
 
     # 会话内记忆和技能改进都在后台跑，不拖慢回复
     _spawn_background("session-memory", lambda: _update_session_memory(session_id))
@@ -2367,9 +2575,12 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
     if req.log_session:
         _persist_turn(session_id, "user", logged_message)
         _persist_turn(session_id, "assistant", response)
+        try:
+            _report_finished_external_runs(session_id)
+        except Exception:
+            pass
 
-    _capture_schedule_turn(req.message, session_id,
-                           list(sessions[session_id]["history"][:-2]))
+    _capture_schedule_turn(req.message, session_id, history_snapshot)
 
     main_cloud_name = ""
     notes_count = 0
@@ -2384,6 +2595,7 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
     return ChatResponse(
         response=response,
         session_id=session_id,
+        question_id=req.question_id,
         intent=intent if isinstance(intent, dict) else None,
         cloud_result={
             "main_cloud": main_cloud_name,
@@ -2409,6 +2621,7 @@ async def chat(req: ChatRequest):
             req.files,
         )
     except Exception as e:
+        traceback.print_exc()
         PERMISSION_BROKER.reject_scope(session_id)
         response = f"处理出错: {e}"
         intent = {}
@@ -2429,6 +2642,12 @@ async def chat_stream(req: ChatRequest):
         {"type": "error", "error": "..."}
     """
     session_id, history, mode, permission = _prepare_chat(req)
+    if req.question_id:
+        try:
+            import cortexia_abort
+            cortexia_abort.reset_task(req.question_id)
+        except Exception:
+            pass
 
     async def event_stream():
         queue: asyncio.Queue = asyncio.Queue()
@@ -2439,16 +2658,36 @@ async def chat_stream(req: ChatRequest):
             loop.call_soon_threadsafe(queue.put_nowait, event)
 
         def run() -> tuple[str, dict, dict]:
+            _mark_session_job(session_id, 1)
             try:
                 return _process_chat(
                     req.message, history, req.allow_tools, mode,
                     permission, session_id, files=req.files, on_event=on_event,
+                    task_id=req.question_id or "",
                 )
             except Exception as exc:
+                traceback.print_exc()
                 PERMISSION_BROKER.reject_scope(session_id)
                 return f"处理出错: {exc}", {}, {}
+            finally:
+                _mark_session_job(session_id, -1)
+                if req.question_id:
+                    try:
+                        import cortexia_abort
+                        cortexia_abort.clear_task(req.question_id)
+                    except Exception:
+                        pass
 
-        task = loop.run_in_executor(None, run)
+        sem = _session_sem(session_id)
+
+        def run_release() -> tuple[str, dict, dict]:
+            sem.acquire()
+            try:
+                return run()
+            finally:
+                sem.release()
+
+        task = loop.run_in_executor(None, run_release)
 
         while True:
             getter = asyncio.ensure_future(queue.get())
@@ -2477,6 +2716,7 @@ async def chat_stream(req: ChatRequest):
             "type": "response",
             "response": final.response,
             "session_id": final.session_id,
+            "question_id": final.question_id,
             "intent": final.intent,
         }
         yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -2489,14 +2729,18 @@ async def chat_stream(req: ChatRequest):
 
 
 @app.post("/abort")
-async def abort_current_operation():
+async def abort_current_operation(task_id: Optional[str] = None):
     """急停：中止当前正在执行的工具操作（远程控制用）。
 
     工具循环在每步执行前检查该标志，已置位就返回 aborted。
     下一轮对话开始时 _prepare_chat 会自动 reset。
+    传 task_id（question_id）时只中止那一个任务，同会话其它任务不受影响。
     """
     import cortexia_abort
 
+    if task_id:
+        cortexia_abort.abort_task(task_id)
+        return {"status": "aborted", "task_id": task_id}
     cortexia_abort.abort()
     return {"status": "aborted"}
 
@@ -3101,6 +3345,7 @@ async def websocket_chat(websocket: WebSocket, session_id: str):
                 })
 
             except Exception as e:
+                traceback.print_exc()
                 await websocket.send_json({"type": "error", "content": f"处理出错: {e}"})
 
             finally:

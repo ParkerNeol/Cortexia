@@ -641,7 +641,16 @@ def _parse_operations(raw: str) -> list[dict]:
     return [op for op in ops if isinstance(op, dict)]
 
 
-def _default_call_llm(system: str, user: str, tier: str = "fast") -> str:
+def _default_call_llm(system: str, user: str, tier: str = "") -> str:
+    try:
+        import cortexia_llm_ops as llm_ops
+
+        if llm_ops.enabled():
+            text = llm_ops.call_operation("schedule.extract", system, user)
+            if text:
+                return text
+    except Exception:
+        pass
     try:
         from cortexia_session_extract import _call_llm
         return _call_llm(system, user, tier=tier)

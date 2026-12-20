@@ -22,6 +22,71 @@ from __future__ import annotations
 
 SUPPORTED_TYPES = ("openai", "openai_compat", "anthropic")
 
+# 模型模态：设置页下拉的 7 个选项，存进模型的 modality 字段。
+# 旧配置没有 modality 时由 supports_image / multimodal / kind 推导。
+MODALITIES = (
+    "multimodal",      # 多模态
+    "text",            # 纯文本
+    "image_understand",  # 图像（理解）
+    "image_generate",    # 图像（生成）
+    "image_both",        # 图像（理解+生成）
+    "decision",        # 决策
+    "embedding",       # 向量
+)
+
+MODALITY_LABELS = {
+    "multimodal": "多模态",
+    "text": "纯文本",
+    "image_understand": "图像（理解）",
+    "image_generate": "图像（生成）",
+    "image_both": "图像（理解+生成）",
+    "decision": "决策",
+    "embedding": "向量",
+}
+
+# 每种模态能胜任的操作要求：vision=需要看图，chat=对话/推理，embedding=向量
+MODALITY_CAPABILITIES = {
+    "multimodal": {"chat", "vision"},
+    "text": {"chat"},
+    "image_understand": {"chat", "vision"},
+    "image_generate": {"chat", "image_generate"},
+    "image_both": {"chat", "vision", "image_generate"},
+    "decision": {"chat"},
+    "embedding": {"embedding"},
+}
+
+
+def norm_modality(value) -> str:
+    kind = str(value or "").strip().lower()
+    return kind if kind in MODALITIES else ""
+
+
+def model_modality(model: dict) -> str:
+    """模型的模态。显式 modality 优先；旧配置按 kind / supports_image / multimodal 推导。"""
+    if not isinstance(model, dict):
+        return "text"
+    explicit = norm_modality(model.get("modality"))
+    if explicit:
+        return explicit
+    if model_kind(model) == "embedding":
+        return "embedding"
+    if model.get("supports_image") is True or model.get("supports_vision") is True:
+        return "multimodal"
+    if model.get("multimodal") is True:
+        return "multimodal"
+    return "text"
+
+
+def modality_supports(modality: str, requirement: str) -> bool:
+    """模态是否满足操作要求。requirement 空 / chat 时任何对话模型都行。"""
+    req = str(requirement or "").strip().lower()
+    if not req:
+        return True
+    caps = MODALITY_CAPABILITIES.get(norm_modality(modality) or "text", {"chat"})
+    if req == "chat":
+        return "chat" in caps
+    return req in caps
+
 
 def norm_type(value) -> str:
     kind = str(value or "").strip().lower()

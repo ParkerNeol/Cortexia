@@ -246,7 +246,8 @@ export async function chatStreamWithCortexia(  message: string,
   history: ChatHistoryItem[] = [],
   toolMode: ToolMode = 'off',
   planMode: boolean = false,
-  files: string[] = []
+  files: string[] = [],
+  questionId: string = ''
 ): Promise<Response> {
   await ensureBackend();
   const res = await fetch(`${CORTEXIA_API_URL}/chat/stream`, {
@@ -255,6 +256,7 @@ export async function chatStreamWithCortexia(  message: string,
     body: JSON.stringify({
       message,
       session_id: sessionId,
+      question_id: questionId || undefined,
       log_session: true,
       allow_tools: toolMode !== 'off',
       tool_mode: toolMode,
@@ -311,4 +313,17 @@ export async function replyPermission(
     );
   }
   if (!json.ok) throw new Error('审批请求已失效或已被处理');
+}
+
+export async function abortTask(taskId?: string): Promise<void> {
+  await ensureBackend();
+  const url = new URL(`${CORTEXIA_API_URL}/abort`);
+  if (taskId) url.searchParams.set('task_id', taskId);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`中止失败 (${res.status})`);
 }

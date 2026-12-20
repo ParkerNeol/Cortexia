@@ -44,6 +44,7 @@ coverage/
 .cortexia/insights/
 .cortexia/wecom_inbox/
 .cortexia/hardware.json
+.cortexia/external_agents.json
 .cortexia/embedding_index.json
 .cortexia/sch_layout/
 
@@ -150,3 +151,6 @@ workflows/
 
 # EDA 扩展脚手架（独立仓库，不入主库）
 eda-extension/
+
+# 外部 agent 运行记录与临时工作区（运行数据）
+.cortexia/external_runs/

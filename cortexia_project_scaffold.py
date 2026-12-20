@@ -63,12 +63,12 @@ except ImportError:
     _slugify = lambda s: re.sub(r'[^\w一-鿿-]', '-', s.strip())[:48]
 
 
-def _call_llm(system: str, user: str, tier: str = "capable") -> str:
+def _call_llm(system: str, user: str, tier: str = "") -> str:
     """统一 LLM 调用。"""
     if _llm:
         try:
             cfg = get_config()
-            return _llm(cfg, tier, system, user)
+            return _llm(cfg, system, user)
         except Exception as e:
             print(f"  [LLM error] {e}")
             return ""

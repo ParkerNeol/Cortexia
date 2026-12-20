@@ -28,6 +28,13 @@ enables:
 - `ch_orders`：立创订单列表；带 order_code 看详情
 - `ch_import_order`：按订单号导入，默认 dry_run，先看计划再执行
 - `ch_import_xlsx`：从订单导出的 XLSX 导入
+- `ch_lcsc_search`：立创商城搜料（料号/型号/品牌/封装/库存/阶梯价），本地没命中或选型时用
+- `ch_lcsc_detail`：按 productId 看商品详情（品牌、目录、封装、最小包装）
+- `ch_lcsc_price` / `ch_lcsc_stock`：按 C 编号批量查阶梯价 / 实时库存
+- `ch_lcsc_bom_search`：按型号批量匹配立创料号
+- `ch_lcsc_bom_submit` / `ch_lcsc_bom_result`：上传 BOM 文件自动匹配，再用 bom_uuid 查结果
+- `ch_lcsc_enquiry`：询价（create / info / pre_order）
+- `ch_lcsc_pre_order`：现货预下单，返回下单链接，调用前先向用户确认清单
 - `ch_settings_get` / `ch_settings_set`：子类别、位置前缀、参数定义
 - `ch_credentials`：保存 LCSC appId/accessKey/secretKey 到服务端
 - `ch_export`：导出 JSON/CSV 到 workspace/exports/
@@ -40,6 +47,8 @@ enables:
 4. 导入订单：先 `ch_import_order(order_code, dry_run=true)`，把 create/inbound/skip 数量报给用户；用户确认后再 `dry_run=false`。
    已存在条目默认 strategy=inbound（入库并保留参数）；要更新参数用 update；不想动已存在用 skip。
 5. 导入失败提示凭据缺失：让用户在设置页「LCSC API 凭据」填，或让用户把凭据给你后调 `ch_credentials`。
+6. 选型找料：本地 `ch_search` 没命中，用 `ch_lcsc_search` 搜立创；拿到 C 编号后用 `ch_lcsc_stock` / `ch_lcsc_price` 确认有货和价格。
+7. BOM 匹配：`ch_lcsc_bom_search` 适合少量型号；整份 BOM 用 `ch_lcsc_bom_submit(file_path)` 再 `ch_lcsc_bom_result(bom_uuid)`。
 
 ## 服务管理
 
@@ -54,4 +63,4 @@ enables:
 - 页面里的旧数据：页面以服务端为准，刷新即可；不要从浏览器 localStorage 迁数据（首次打开会自动提示迁移一次）。
 - 不要把 ch_* 的返回包成自己的话术重复一遍；字段直接用用户能懂的说法：剩 3 个、阈值 10、位置 R-012。
 
-最后校验: 2026-12-17
+最后校验: 2026-12-20

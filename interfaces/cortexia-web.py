@@ -48,7 +48,7 @@ class WatchdogThread(threading.Thread):
                 self.stats["processed"] += 1
                 return
             up = cx._EXTRACTION_USER_PROMPT.format(extracted_text=text)
-            r = cx.call_llm_with_failover(cfg, "fast", cx._EXTRACTION_SYSTEM_PROMPT, up).strip()
+            r = cx.call_llm_with_failover(cfg, cx._EXTRACTION_SYSTEM_PROMPT, up).strip()
             if r != "NO_EXPERIENCE_FOUND":
                 for nt, fm, body in cx.parse_multi_type_result(r):
                     slug = cx.slugify(fm.get("title", "") or f.stem)
@@ -280,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         cfg = cx.get_config()
         up = cx._EXTRACTION_USER_PROMPT.format(extracted_text=text)
-        r = cx.call_llm_with_failover(cfg, "fast", cx._EXTRACTION_SYSTEM_PROMPT, up).strip()
+        r = cx.call_llm_with_failover(cfg, cx._EXTRACTION_SYSTEM_PROMPT, up).strip()
         if r == "NO_EXPERIENCE_FOUND":
             self._json({"count": 0, "notes": [], "summary": "无"})
             return
@@ -329,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             if text and len(text) >= 50:
                 cfg = cx.get_config()
                 up = cx._EXTRACTION_USER_PROMPT.format(extracted_text=text)
-                r = cx.call_llm_with_failover(cfg, "fast", cx._EXTRACTION_SYSTEM_PROMPT, up).strip()
+                r = cx.call_llm_with_failover(cfg, cx._EXTRACTION_SYSTEM_PROMPT, up).strip()
                 if r != "NO_EXPERIENCE_FOUND":
                     for nt, fm, body_block in cx.parse_multi_type_result(r):
                         slug = cx.slugify(fm.get("title", "") or dest.stem)
@@ -354,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
             path_desc = start.stem
             if links:
                 path_desc += " -> " + " -> ".join(links[:3])
-            result = cx.call_llm_with_failover(cfg, "capable",
+            result = cx.call_llm_with_failover(cfg,
                 "你擅长发现跨领域联系。",
                 f"笔记：{start.stem}\n内容：{body[:1000]}\n漫游：{path_desc}\n请发现跨领域模式。"
             )

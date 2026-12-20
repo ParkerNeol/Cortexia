@@ -305,7 +305,7 @@ def _provider_models(provider: dict) -> list[dict]:
     """把供应商配置里的模型列表规范化。
 
     新配置用 models 数组；旧配置从 model / model_map 推导。
-    每个模型：{id, tier, supports_image, multimodal}
+    每个模型：{id, tier, supports_image, multimodal, modality}
     """
     if not isinstance(provider, dict):
         return []
@@ -315,7 +315,7 @@ def _provider_models(provider: dict) -> list[dict]:
     seen: set[str] = set()
 
     def add(model_id, tier, supports, multimodal, api_type="", max_tokens=0,
-            api="", kind="chat"):
+            api="", kind="chat", modality=""):
         mid = str(model_id or "").strip()
         if not mid or mid in seen:
             return
@@ -327,11 +327,27 @@ def _provider_models(provider: dict) -> list[dict]:
             mt = int(max_tokens or 0)
         except (TypeError, ValueError):
             mt = 0
+        try:
+            import cortexia_llm_config as _llm_cfg
+            mod = _llm_cfg.norm_modality(modality)
+            if not mod:
+                mod = _llm_cfg.model_modality({
+                    "modality": "",
+                    "kind": kind,
+                    "supports_image": supports,
+                    "multimodal": multimodal,
+                })
+        except Exception:
+            mod = str(modality or "").strip().lower() or (
+                "embedding" if str(kind) == "embedding"
+                else "multimodal" if supports or multimodal else "text"
+            )
         models.append({
             "id": mid,
             "tier": _model_tier(tier, default_tier),
             "supports_image": bool(supports),
             "multimodal": bool(multimodal),
+            "modality": mod,
             "type": kind_value,
             "api": str(api or "").strip(),
             "kind": "embedding" if str(kind) == "embedding" else "chat",
@@ -356,7 +372,8 @@ def _provider_models(provider: dict) -> list[dict]:
                 item.get("type") or item.get("api_type"),
                 item.get("max_tokens"),
                 item.get("api") or item.get("api_id") or "",
-                kind)
+                kind,
+                item.get("modality") or "")
     if models:
         return models
 
@@ -381,8 +398,9 @@ def _backend_entry(provider: dict, model: dict) -> dict:
 
         api = llm_cfg.resolve_api(provider, model)
         kind = llm_cfg.model_kind(model)
+        modality = llm_cfg.model_modality(model)
     except Exception:
-        api, kind = {}, "chat"
+        api, kind, modality = {}, "chat", str(model.get("modality") or "text")
     bk = model.get("type") or api.get("type") or provider.get("type", "anthropic")
     endpoint = api.get("endpoint") or provider.get("endpoint", "")
     auth_header = api.get("auth_header") or provider.get("auth_header", "")
@@ -412,6 +430,7 @@ def _backend_entry(provider: dict, model: dict) -> dict:
         "enabled": True,
         "supports_vision": supports,
         "multimodal": bool(model.get("multimodal")),
+        "modality": modality,
         "max_tokens": max_tokens,
         "capabilities": ["vision"] if supports else [],
     }
@@ -437,30 +456,47 @@ def _all_backend_entries(cfg: dict, kind: str = "chat") -> list[dict]:
     return entries
 
 
-def _backend_model(b: dict, tier: str) -> str:
-    """选模型：优先 models 数组，其次 model_map，最后默认 model。"""
+def _modality_supports(modality: str, requirement: str) -> bool:
+    try:
+        import cortexia_llm_config as _llm_cfg
+        return _llm_cfg.modality_supports(modality, requirement)
+    except Exception:
+        req = str(requirement or "").strip().lower()
+        mod = str(modality or "text").strip().lower()
+        if not req or req == "chat":
+            return mod != "embedding"
+        if req == "vision":
+            return mod in ("multimodal", "image_understand", "image_both")
+        return True
+
+
+def _entry_modality(entry: dict) -> str:
+    """后端条目的模态：优先显式 modality，否则按视觉标记推导。"""
+    explicit = str(entry.get("modality") or "").strip().lower()
+    if explicit:
+        return explicit
+    if entry.get("kind") == "embedding":
+        return "embedding"
+    if entry.get("supports_vision") or entry.get("supports_image"):
+        return "multimodal"
+    return "text"
+
+
+def _backend_model(b: dict, tier: str = "") -> str:
+    """选模型：优先 models 数组里第一个对话模型，其次 model_map，最后默认 model。"""
     models = b.get("models")
     if isinstance(models, list) and models:
         normalized = _provider_models(b)
-        if tier:
-            for model in normalized:
-                if model["tier"] == tier:
-                    return model["id"]
-        if tier == "primary":
-            for wanted in ("capable", "fast"):
-                for model in normalized:
-                    if model["tier"] == wanted:
-                        return model["id"]
+        for model in normalized:
+            if (model.get("kind") or "chat") == "chat":
+                return model["id"]
         if normalized:
             return normalized[0]["id"]
 
     model = b.get("model", "")
     mm = b.get("model_map")
     if isinstance(mm, dict):
-        keys = [tier, "default"]
-        if tier == "primary":
-            keys.extend(["capable", "fast"])
-        for key in keys:
+        for key in ("default", "primary", "fast", "capable"):
             value = mm.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()
@@ -475,7 +511,6 @@ LLM_429_BACKOFF = 4.0
 
 def call_llm_with_failover(
     cfg: dict,
-    tier: str,
     system_prompt: str,
     user_prompt: str,
     on_token: callable = None,
@@ -483,92 +518,27 @@ def call_llm_with_failover(
     exclude: set[str] | None = None,
     requires_vision: bool = False,
 ) -> str:
-    """Call LLM with automatic tier-based backend selection and failover.
+    """Call LLM with backend failover.
 
-    Tries each backend in priority order within the requested tier first.
-    If all backends in the tier fail, cascades to ALL backends across all tiers.
+    Tries backends in priority order (primary_backend first), cascading to all
+    backends on failure. requires_vision 时只尝试具备视觉能力的后端。
 
     exclude: 跳过这些后端名；用于对冲调用，避免慢后端被重复请求。
-
-    On failure (empty response, "ERROR:" prefix), prints a warning and tries
-    the next backend.
 
     Returns the first successful response string.
     If ALL backends fail, returns "ERROR: All N backends failed. Last: ..."
     Never calls sys.exit().
     """
     excluded = set(exclude or ())
-    # ---- Primary mode: 先用主力模型，失败后自动 fallback 到所有后端 ----
-    if tier == "primary":
-        primary = get_primary_backend(cfg, primary_override)
-        primary_name = primary_override or cfg.get("primary_backend", "")
-        last_err = ""
-        if (primary and primary.get("name") not in excluded
-                and (not requires_vision or backend_supports_vision(primary))):
-            model = _backend_model(primary, "primary")
-            _meter.set_backend_hint(f"{primary.get('name', '?')} · {model}")
-            extra = f"{primary['endpoint']}|{model}" if primary["type"] in ("openai", "openai_compat") else ""
-            try:
-                result = call_llm(
-                    system_prompt, user_prompt,
-                    primary["api_key"], primary["type"], extra,
-                    on_token=on_token,
-                    auth_header=primary.get("auth_header", ""),
-                    auth_prefix=primary.get("auth_prefix", None),
-                    model_override=model,
-                    endpoint_override=primary.get("endpoint", ""),
-                    tier="primary",
-                    backend_name=primary.get("name", ""),
-                    max_tokens_override=int(primary.get("max_tokens") or 0),
-                )
-            except Exception as e:
-                result = f"ERROR: {e}"
-            if result and not result.startswith("ERROR:"):
-                _llm_log(f"  [LLM] OK {primary.get('name', '?')}")
-                return result
-            last_err = result[:100] if result else "(empty)"
-            _llm_log(
-                f"Primary backend ({primary.get('name', '?')}) failed "
-                f"({last_err}) — cascading to all backends"
-            )
-        # 主力失败 → 用所有后端的全部模型（排除已试的主力）
-        backends = _all_backend_entries(cfg)
-        if primary_name:
-            backends = [b for b in backends if b.get("name") != primary_name]
-        if excluded:
-            backends = [b for b in backends if b.get("name") not in excluded]
-        if requires_vision:
-            backends = [b for b in backends if backend_supports_vision(b)]
-        if not backends:
-            if requires_vision:
-                return "ERROR: 没有支持视觉的 LLM 后端"
-            return f"ERROR: Primary backend failed. {last_err}"
-        _llm_log(f"  [LLM] Fallback: trying {len(backends)} remaining backend(s)")
-        _meter.set_backend_hint("")
-        tier_ids = set()  # primary fallback 没有 tier 限定，全部视为跨 tier
+    backends = _all_backend_entries(cfg)
+    primary_name = primary_override or cfg.get("primary_backend", "")
+    if primary_name:
+        backends.sort(key=lambda b: 0 if b.get("name") == primary_name else 1)
+    if excluded:
+        backends = [b for b in backends if b.get("name") not in excluded]
+    if requires_vision:
+        backends = [b for b in backends if _backend_supports_vision(b)]
 
-    else:
-        # Tier 内的后端
-        backends = get_backends_for_tier(cfg, tier)
-        # 跨 tier 兜底（去重）
-        all_backends = get_backends_for_tier(cfg, "")
-        seen_ids = set()
-        tier_ids = set()
-        for b in backends:
-            bid = (b.get("type", ""), b.get("endpoint", ""), b.get("model", ""))
-            tier_ids.add(bid)
-            seen_ids.add(bid)
-        for b in all_backends:
-            bid = (b.get("type", ""), b.get("endpoint", ""), b.get("model", ""))
-            if bid not in seen_ids:
-                seen_ids.add(bid)
-                backends.append(b)
-        if excluded:
-            backends = [b for b in backends if b.get("name") not in excluded]
-        if requires_vision:
-            backends = [b for b in backends if backend_supports_vision(b)]
-
-    # primary fallback 的 backends 已排除主力，无需再去重
     if not backends:
         if requires_vision:
             return "ERROR: 没有支持视觉的 LLM 后端"
@@ -579,20 +549,13 @@ def call_llm_with_failover(
     total = len(backends)
     _meter.set_backend_hint("")
     for i, b in enumerate(backends):
-        model = _backend_model(b, tier)
+        model = _backend_model(b)
         if b["type"] in ("openai", "openai_compat"):
             extra = f"{b['endpoint']}|{model}"
         else:
             extra = ""
 
-        # 标记是否跨 tier
-        bid = (b.get("type", ""), b.get("endpoint", ""), b.get("model", ""))
-        is_fallback = bid not in tier_ids
         label = f"  [LLM] → 后端 {i+1}/{total} ({b.get('name', '?')})"
-        if is_fallback:
-            label += " (跨 tier 兜底)"
-
-        # 流式输出：所有后端都尝试流式；如果一个后端部分成功（已有 tokens）则立即返回
         _meter.set_backend_hint(f"{b.get('name', '?')} · {model}")
         for attempt in range(LLM_429_RETRIES + 1):
             try:
@@ -604,7 +567,6 @@ def call_llm_with_failover(
                     auth_prefix=b.get("auth_prefix", None),
                     model_override=model,
                     endpoint_override=b.get("endpoint", ""),
-                    tier=tier,
                     backend_name=b.get("name", ""),
                     max_tokens_override=int(b.get("max_tokens") or 0),
                 )
@@ -637,7 +599,6 @@ def call_llm_with_failover(
 
 def _call_llm_with_preferred(
     cfg: dict,
-    tier: str,
     system_prompt: str,
     user_prompt: str,
     preferred_backend: dict | None = None,
@@ -649,7 +610,7 @@ def _call_llm_with_preferred(
     """
     if preferred_backend:
         b = preferred_backend
-        model = _backend_model(b, tier)
+        model = _backend_model(b)
         if b["type"] in ("openai", "openai_compat"):
             extra = f"{b['endpoint']}|{model}"
         else:
@@ -661,12 +622,11 @@ def _call_llm_with_preferred(
             auth_prefix=b.get("auth_prefix"),
             model_override=model if b["type"] not in ("openai", "openai_compat") else "",
             endpoint_override=b.get("endpoint", "") if b["type"] not in ("openai", "openai_compat") else "",
-            tier=tier,
         )
         if result and not result.startswith("ERROR:"):
             return result
     # Fallback to normal failover
-    return call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+    return call_llm_with_failover(cfg, system_prompt, user_prompt)
 
 
 # ---------------------------------------------------------------------------
@@ -676,7 +636,6 @@ def _call_llm_with_preferred(
 
 def call_llm_parallel(
     cfg: dict,
-    tier: str,
     tasks: list[tuple[str, str]],
     max_workers: int = 3,
 ) -> list[str]:
@@ -690,7 +649,7 @@ def call_llm_parallel(
     results: list[str | None] = [None] * len(tasks)
 
     def _run_one(idx: int, sp: str, up: str) -> None:
-        results[idx] = call_llm_with_failover(cfg, tier, sp, up)
+        results[idx] = call_llm_with_failover(cfg, sp, up)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         fs = [
@@ -1323,13 +1282,12 @@ def _openai_messages(system_prompt: str, tool_messages: list) -> list:
 
 def _call_anthropic_tools(
     backend: dict,
-    tier: str,
     system_prompt: str,
     tool_messages: list,
     tools: list,
 ) -> tuple[str, list, str]:
     """Anthropic 协议一次请求。返回 (文本, 工具调用, 错误)。"""
-    model = _backend_model(backend, tier)
+    model = _backend_model(backend)
     payload = {
         "model": model,
         "max_tokens": int(backend.get("max_tokens") or LLM_MAX_TOKENS),
@@ -1393,13 +1351,12 @@ def _call_anthropic_tools(
 
 def _call_openai_tools(
     backend: dict,
-    tier: str,
     system_prompt: str,
     tool_messages: list,
     tools: list,
 ) -> tuple[str, list, str]:
     """OpenAI 兼容协议一次请求。返回 (文本, 工具调用, 错误)。"""
-    model = _backend_model(backend, tier)
+    model = _backend_model(backend)
     endpoint = (backend.get("endpoint") or "").rstrip("/")
     if not endpoint:
         return "", [], "endpoint 未配置"
@@ -1479,14 +1436,22 @@ def _call_openai_tools(
     return message.get("content") or "", calls, ""
 
 
-def _select_call_backends(cfg: dict, tier: str, requires_vision: bool = False,
+def _backend_supports_vision(backend: dict) -> bool:
+    """后端是否具备看图能力：视觉标记或模态属于理解类。"""
+    if backend_supports_vision(backend):
+        return True
+    return _modality_supports(_entry_modality(backend), "vision")
+
+
+def _select_call_backends(cfg: dict, requires_vision: bool = False,
                           backend_name: str = "", model: str = "") -> list[dict]:
     """工具调用选后端。
 
-    给了 backend_name/model（来自设置页「工具循环」操作）时，把选中的
-    （供应商, 模型）条目插到最前面，其余仍作为失败兜底；带图请求只留视觉后端。
+    所有启用供应商的对话模型按优先级排；给了 backend_name/model（来自设置页
+    「工具循环」操作）时，把选中的（供应商, 模型）条目插到最前面，其余仍作为
+    失败兜底；带图请求只留视觉后端。
     """
-    backends = get_backends_for_tier(cfg, tier)
+    backends = get_backends_for_tier(cfg)
     if (backend_name or model) and not requires_vision:
         chosen = None
         for b in backends:
@@ -1504,17 +1469,15 @@ def _select_call_backends(cfg: dict, tier: str, requires_vision: bool = False,
                     continue
                 if provider.get("enabled", True) is False:
                     continue
-                models = _provider_models(provider)
+                models = [
+                    m for m in _provider_models(provider)
+                    if (m.get("kind") or "chat") == "chat"
+                ]
                 pick = None
                 if model:
                     pick = next((m for m in models if m.get("id") == model), {"id": model})
-                else:
-                    pick = next((
-                        m for m in models
-                        if _model_tier(m.get("tier"), provider.get("tier") or "fast") == tier
-                    ), None)
-                    if pick is None and models:
-                        pick = models[0]
+                elif models:
+                    pick = models[0]
                 if pick:
                     chosen = _backend_entry(provider, pick)
                 break
@@ -1526,21 +1489,11 @@ def _select_call_backends(cfg: dict, tier: str, requires_vision: bool = False,
             ]
     if not requires_vision:
         return backends
-    seen = {
-        (b.get("type", ""), b.get("endpoint", ""), b.get("model", ""))
-        for b in backends
-    }
-    for b in get_backends_for_tier(cfg, ""):
-        key = (b.get("type", ""), b.get("endpoint", ""), b.get("model", ""))
-        if key not in seen:
-            seen.add(key)
-            backends.append(b)
-    return [b for b in backends if backend_supports_vision(b)]
+    return [b for b in backends if _backend_supports_vision(b)]
 
 
 def call_llm_with_tools(
     cfg: dict,
-    tier: str,
     system_prompt: str,
     tool_messages: list,
     tools: list,
@@ -1548,35 +1501,36 @@ def call_llm_with_tools(
     backend_name: str = "",
     model: str = "",
 ) -> tuple[str, list, str]:
-    """按 tier 依次尝试后端，返回第一个成功的 (文本, 工具调用, 错误)。
+    """依次尝试后端，返回第一个成功的 (文本, 工具调用, 错误)。
 
     模型原生 Function Calling：由模型自己决定调用哪个工具，不做任何前置意图推断。
     429 限流是瞬时的，同一个后端重试几次再换下一个。
     requires_vision: 消息里带图片时，只尝试声明了视觉能力的后端。
     backend_name/model: 设置页「工具循环」操作选定的后端/模型，命中时置顶优先。
     """
-    backends = _select_call_backends(cfg, tier, requires_vision, backend_name, model)
+    backends = _select_call_backends(cfg, requires_vision, backend_name, model)
     if not backends:
         return "", [], ("没有支持视觉的 LLM 后端" if requires_vision
                         else "没有可用的 LLM 后端")
     last_error = ""
     for backend in backends:
         kind = backend.get("type", "anthropic")
-        _meter.set_backend_hint(f"{backend.get('name', '?')} · {_backend_model(backend, tier)}")
+        model_name = _backend_model(backend)
+        _meter.set_backend_hint(f"{backend.get('name', '?')} · {model_name}")
         for attempt in range(TOOL_CALL_RETRIES + 1):
             started = time.time()
             if kind in ("openai", "openai_compat"):
                 text, calls, error = _call_openai_tools(
-                    backend, tier, system_prompt, tool_messages, tools
+                    backend, system_prompt, tool_messages, tools
                 )
             else:
                 text, calls, error = _call_anthropic_tools(
-                    backend, tier, system_prompt, tool_messages, tools
+                    backend, system_prompt, tool_messages, tools
                 )
             _meter.record(
                 backend=backend.get("name", "?"),
-                model=_backend_model(backend, tier),
-                tier=tier,
+                model=model_name,
+                tier="",
                 ok=not error,
                 started_at=started,
                 prompt_text=(system_prompt or "") + _messages_meter_text(tool_messages),
@@ -1603,7 +1557,6 @@ def call_llm_with_tools(
 
 def run_tool_loop(
     cfg: dict,
-    tier: str,
     system_prompt: str,
     user_prompt: str,
     tools: list,
@@ -1612,6 +1565,7 @@ def run_tool_loop(
     session_id: str = "",
     on_event=None,
     requires_vision: bool = False,
+    task_id: str = "",
 ) -> tuple[str, list]:
     """模型自主调用工具的多轮循环。
 
@@ -1633,7 +1587,7 @@ def run_tool_loop(
     messages: list = [{"role": "user", "content": user_prompt}]
     trace: list = []
     try:
-        vision_capable = bool(_select_call_backends(cfg, tier, requires_vision=True))
+        vision_capable = bool(_select_call_backends(cfg, requires_vision=True))
     except Exception:
         vision_capable = requires_vision
     repeat_counts: dict[tuple, int] = {}
@@ -1641,14 +1595,12 @@ def run_tool_loop(
     # 留空则沿用会话层级的默认后端。
     loop_backend = ""
     loop_model = ""
-    call_tier = tier
     try:
         import cortexia_llm_ops as _llm_ops
 
         _loop_sel = _llm_ops.resolve("tools.loop", cfg)
         loop_backend = _loop_sel.get("backend") or ""
         loop_model = _loop_sel.get("model") or ""
-        call_tier = _loop_sel.get("tier") or tier
     except Exception:
         pass
     loop_cfg = cfg.get("tool_loop") or {}
@@ -1697,8 +1649,14 @@ def run_tool_loop(
             break
         step += 1
         _emit({"type": "step", "step": step, "max": max_steps})
+        try:
+            import cortexia_abort
+            if cortexia_abort.is_aborted(task_id or None):
+                return "操作已中止。", trace
+        except Exception:
+            pass
         messages = _clear_old_tool_results(messages)
-        messages = _compact_tool_messages(cfg, tier, messages)
+        messages = _compact_tool_messages(cfg, messages)
         try:
             import cortexia_llm_meter as _lm
 
@@ -1708,7 +1666,7 @@ def run_tool_loop(
             _lm = None
         try:
             text, calls, error = call_llm_with_tools(
-                cfg, call_tier, system_prompt, messages, tools,
+                cfg, system_prompt, messages, tools,
                 requires_vision=requires_vision,
                 backend_name=loop_backend, model=loop_model)
         finally:
@@ -1755,6 +1713,12 @@ def run_tool_loop(
             tool_input = call.get("input") or {}
             count, reminder = _repeat_reminder(repeat_counts, name, tool_input)
             _emit({"type": "tool_start", "tool": name, "input": tool_input})
+            try:
+                import cortexia_abort
+                if cortexia_abort.is_aborted(task_id or None):
+                    return "操作已中止。", trace
+            except Exception:
+                pass
             executed = False
             if name in strategy_blocked or fail_streak.get(name, 0) >= STRATEGY_BLOCK_AT:
                 result = {
@@ -1891,7 +1855,7 @@ def run_tool_loop(
         "content": "工具调用步数已用尽。请基于以上工具结果直接回答用户，不要再调用工具。",
     })
     text, _, error = call_llm_with_tools(
-        cfg, call_tier, system_prompt, messages, [], requires_vision=requires_vision,
+        cfg, system_prompt, messages, [], requires_vision=requires_vision,
         backend_name=loop_backend, model=loop_model)
     if error:
         return f"ERROR: {error}", trace
@@ -2009,7 +1973,7 @@ def _clear_old_tool_results(messages: list) -> list:
     return out if changed else messages
 
 
-def _compact_tool_messages(cfg: dict, tier: str, messages: list) -> list:
+def _compact_tool_messages(cfg: dict, messages: list) -> list:
     """工具循环内压缩：超预算时把旧段折叠成一条结构化摘要。
 
     保留第一条用户消息（原始任务）和最近若干条消息，中间部分交给 LLM 摘要。
@@ -2028,9 +1992,16 @@ def _compact_tool_messages(cfg: dict, tier: str, messages: list) -> list:
 
     transcript = _render_transcript(middle)
     try:
-        summary = call_llm_with_failover(
-            cfg, tier, "你是一个上下文压缩器。", f"{transcript}\n\n{_COMPACT_INSTRUCTION}"
+        import cortexia_llm_ops as _llm_ops
+
+        summary = _llm_ops.call_operation(
+            "chat.compact", "你是一个上下文压缩器。",
+            f"{transcript}\n\n{_COMPACT_INSTRUCTION}",
         )
+        if not summary:
+            summary = call_llm_with_failover(
+                cfg, "你是一个上下文压缩器。", f"{transcript}\n\n{_COMPACT_INSTRUCTION}"
+            )
     except Exception:
         summary = ""
 
@@ -2890,24 +2861,14 @@ def _get_note_concepts(note_path: Path, cfg: dict, tier: str = "fast",
     try:
         if preferred_backend:
             result = _call_llm_with_preferred(
-                cfg, tier, "你是一个概念提取器。", prompt, preferred_backend
+                cfg, "你是一个概念提取器。", prompt, preferred_backend
             )
             if result and not result.startswith("ERROR:"):
                 data = _parse_json_block(result)
                 if data:
                     return {"concepts": data.get("concepts", [])[:5], "summary": data.get("summary", "")[:50]}
-        if tier == "fast":
-            backends = get_backends_for_tier(cfg, "fast")
-            if backends:
-                b = backends[0]
-                extra = f"{b['endpoint']}|{b['model']}"
-                result = call_llm("你是一个概念提取器。", prompt, b["api_key"], b["type"], extra)
-                if result and not result.startswith("ERROR:"):
-                    data = _parse_json_block(result)
-                    if data:
-                        return {"concepts": data.get("concepts", [])[:5], "summary": data.get("summary", "")[:50]}
         # fallback
-        result = call_llm_with_failover(cfg, tier, "你是一个概念提取器。", prompt).strip()
+        result = call_llm_with_failover(cfg, "你是一个概念提取器。", prompt).strip()
         if result and not result.startswith("ERROR:"):
             data = _parse_json_block(result)
             if data:
@@ -3537,7 +3498,7 @@ def cmd_pattern_extract(args, vault_dir: Path) -> None:
     )
 
     print("正在调用 AI 进行模式提取...")
-    result = call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+    result = call_llm_with_failover(cfg, system_prompt, user_prompt)
 
     # Save result
     output_dir = vault_dir / "元笔记"
@@ -3587,7 +3548,7 @@ def cmd_adversarial(args, vault_dir: Path) -> None:
     )
 
     print("正在调用 AI 进行对抗质疑...")
-    result = call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+    result = call_llm_with_failover(cfg, system_prompt, user_prompt)
 
     print(f"\n{'=' * 50}")
     print(f"对抗质疑结果")
@@ -3656,7 +3617,7 @@ def cmd_weekly_review(args, vault_dir: Path) -> None:
     )
 
     print(f"\n找到 {len(notes)} 条本周经验笔记，正在调用 AI 生成复盘...")
-    result = call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+    result = call_llm_with_failover(cfg, system_prompt, user_prompt)
 
     # Save result
     output_dir = vault_dir / "元笔记" / "每周复盘"
@@ -3734,8 +3695,8 @@ def _process_ingest_file(
 
     # Step 3: Determine chunk backend and size, then chunk
     chunk_backend = None
-    # 指定了优先后端（Web 端按任务选后端）时不再走本地 fast 分块，整篇交给该后端
-    _fast_bks = [] if preferred_backend else get_backends_for_tier(cfg, "fast")
+    # 指定了优先后端（Web 端按任务选后端）时不再走本地分块，整篇交给该后端
+    _fast_bks = [] if preferred_backend else get_backends_for_tier(cfg)
     if _fast_bks:
         chunk_backend = _fast_bks[0]
         # 探测本地后端是否可用（5s 超时），避免死等 120s 才放弃
@@ -3804,7 +3765,7 @@ def _process_ingest_file(
                     print(f"\n  [{chunk_tag}] 本地模型失败")
                     result = ""
             else:
-                result = _call_llm_with_preferred(cfg, tier, system_prompt, user_prompt, preferred_backend)
+                result = _call_llm_with_preferred(cfg, system_prompt, user_prompt, preferred_backend)
         except SystemExit:
             print(f"\n  [{chunk_tag}] API 调用失败")
             chunk_errors += 1
@@ -3861,14 +3822,14 @@ def _process_ingest_file(
         _consecutive_errs = 0
         print(f" ✓ +{new_count}条", flush=True)
 
-    # 中途跳出（后端挂了）：剩余文本整段发给 capable 后端，不分块
+    # 中途跳出（后端挂了）：剩余文本整段发给默认后端，不分块
     if _consecutive_errs >= 2 and chunk_idx < len(chunks) - 1:
         _remaining_text = "\n\n".join(c[1] for c in chunks[chunk_idx:])
-        print(f"\n  [{label}] 本地后端中断，剩余 {len(_remaining_text)} 字符整段交由 capable 后端...")
+        print(f"\n  [{label}] 本地后端中断，剩余 {len(_remaining_text)} 字符整段交由默认后端...")
         try:
             _sys = _EXTRACTION_SYSTEM_PROMPT
             _usr = _EXTRACTION_USER_PROMPT.format(extracted_text=_remaining_text)
-            _result = _call_llm_with_preferred(cfg, tier, _sys, _usr, preferred_backend)
+            _result = _call_llm_with_preferred(cfg, _sys, _usr, preferred_backend)
             if _result and not _result.startswith("ERROR:"):
                 _result = _result.strip()
                 if _result != "NO_EXPERIENCE_FOUND":
@@ -3879,9 +3840,9 @@ def _process_ingest_file(
                         if _slug and _slug not in seen_slugs:
                             seen_slugs.add(_slug)
                             all_type_blocks.append((_note_type, _fm, _body))
-                    print(f"  ✓ +{len(_blocks or [])}条（capable 后端）")
+                    print(f"  ✓ +{len(_blocks or [])}条（默认后端）")
         except Exception:
-            print(f"  [{label}] capable 后端正段提取失败")
+            print(f"  [{label}] 默认后端正段提取失败")
 
     # After all chunks processed: decide what to do
     if not all_type_blocks:
@@ -3893,13 +3854,13 @@ def _process_ingest_file(
             stats["errors"] = 1
             return stats
         elif chunk_backend and is_multi_chunk:
-            # Fast backend returned "无内容" for all chunks — retry with capable tier
-            print(f"  [{label}] fast tier 无提取结果，降级到 capable tier 重试...")
+            # 第一个后端全块无内容 — 换默认后端重试
+            print(f"  [{label}] 默认后端无提取结果，换默认调度重试...")
             chunks = chunk_text(text)  # use default larger chunk size
             all_type_blocks.clear()
             seen_slugs.clear()
             chunk_errors = 0
-            chunk_backend = None  # force capable tier path
+            chunk_backend = None  # 走默认后端路径
             # Jump back into the chunk loop (reuse the same loop below)
             # We handle this by setting up and re-entering the for loop
             for chunk_idx, chunk_text_content, cs, ce in chunks:
@@ -3922,7 +3883,7 @@ def _process_ingest_file(
                             f"只需提取当前片段中的内容。避免推导之前或之后片段未提及的信息。"
                         )
                     user_prompt = _EXTRACTION_USER_PROMPT.format(extracted_text=chunk_text_content)
-                    result = _call_llm_with_preferred(cfg, tier, system_prompt, user_prompt, preferred_backend)
+                    result = _call_llm_with_preferred(cfg, system_prompt, user_prompt, preferred_backend)
                 except SystemExit:
                     print(f"\n  [{chunk_tag}] API 调用失败")
                     chunk_errors += 1
@@ -3961,7 +3922,7 @@ def _process_ingest_file(
                 print(f" +{new_c}条", flush=True)
             # After retry, re-evaluate
             if not all_type_blocks:
-                print(f"  [{label}] 跳过: capable tier 也无提取结果")
+                print(f"  [{label}] 跳过: 默认后端也无提取结果")
                 if not dry_run:
                     write_ignore_note(file_path, "文本中未包含任何可提取的内容", vault_dir)
                     move_to_processed(file_path, vault_dir)
@@ -4238,7 +4199,7 @@ def cmd_ingest(args, vault_dir: Path) -> None:
 
     # Decide: parallel or sequential?
     # Get available backends
-    backends = get_backends_for_tier(cfg, tier)
+    backends = get_backends_for_tier(cfg)
     num_backends = len(backends) if backends else 1
 
     if preferred_backend:
@@ -4357,24 +4318,17 @@ def cmd_ingest(args, vault_dir: Path) -> None:
 # Commands: fuse, chat, watch, auto-review
 # ---------------------------------------------------------------------------
 
-def get_backends_for_tier(cfg: dict, tier: str = "capable") -> list[dict]:
-    """Return ALL backends matching the requested tier, sorted by priority.
+def get_backends_for_tier(cfg: dict, tier: str = "") -> list[dict]:
+    """Return ALL enabled chat backends, sorted by priority.
 
+    tier 参数保留只为兼容旧调用方，不再按层级过滤。
     Each backend dict has fully-populated keys (type, api_key, endpoint, model, priority).
-    If no backends match the tier, returns ALL backends as fallback.
     If no llm_backends array, synthesises one entry from legacy config fields.
     Never raises.
     """
     backends = cfg.get("llm_backends")
     if isinstance(backends, list) and backends:
-        entries = _all_backend_entries(cfg)
-        if tier:
-            candidates = [entry for entry in entries if entry.get("tier") == tier]
-            if not candidates:
-                candidates = entries
-        else:
-            candidates = entries
-        return candidates
+        return _all_backend_entries(cfg)
 
     # Legacy single-backend config
     bk = cfg.get("llm_backend", "anthropic")
@@ -4390,9 +4344,10 @@ def get_backends_for_tier(cfg: dict, tier: str = "capable") -> list[dict]:
         "priority": 0,
         "capacity": 1,
         "context_size": 0,
-        "tier": tier,
+        "tier": "",
         "enabled": True,
         "supports_vision": backend_supports_vision(cfg),
+        "modality": "multimodal" if backend_supports_vision(cfg) else "text",
         "capabilities": [],
     }]
 
@@ -4409,7 +4364,8 @@ def config_has_vision_backend(cfg: dict, tier: str = "") -> bool:
         for b in backends:
             if not isinstance(b, dict) or b.get("enabled", True) is False:
                 continue
-            if any(model.get("supports_image") for model in _provider_models(b)):
+            if any(_modality_supports(model.get("modality"), "vision")
+                   or model.get("supports_image") for model in _provider_models(b)):
                 return True
         return False
     return backend_supports_vision(cfg)
@@ -4437,7 +4393,10 @@ def get_primary_backend(cfg: dict, primary_override: str = "") -> dict | None:
         return None
     models = _provider_models(b)
     if models:
-        chosen = next((m for m in models if m["tier"] == "capable"), models[0])
+        chosen = next(
+            (m for m in models if (m.get("kind") or "chat") == "chat"),
+            models[0],
+        )
         return _backend_entry(b, chosen)
 
     bk = b.get("type", "openai_compat")
@@ -4455,16 +4414,17 @@ def get_primary_backend(cfg: dict, primary_override: str = "") -> dict | None:
         "tier": b.get("tier", "fast"),
         "supports_vision": supports,
         "multimodal": False,
+        "modality": "multimodal" if supports else "text",
         "capabilities": ["vision"] if supports else [],
     }
 
 
-def _llm_prep(cfg: dict, tier: str = "capable") -> tuple[str, str, str]:
-    """Legacy: return (api_key, backend, extra) for the FIRST matching backend.
+def _llm_prep(cfg: dict, tier: str = "") -> tuple[str, str, str]:
+    """Legacy: return (api_key, backend, extra) for the FIRST backend.
 
     Kept for backward compatibility. New code should use call_llm_with_failover().
     """
-    backends = get_backends_for_tier(cfg, tier)
+    backends = get_backends_for_tier(cfg)
     if not backends:
         return "", "", ""
     b = backends[0]
@@ -4536,16 +4496,16 @@ def cmd_fuse(args, vault_dir: Path) -> None:
         # Step 1: Experience agent + Skeptic agent (parallel if flag set)
         if getattr(args, "parallel", False):
             print("副脑A (经验派) + 副脑B (质疑派) 并行分析中...")
-            results = call_llm_parallel(cfg, tier, [
+            results = call_llm_parallel(cfg, [
                 ("你是经验派实践者。", exp_prompt),
                 ("你是严格质疑者。", skp_prompt),
             ], max_workers=2)
             exp_view, skp_view = results[0], results[1]
         else:
             print("副脑A (经验派) 分析中...")
-            exp_view = call_llm_with_failover(cfg, tier, "你是经验派实践者。", exp_prompt)
+            exp_view = call_llm_with_failover(cfg, "你是经验派实践者。", exp_prompt)
             print("副脑B (质疑派) 分析中...")
-            skp_view = call_llm_with_failover(cfg, tier, "你是严格质疑者。", skp_prompt)
+            skp_view = call_llm_with_failover(cfg, "你是严格质疑者。", skp_prompt)
 
         # Step 2: Fusion (always depends on both views)
         print("融合分析中...")
@@ -4559,7 +4519,7 @@ def cmd_fuse(args, vault_dir: Path) -> None:
             f"2. 关键决策点\n"
             f"3. 切换条件"
         )
-        fusion = call_llm_with_failover(cfg, tier, "你是决策融合专家。", fusion_prompt)
+        fusion = call_llm_with_failover(cfg, "你是决策融合专家。", fusion_prompt)
 
         # Print result
         print(f"\n{'=' * 55}")
@@ -4632,22 +4592,22 @@ def cmd_fuse(args, vault_dir: Path) -> None:
 
     if getattr(args, "parallel", False):
         print("副脑A (经验派) + 副脑B (质疑派) 并行分析中...")
-        results = call_llm_parallel(cfg, tier, [
+        results = call_llm_parallel(cfg, [
             ("你是经验派实践者。", _ADVERSARIAL_EXPERIENCE_PROMPT.format(**fuse_fmt)),
             ("你是严格质疑者。", _ADVERSARIAL_SKEPTIC_PROMPT.format(**fuse_fmt)),
         ], max_workers=2)
         exp_view, skp_view = results[0], results[1]
     else:
         print("副脑A (经验派) 分析中...")
-        exp_view = call_llm_with_failover(cfg, tier, "你是经验派实践者。",
+        exp_view = call_llm_with_failover(cfg, "你是经验派实践者。",
             _ADVERSARIAL_EXPERIENCE_PROMPT.format(**fuse_fmt))
         print("副脑B (质疑派) 分析中...")
-        skp_view = call_llm_with_failover(cfg, tier, "你是严格质疑者。",
+        skp_view = call_llm_with_failover(cfg, "你是严格质疑者。",
             _ADVERSARIAL_SKEPTIC_PROMPT.format(**fuse_fmt))
 
     # Step 2: Fusion
     print("融合分析中...")
-    fusion = call_llm_with_failover(cfg, tier, "你是决策融合专家。",
+    fusion = call_llm_with_failover(cfg, "你是决策融合专家。",
         _ADVERSARIAL_FUSION_PROMPT.format(
             title=target_file.stem, type=note_type, domain=domain,
             experience_view=exp_view, skeptic_view=skp_view
@@ -4732,7 +4692,7 @@ def cmd_activate(args, vault_dir: Path) -> None:
     )
 
     print("\n  正在评估置信度...")
-    response = call_llm_with_failover(cfg, tier, system_prompt, user_prompt).strip()
+    response = call_llm_with_failover(cfg, system_prompt, user_prompt).strip()
 
     try:
         new_confidence = float(response)
@@ -4871,7 +4831,7 @@ def cmd_promote(args, vault_dir: Path) -> None:
             f"## 来源经验\n- [[{target_file.stem}]]\n"
         )
 
-        draft = call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+        draft = call_llm_with_failover(cfg, system_prompt, user_prompt)
 
         print(draft)
         print()
@@ -5047,7 +5007,7 @@ def cmd_wander(args, vault_dir: Path) -> None:
         f"输出格式：Markdown，可直接存入 Obsidian。"
     )
 
-    result = call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+    result = call_llm_with_failover(cfg, system_prompt, user_prompt)
 
     # Save result
     out_dir = vault_dir / "元笔记" / "意外发现"
@@ -5085,7 +5045,7 @@ def cmd_wander(args, vault_dir: Path) -> None:
             f"{notes_content}\n\n"
             f"要求：\n1. 提取3个跨领域策略\n2. 指出共同盲区\n3. 生成1个待验证假设"
         )
-        extract_result = call_llm_with_failover(cfg, tier, "你是一位认知科学家。", extract_prompt)
+        extract_result = call_llm_with_failover(cfg, "你是一位认知科学家。", extract_prompt)
         extract_file = out_dir / f"{date_str}_wander_{slugify(start.stem)}_extract.md"
         extract_file.write_text(
             f"---\ntype: 模式提取\nsource: wander\npath: {path_desc}\ndate: {date_str}\n---\n\n"
@@ -5132,7 +5092,7 @@ def cmd_chat(args, vault_dir: Path) -> None:
             "如果包含多种类型，全部列出。如果一篇都不属于，返回：无\n\n"
             f"文本：\n{text[:2000]}"
         )
-        type_result = call_llm_with_failover(cfg, tier, "你擅长对文本进行分类。", type_detect_prompt).strip()
+        type_result = call_llm_with_failover(cfg, "你擅长对文本进行分类。", type_detect_prompt).strip()
         detected_types = [t.strip() for t in type_result.split("，") if t.strip() in ("经验", "想法", "知识", "创新", "画像", "系统设定", "模板")]
 
         if detected_types:
@@ -5189,7 +5149,7 @@ def cmd_chat(args, vault_dir: Path) -> None:
                 )
             try:
                 chunk_result = call_llm_with_failover(
-                    cfg, tier, chunk_system,
+                    cfg, chunk_system,
                     _EXTRACTION_USER_PROMPT.format(extracted_text=chunk_text),
                 ).strip()
                 if chunk_result and chunk_result != "NO_EXPERIENCE_FOUND":
@@ -5203,7 +5163,7 @@ def cmd_chat(args, vault_dir: Path) -> None:
         type_blocks = all_type_blocks
     else:
         user_prompt = _EXTRACTION_USER_PROMPT.format(extracted_text=text)
-        result = call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+        result = call_llm_with_failover(cfg, system_prompt, user_prompt)
         result = result.strip()
         if result == "NO_EXPERIENCE_FOUND":
             print("未找到可提取的内容。")
@@ -5400,7 +5360,7 @@ def cmd_watch(args, vault_dir: Path) -> None:
                                 if text and len(text) >= 50:
                                     up = _EXTRACTION_USER_PROMPT.format(extracted_text=text)
                                     try:
-                                        r = call_llm_with_failover(cfg, tier, _EXTRACTION_SYSTEM_PROMPT, up)
+                                        r = call_llm_with_failover(cfg, _EXTRACTION_SYSTEM_PROMPT, up)
                                         r = r.strip()
                                         if r != "NO_EXPERIENCE_FOUND":
                                             blocks = parse_multi_type_result(r)
@@ -5428,7 +5388,7 @@ def cmd_watch(args, vault_dir: Path) -> None:
                             tier = args.tier or "fast"
                             user_prompt = _EXTRACTION_USER_PROMPT.format(extracted_text=text)
                             try:
-                                result = call_llm_with_failover(cfg, tier, _EXTRACTION_SYSTEM_PROMPT, user_prompt)
+                                result = call_llm_with_failover(cfg, _EXTRACTION_SYSTEM_PROMPT, user_prompt)
                                 result = result.strip()
                                 if result != "NO_EXPERIENCE_FOUND":
                                     blocks = parse_multi_type_result(result)
@@ -5509,7 +5469,7 @@ def cmd_auto_review(args, vault_dir: Path) -> None:
         print("没有足够的笔记数据，跳过分析。")
     elif len(tasks) > 1 and getattr(args, "parallel", False):
         print(f"并行运行: {labels[0][0]} + {labels[1][0]}...")
-        results = call_llm_parallel(cfg, tier, tasks, max_workers=2)
+        results = call_llm_parallel(cfg, tasks, max_workers=2)
         for (lbl, fname, header), r in zip(labels, results):
             if r and not r.startswith("ERROR:"):
                 fpath = out_dir / fname
@@ -5518,7 +5478,7 @@ def cmd_auto_review(args, vault_dir: Path) -> None:
     else:
         for (lbl, fname, header), (sp, up) in zip(labels, tasks):
             print(f"{lbl}...")
-            r = call_llm_with_failover(cfg, tier, sp, up)
+            r = call_llm_with_failover(cfg, sp, up)
             if r and not r.startswith("ERROR:"):
                 fpath = out_dir / fname
                 fpath.write_text(f"{header}{r}", encoding="utf-8")
@@ -5822,11 +5782,11 @@ def cmd_project_chat(args, vault_dir: Path) -> None:
         )
 
         print("  副脑A (经验派)...")
-        exp_view = call_llm_with_failover(cfg, tier, "你是经验丰富的实践者。", exp_prompt)
+        exp_view = call_llm_with_failover(cfg, "你是经验丰富的实践者。", exp_prompt)
         print("  副脑B (质疑派)...")
-        skp_view = call_llm_with_failover(cfg, tier, "你是严格质疑者。", skp_prompt)
+        skp_view = call_llm_with_failover(cfg, "你是严格质疑者。", skp_prompt)
         print("  融合分析...")
-        fusion = call_llm_with_failover(cfg, tier, "你是决策融合专家。",
+        fusion = call_llm_with_failover(cfg, "你是决策融合专家。",
             f"融合以下两方观点，给出推荐方案：\n经验派：{exp_view}\n质疑派：{skp_view}\n问题：{text}")
 
         # Save decision log
@@ -5875,7 +5835,7 @@ def cmd_project_chat(args, vault_dir: Path) -> None:
 
     # Full extraction
     user_prompt = _EXTRACTION_USER_PROMPT.format(extracted_text=text)
-    result = call_llm_with_failover(cfg, tier, _EXTRACTION_SYSTEM_PROMPT, user_prompt)
+    result = call_llm_with_failover(cfg, _EXTRACTION_SYSTEM_PROMPT, user_prompt)
     result = result.strip()
 
     if result and result != "NO_EXPERIENCE_FOUND":
@@ -6074,7 +6034,7 @@ def cmd_project_complete(args, vault_dir: Path) -> None:
             f"分析以下项目笔记，识别可升级为准知识的经验：\n{notes_text}\n\n"
             f"输出可升级的候选及理由。"
         )
-        result = call_llm_with_failover(cfg, tier, "你是知识提炼专家。", prompt)
+        result = call_llm_with_failover(cfg, "你是知识提炼专家。", prompt)
         print(result)
         ans = input("\n是否升级这些经验？[y/N]: ").strip().lower()
         if ans == "y":
@@ -6091,7 +6051,7 @@ def cmd_project_complete(args, vault_dir: Path) -> None:
             f"分析以下项目笔记标题，提取跨笔记重复模式：\n{notes_text}\n\n"
             f"输出：1. 发现的重复模式 2. 建议的方法论名称 3. 定义"
         )
-        result = call_llm_with_failover(cfg, tier, "你擅长发现模式。", prompt)
+        result = call_llm_with_failover(cfg, "你擅长发现模式。", prompt)
         print(result)
         method_name = input("\n请为这个方法论命名（留空跳过）: ").strip()
         if method_name:
@@ -6124,7 +6084,7 @@ def cmd_project_complete(args, vault_dir: Path) -> None:
             f"项目前后画像变化：\n初始：{ip}\n当前：{cp}\n\n"
             f"请分析这些变化说明了什么？"
         )
-        result = call_llm_with_failover(cfg, tier, "你是个人发展分析师。", prompt)
+        result = call_llm_with_failover(cfg, "你是个人发展分析师。", prompt)
         print(f"\n{result}")
     else:
         print("  画像无显著变化。")
@@ -6138,7 +6098,7 @@ def cmd_project_complete(args, vault_dir: Path) -> None:
             f"项目 {project['name']} 与以下项目关联：{', '.join(related)}\n"
             f"请分析这些项目之间可能存在的跨领域模式或意外链接。"
         )
-        result = call_llm_with_failover(cfg, tier, "你擅长跨领域联系。", prompt)
+        result = call_llm_with_failover(cfg, "你擅长跨领域联系。", prompt)
         print(result)
     else:
         print("  无关联项目。")
@@ -6151,7 +6111,7 @@ def cmd_project_complete(args, vault_dir: Path) -> None:
         f"项目笔记：\n"
         + "\n".join(f"- {n.stem}" for n in all_notes[:5]) if all_notes else "无笔记"
     )
-    result = call_llm_with_failover(cfg, tier, "你擅长提出可验证假设。", prompt)
+    result = call_llm_with_failover(cfg, "你擅长提出可验证假设。", prompt)
     print(result)
     ans = input("\n是否保存这些假设？[y/N]: ").strip().lower()
     if ans == "y":
@@ -6951,7 +6911,7 @@ def cmd_health_check(args, vault_dir: Path) -> None:
     tier = getattr(args, "tier", None) or "capable"
 
     def _llm_wrapper(system_prompt: str, user_prompt: str) -> str:
-        return call_llm_with_failover(cfg, tier, system_prompt, user_prompt)
+        return call_llm_with_failover(cfg, system_prompt, user_prompt)
 
     _cmd_health_check_impl(args, vault_dir, llm_func=_llm_wrapper)
 
@@ -7046,6 +7006,66 @@ def cmd_skill_check(args, vault_dir: Path) -> None:
     ))
 
 
+def cmd_external_agent(args, vault_dir: Path) -> None:
+    """外部 agent 平台设置（供设置页读写配置和测试连接）。"""
+    import cortexia_external_agent as ext
+    import cortexia_external_agent_spec as ext_spec
+
+    action = getattr(args, "external_command", None) or "show"
+
+    def _load_json(raw, label: str):
+        try:
+            return json.loads(raw or "{}")
+        except json.JSONDecodeError as exc:
+            print(json.dumps({"ok": False, "error": f"{label}不是合法 JSON: {exc}"},
+                             ensure_ascii=False))
+            sys.exit(2)
+
+    try:
+        if action == "show":
+            payload = ext.get_settings(vault_dir)
+        elif action == "save":
+            patch = _load_json(args.json, "参数")
+            payload = {"ok": True, **ext.save_settings(patch, vault_dir)}
+        elif action == "test":
+            patch = _load_json(args.json, "参数") if getattr(args, "json", None) else None
+            payload = ext.test_connection(patch, vault_dir)
+        elif action == "spec":
+            payload = ext_spec.spec_view()
+        elif action == "list":
+            payload = {"agents": ext_spec.normalize_config(
+                ext._read_config_file(vault_dir))["agents"]}
+        elif action == "agent-add":
+            agent = _load_json(args.json, "agent")
+            payload = ext.add_agent(agent, vault_dir)
+        elif action == "agent-update":
+            agent = _load_json(args.json, "agent")
+            payload = ext.update_agent(str(args.id or agent.get("id") or ""), agent, vault_dir)
+        elif action == "agent-remove":
+            payload = ext.remove_agent(args.id, vault_dir)
+        elif action == "runs":
+            session = str(getattr(args, "session", "") or "").strip() or None
+            if getattr(args, "active", False):
+                runs = ext.active_runs(session, root=vault_dir)
+            else:
+                data = ext.status(None, root=vault_dir)
+                runs = data.get("runs", []) if isinstance(data, dict) else []
+                if session:
+                    runs = [r for r in runs if r.get("origin_session_id") == session]
+            payload = {"ok": True, "runs": runs}
+        elif action == "cancel":
+            run_id = str(getattr(args, "run_id", "") or "").strip()
+            payload = ext.cancel(run_id, root=vault_dir)
+        else:
+            payload = {"ok": False, "error": f"未知子命令: {action}"}
+            print(json.dumps(payload, ensure_ascii=False))
+            sys.exit(2)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        sys.exit(1)
+    print(json.dumps(payload, ensure_ascii=False))
+
+
 def cmd_fix_links(args, vault_dir: Path) -> None:
     """断链自动修复入口。"""
     _cmd_fix_links_impl(vault_dir, dry_run=args.dry_run)
@@ -7112,7 +7132,7 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
         try:
             result = ops.set_operation(
                 args.key, backend=args.backend or "",
-                model=args.model or "", tier=args.tier or "",
+                model=args.model or "",
                 fallback_backend=getattr(args, "fallback_backend", "") or "",
                 fallback_model=getattr(args, "fallback_model", "") or "",
             )
@@ -7122,7 +7142,7 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
         target = result["backend"] or "默认"
         if result["model"]:
             target += f" / {result['model']}"
-        print(f"{result['key']} → {target} (tier={result['tier']})")
+        print(f"{result['key']} → {target}")
         if result.get("fallback_backend") or result.get("fallback_model"):
             fb = result.get("fallback_backend") or "默认"
             if result.get("fallback_model"):
@@ -7987,7 +8007,6 @@ def main() -> None:
     lo_set.add_argument("--model", "-m", default="", help="模型名，留空=后端默认模型")
     lo_set.add_argument("--fallback-backend", default="", help="副模型后端名，留空=不启用")
     lo_set.add_argument("--fallback-model", default="", help="副模型名，留空=副后端默认模型")
-    lo_set.add_argument("--tier", "-t", default="", help="兜底模型层级（fast/capable）")
     lo_set.set_defaults(func=cmd_llm_ops)
     lo_en = lo_sub.add_parser("enable", help="启用 LLM 操作")
     lo_en.set_defaults(func=cmd_llm_ops)
@@ -8024,6 +8043,40 @@ def main() -> None:
     pl_dis.add_argument("name", help="插件名")
     pl_dis.set_defaults(func=cmd_plugin)
     pl.set_defaults(func=cmd_plugin)
+
+    # external-agent: 外部智能体平台设置（设置页调用）
+    ea = subparsers.add_parser("external-agent", help="外部智能体平台：查看/保存配置、测试连接、管理多 agent")
+    ea_sub = ea.add_subparsers(dest="external_command", help="子命令")
+    ea_show = ea_sub.add_parser("show", help="读取当前配置与探测结果（JSON）")
+    ea_show.set_defaults(func=cmd_external_agent)
+    ea_save = ea_sub.add_parser("save", help="保存主 agent（codebuddy）配置（--json 传入字段）")
+    ea_save.add_argument("--json", default="{}", help="要保存的字段 JSON")
+    ea_save.set_defaults(func=cmd_external_agent)
+    ea_test = ea_sub.add_parser("test", help="测试 CLI 是否可用、是否已登录")
+    ea_test.add_argument("--json", default=None, help="未保存时先测的字段 JSON")
+    ea_test.set_defaults(func=cmd_external_agent)
+    ea_spec = ea_sub.add_parser("spec", help="输出配置规范（schema + adapter 元数据，JSON）")
+    ea_spec.set_defaults(func=cmd_external_agent)
+    ea_list = ea_sub.add_parser("list", help="列出配置里的全部 agent（JSON）")
+    ea_list.set_defaults(func=cmd_external_agent)
+    ea_add = ea_sub.add_parser("agent-add", help="按规范新增一条 agent")
+    ea_add.add_argument("--json", default="{}", help="agent 定义 JSON（含 id + adapter）")
+    ea_add.set_defaults(func=cmd_external_agent)
+    ea_upd = ea_sub.add_parser("agent-update", help="修改一条 agent（按 id）")
+    ea_upd.add_argument("id", nargs="?", default="", help="agent id")
+    ea_upd.add_argument("--json", default="{}", help="要更新的字段 JSON")
+    ea_upd.set_defaults(func=cmd_external_agent)
+    ea_rm = ea_sub.add_parser("agent-remove", help="删除一条 agent")
+    ea_rm.add_argument("id", help="agent id")
+    ea_rm.set_defaults(func=cmd_external_agent)
+    ea_runs = ea_sub.add_parser("runs", help="列出外部智能体运行记录（JSON）")
+    ea_runs.add_argument("--session", default=None, help="只列该会话派发的运行")
+    ea_runs.add_argument("--active", action="store_true", help="只列进行中的运行")
+    ea_runs.set_defaults(func=cmd_external_agent)
+    ea_cancel = ea_sub.add_parser("cancel", help="取消一个正在运行的外部智能体任务")
+    ea_cancel.add_argument("run_id", help="运行 id")
+    ea_cancel.set_defaults(func=cmd_external_agent)
+    ea.set_defaults(func=cmd_external_agent)
 
     # tool: 机器可读工具接口（stdout 只输出 JSON）
     tl = subparsers.add_parser(

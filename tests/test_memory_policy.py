@@ -142,8 +142,8 @@ def test_process_chat_tier_and_context():
 
     captured = []
 
-    def fake_llm(cfg, tier, system, user, **kwargs):
-        captured.append({"tier": tier, "system": system, "user": user})
+    def fake_llm(cfg, system, user, **kwargs):
+        captured.append({"system": system, "user": user})
         return "ok"
 
     try:
@@ -160,25 +160,21 @@ def test_process_chat_tier_and_context():
         router._TOPIC_INDEX_AT = time.time()
 
         api._process_chat("你好", HISTORY)
-        assert captured[-1]["tier"] == "fast"
         # 系统提示词 = 路由提示词 + 用户长期偏好（可能为空）
         assert captured[-1]["system"].startswith(router.SMALLTALK_PROMPT)
         assert "HISTORY_MARKER" not in captured[-1]["user"]
         assert "PROFILE_MARKER" not in captured[-1]["user"]
 
         api._process_chat("我是什么样的人", HISTORY)
-        assert captured[-1]["tier"] == "fast"
         assert captured[-1]["system"].startswith(router.PROFILE_PROMPT)
         assert "PROFILE_MARKER" in captured[-1]["user"]
         assert "HISTORY_MARKER" not in captured[-1]["user"]
 
         api._process_chat("MQTT 有什么特点", HISTORY)
-        assert captured[-1]["tier"] == "capable"
         assert captured[-1]["system"].startswith(router.KNOWLEDGE_PROMPT)
         assert "CHAIN_MARKER" in captured[-1]["user"]
 
         api._process_chat("今天天气怎么样", HISTORY)
-        assert captured[-1]["tier"] == "fast"
         assert captured[-1]["system"].startswith(router.CHAT_PROMPT)
         assert "HISTORY_MARKER" in captured[-1]["user"]
         assert "L0_MARKER" in captured[-1]["user"]
@@ -199,20 +195,8 @@ def test_process_chat_tier_and_context():
 
 
 def test_route_tier_mapping():
-    assert route_request(InputEnvelope(text="你好")).bundle.model_tier == "fast"
-    assert (
-        route_request(InputEnvelope(text="我是什么样的人")).bundle.model_tier
-        == "fast"
-    )
-    assert (
-        route_request(InputEnvelope(text="MQTT")).bundle.model_tier == "capable"
-    )
-    assert (
-        route_request(InputEnvelope(text="我们之前聊过什么")).bundle.model_tier
-        == "capable"
-    )
-    assert route_request(InputEnvelope(text="今天天气怎么样")).bundle.model_tier == "fast"
-    print("  [OK] route tier mapping")
+    assert not hasattr(route_request(InputEnvelope(text="你好")).bundle, "model_tier")
+    print("  [OK] route tier removed")
 
 
 if __name__ == "__main__":

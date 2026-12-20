@@ -319,11 +319,24 @@ except ImportError:
     DeepXivReader = None  # type: ignore
 
 
+def _deepxiv_token() -> str:
+    token = os.environ.get("DEEPXIV_TOKEN", "").strip()
+    if token:
+        return token
+    try:
+        from pathlib import Path
+        root = Path(os.environ.get("CORTEXIA_HOME") or Path(__file__).resolve().parent)
+        cfg = json.loads((root / ".cortexia" / "config.json").read_text(encoding="utf-8"))
+        return str((cfg.get("academic") or {}).get("deepxiv_token") or "").strip()
+    except Exception:
+        return ""
+
+
 def _get_deepxiv_reader():
     """创建 DeepXiv Reader 实例。"""
     if not HAS_DEEPXIV:
         return None
-    token = os.environ.get("DEEPXIV_TOKEN", "")
+    token = _deepxiv_token()
     kwargs = {"token": token} if token else {}
     return DeepXivReader(**kwargs)
 

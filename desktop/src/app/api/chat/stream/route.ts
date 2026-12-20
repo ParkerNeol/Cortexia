@@ -11,6 +11,7 @@ export async function POST(request: Request) {
     const body = (await request.json()) as {
       message?: unknown;
       sessionId?: unknown;
+      questionId?: unknown;
       allowTools?: unknown;
       toolMode?: unknown;
       planMode?: unknown;
@@ -60,13 +61,19 @@ export async function POST(request: Request) {
       .map((item) => item.trim())
       .slice(0, 10);
 
+    const questionId =
+      typeof body.questionId === 'string' && /^[\w.-]{1,80}$/.test(body.questionId)
+        ? body.questionId
+        : '';
+
     const upstream = await chatStreamWithCortexia(
       message,
       sessionId,
       history,
       toolMode,
       planMode,
-      files
+      files,
+      questionId
     );
 
     // 直接透传 Python 的 SSE 流
