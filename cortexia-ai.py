@@ -234,14 +234,20 @@ def call_llm(
         else:
             prefix = auth_prefix
 
+        # 隐私遮罩：出网前替换敏感值，流式回调同步还原占位符
+        sp_out, up_out, on_token_out, unmask_result = _apply_privacy(
+            system_prompt, user_prompt, on_token,
+        )
+
         _USAGE_SINK.clear()
         started = time.time()
         result = _call_openai_compat(
-            endpoint, model, api_key, system_prompt, user_prompt,
-            on_token=on_token, auth_header=header, auth_prefix=prefix,
+            endpoint, model, api_key, sp_out, up_out,
+            on_token=on_token_out, auth_header=header, auth_prefix=prefix,
             max_tokens=max_tokens_override,
         )
-        _meter_call(model, system_prompt, user_prompt, result, started,
+        result = unmask_result(result)
+        _meter_call(model, sp_out, up_out, result, started,
                     backend, tier, backend_name)
         return result
 
@@ -252,20 +258,64 @@ def call_llm(
     else:
         prefix = auth_prefix
 
+    # 隐私遮罩：出网前替换敏感值，流式回调同步还原占位符
+    sp_out, up_out, on_token_out, unmask_result = _apply_privacy(
+        system_prompt, user_prompt, on_token,
+    )
+
     _USAGE_SINK.clear()
     started = time.time()
     result = _call_anthropic(
-        system_prompt, user_prompt, api_key,
+        sp_out, up_out, api_key,
         endpoint=endpoint_override,
         model=model_override,
         auth_header=header,
         auth_prefix=prefix,
-        on_token=on_token,
+        on_token=on_token_out,
         max_tokens=max_tokens_override,
     )
-    _meter_call(model_override or "claude", system_prompt, user_prompt, result,
+    result = unmask_result(result)
+    _meter_call(model_override or "claude", sp_out, up_out, result,
                 started, backend, tier, backend_name)
     return result
+
+
+def _apply_privacy(
+    system_prompt: str,
+    user_prompt,
+    on_token: callable = None,
+):
+    """出网前的隐私遮罩入口（cortexia_privacy 未启用/关闭时零开销直通）。
+
+    返回 (遮罩后的 system, 遮罩后的 user, 还原后的 on_token 回调, 还原函数)。
+    关闭时原样返回，不产生任何正则开销。
+    """
+    try:
+        import cortexia_privacy
+
+        engine = cortexia_privacy.get_engine()
+    except Exception:
+        return system_prompt, user_prompt, on_token, (lambda text: text)
+
+    if not engine.enabled:
+        return system_prompt, user_prompt, on_token, (lambda text: text)
+
+    sp_out = engine.mask_text(system_prompt or "")[0]
+    up_out = engine.mask_content(user_prompt)
+
+    unmasker = cortexia_privacy.StreamUnmasker(engine)
+    if on_token is not None:
+        def _stream_out(chunk: str) -> None:
+            on_token(unmasker.feed(chunk))
+
+        def _unmask(text: str) -> str:
+            tail = unmasker.finish()
+            return engine.unmask_text(text + tail) if tail else engine.unmask_text(text)
+    else:
+        _stream_out = on_token
+        _unmask = engine.unmask_text
+
+    return sp_out, up_out, _stream_out, _unmask
 
 
 def _meter_call(model: str, system_prompt: str, user_prompt: str, result: str,
@@ -1024,6 +1074,18 @@ DELIVERY_EXTRA_CALLS = 6
 DELIVERY_NUDGE_LIMIT = 2
 WRITE_TOOLS = {"write_file", "apply_patch"}
 
+# 空响应急救：模型（尤其长上下文下的推理/thinking 模型）可能返回 0 个 token、
+# 空文本且无工具调用。这不是“做完了”，循环不能把它当最终回答直接返回。
+EMPTY_RESPONSE_RETRIES = 2
+_EMPTY_RESPONSE_NUDGE = (
+    "上一轮没有返回任何内容。基于上面的对话和工具结果继续："
+    "需要调工具就直接调；否则直接给出简洁的最终回答（说清完成了什么/还差什么）。"
+)
+_EMPTY_RESPONSE_FALLBACK = (
+    "模型没有返回最终回答（连续空响应）。工具调用已执行 {calls} 次，"
+    "最后一步状态见上方处理过程；请再发一次「继续」或缩小任务范围重试。"
+)
+
 # 硬件设计是长流程：一旦开始，同一轮内做完，不要每走一步停下来问“要不要继续”
 HW_FLOW_NUDGE_LIMIT = 4
 _HW_NOUNS = (
@@ -1034,7 +1096,7 @@ _HW_ACTIONS = r"(设计|做|画|绘制|布线|布局|走线|打样|生成|导出
 _HW_PROGRESS_TOOLS = {
     "eda_open", "eda_invoke", "sch_layout", "sch_audit",
     "pcb_route", "pcb_audit", "pcb_place", "pcb_ca_place",
-    "pcb_layout", "pcb_move", "write_file", "apply_patch",
+    "pcb_layout", "pcb_move", "pcb_clear_routing", "write_file", "apply_patch",
 }
 
 _DELIVERY_VERBS = r"(改|修|写|落盘|编辑|创建|删除|实现|重构|补|替换|更新)"
@@ -1512,6 +1574,31 @@ def call_llm_with_tools(
     if not backends:
         return "", [], ("没有支持视觉的 LLM 后端" if requires_vision
                         else "没有可用的 LLM 后端")
+    # 隐私遮罩：工具消息与工具调用参数出网前替换敏感值，
+    # 返回的文本和工具调用参数再还原（还原后的参数用于真实执行工具）
+    try:
+        import cortexia_privacy
+
+        _privacy_engine = cortexia_privacy.get_engine()
+    except Exception:
+        _privacy_engine = None
+    if _privacy_engine is not None and _privacy_engine.enabled:
+        sp_out = _privacy_engine.mask_text(system_prompt or "")[0]
+        tool_messages_out = [
+            {
+                **item,
+                "content": _privacy_engine.mask_content(item.get("content")),
+                "tool_calls": (
+                    [{**c, "input": _privacy_engine.mask_content(c.get("input"))}
+                     for c in item.get("tool_calls") or []]
+                    if item.get("tool_calls") else None
+                ),
+            }
+            for item in tool_messages
+        ]
+    else:
+        sp_out, tool_messages_out = system_prompt, tool_messages
+
     last_error = ""
     for backend in backends:
         kind = backend.get("type", "anthropic")
@@ -1521,19 +1608,30 @@ def call_llm_with_tools(
             started = time.time()
             if kind in ("openai", "openai_compat"):
                 text, calls, error = _call_openai_tools(
-                    backend, system_prompt, tool_messages, tools
+                    backend, sp_out, tool_messages_out, tools
                 )
             else:
                 text, calls, error = _call_anthropic_tools(
-                    backend, system_prompt, tool_messages, tools
+                    backend, sp_out, tool_messages_out, tools
                 )
+            if (_privacy_engine is not None and _privacy_engine.enabled
+                    and not error):
+                text = _privacy_engine.unmask_text(text)
+                calls = [
+                    {**c, "input": _privacy_engine.unmask_args(c.get("input") or {})}
+                    for c in calls
+                ]
+            # 空响应（无文本、无工具调用）不算成功：换下一个后端兜底，
+            # 别把空字符串当最终回答返回给循环。
+            if not error and not (text or "").strip() and not calls:
+                error = "模型返回空内容（没有文本也没有工具调用）"
             _meter.record(
                 backend=backend.get("name", "?"),
                 model=model_name,
                 tier="",
                 ok=not error,
                 started_at=started,
-                prompt_text=(system_prompt or "") + _messages_meter_text(tool_messages),
+                prompt_text=(sp_out or "") + _messages_meter_text(tool_messages_out),
                 completion_text=text or "",
                 error=error or "",
             )
@@ -1620,6 +1718,7 @@ def run_tool_loop(
         max_steps = max(max_steps, int(loop_cfg.get("hardware_max_steps")
                                        or HW_DEFAULT_STEPS))
     hw_nudges = 0
+    empty_retries = 0
     write_done = False
     read_after_write = False
     verify_nudged = False
@@ -1678,6 +1777,18 @@ def run_tool_loop(
         if error:
             return f"ERROR: {error}", trace
         if not calls:
+            # 空响应（文本为空、也没调工具）：模型没给出任何可用输出，
+            # 直接当最终回答会让整轮以空消息结束（前几轮空转就是这么来的）。
+            if not (text or "").strip():
+                if empty_retries < EMPTY_RESPONSE_RETRIES:
+                    empty_retries += 1
+                    _emit({"type": "phase", "phase": "retry",
+                           "detail": f"模型返回空响应，重试 {empty_retries}/{EMPTY_RESPONSE_RETRIES}"})
+                    # 不追加空 assistant 消息（Anthropic 会跳过空内容导致连续 user）
+                    messages.append({"role": "user", "content": _EMPTY_RESPONSE_NUDGE})
+                    continue
+                return _EMPTY_RESPONSE_FALLBACK.format(calls=total_calls), trace
+            empty_retries = 0
             # 硬件设计长流程中途停下 → 拉回继续做，别把进度汇报当最终回答
             if (hardware_flow and hw_nudges < HW_FLOW_NUDGE_LIMIT
                     and _stalled_hardware(text)):
@@ -1703,6 +1814,7 @@ def run_tool_loop(
                           "确认改动真的落盘，再继续。]")
             return (text or "") + notice, trace
         messages.append({"role": "assistant", "content": text, "tool_calls": calls})
+        empty_retries = 0
 
         for call in calls:
             if total_calls >= max_calls:
@@ -1859,7 +1971,9 @@ def run_tool_loop(
         backend_name=loop_backend, model=loop_model)
     if error:
         return f"ERROR: {error}", trace
-    text = text or ""
+    text = (text or "").strip()
+    if not text:
+        return _EMPTY_RESPONSE_FALLBACK.format(calls=total_calls), trace
     if requires_delivery and not write_done and not hardware_flow:
         text += ("\n\n[未完成实际修改：本轮没有调用写入工具，"
                  "以上只是说明，不是已落盘的改动。]")
@@ -7693,6 +7807,100 @@ def cmd_tool(args, vault_dir) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
+def cmd_privacy(args, vault_dir) -> None:
+    """隐私遮罩的 CLI 入口：status / preview / set / test。"""
+    import cortexia_privacy
+
+    action = getattr(args, "privacy_command", None) or "status"
+
+    if action == "status":
+        status = cortexia_privacy.privacy_status()
+        state = "开启" if status["enabled"] else "关闭（默认，零开销）"
+        print(f"隐私遮罩: {state}")
+        print(f"  内置种类动作: " + ", ".join(
+            f"{k}={v}" for k, v in sorted(status["actions"].items())))
+        print(f"  自定义规则: {status['custom_rules']} 条，"
+              f"永不遮罩: {status['never_mask']} 条")
+        print(f"  本进程已记忆占位符: {status['placeholders']} 个")
+        print(f"  统计: 遮罩 {status['stats']['masked']}，"
+              f"警告 {status['stats']['warned']}，"
+              f"拦截 {status['stats']['blocked']}")
+        return
+
+    if action == "preview":
+        text = getattr(args, "text", "") or ""
+        if not text:
+            text = sys.stdin.read()
+        res = cortexia_privacy.privacy_preview(text)
+        if not res["enabled"]:
+            print("遮罩当前是关闭状态。用 `privacy set on` 开启后，以下为预览。")
+        print(res["masked"])
+        if res["unchanged"]:
+            print("（没有命中任何规则）")
+        else:
+            print(f"命中: 遮罩 {res['masked_count']} 处，"
+                  f"警告 {res['warned_count']} 处，"
+                  f"拦截 {res['blocked']} 处")
+            for hit in res["hits"][:20]:
+                if hit.get("placeholder"):
+                    print(f"  [{hit['kind']}] {hit['placeholder']}")
+                else:
+                    print(f"  [{hit['kind']}] {hit['action']}")
+        return
+
+    if action == "set":
+        if getattr(args, "action", "") not in ("on", "off"):
+            print("用法: privacy set on|off [--kind <种类> --value mask|warn|block]")
+            sys.exit(2)
+        cfg = cortexia_privacy.load_privacy_config_full()
+        pcfg = cfg.setdefault("privacy", {})
+        if getattr(args, "kind", ""):
+            kind = args.kind
+            value = getattr(args, "value", "") or "mask"
+            if value not in ("mask", "warn", "block"):
+                print(f"动作只支持 mask/warn/block，收到: {value}")
+                sys.exit(2)
+            actions = pcfg.setdefault("actions", {})
+            actions[kind] = value
+        else:
+            pcfg["enabled"] = args.action == "on"
+        cortexia_privacy.save_privacy_config(cfg)
+        cortexia_privacy.get_engine(cfg)  # 立即生效
+        state = "开启" if pcfg.get("enabled") else "关闭"
+        extra = f"，{args.kind}={args.value}" if getattr(args, "kind", "") else ""
+        print(f"隐私遮罩已{state}{extra}，已写入 .cortexia/config.json")
+        return
+
+    if action == "test":
+        import re
+        eng = cortexia_privacy.PrivacyEngine({"privacy": {"enabled": True}})
+        cases = [
+            ("sk-ant-api03-abcdefghijklmnopqrstuvwx", "api_key", True),
+            ("AKIAIOSFODNN7EXAMPLE", "api_key", True),
+            ("user@example.com", "email", True),
+            ("13812345678", "phone", True),
+            ("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----", "private_key", True),
+            ("内部账号@example.com", "email", False),
+            ("普通文本没有敏感值", "-", False),
+        ]
+        ok = True
+        for text, expect_kind, should_mask in cases:
+            masked, stats = eng.mask_text(text)
+            hit = stats["hits"][0]["kind"] if stats["hits"] else "-"
+            passed = (hit == expect_kind) if should_mask else (masked == text)
+            ok = ok and passed
+            mark = "OK " if passed else "FAIL"
+            print(f"  [{mark}] {text[:28]}… → 命中 {hit}，遮罩 {stats['masked']} 处")
+        restored = eng.unmask_text(eng.mask_text("sk-ant-api03-abcdefghijklmnopqrstuvwx")[0])
+        if restored != "sk-ant-api03-abcdefghijklmnopqrstuvwx":
+            ok = False
+            print("  [FAIL] 占位符还原失败")
+        else:
+            print("  [OK ] 占位符还原")
+        print("隐私遮罩自检:", "通过" if ok else "有失败项")
+        sys.exit(0 if ok else 1)
+
+
 def main() -> None:
     # Force UTF-8 output for piped/redirected stdout (fixes GBK UnicodeEncodeError on Windows)
     try:
@@ -8096,6 +8304,26 @@ def main() -> None:
     tl_iv.add_argument("--session", "-s", default="",
                        help="会话 ID（memory_open 需要）")
     tl.set_defaults(func=cmd_tool, tool_command="list")
+
+    # privacy: 出网隐私遮罩（本地脱敏，值不落盘）
+    pv = subparsers.add_parser(
+        "privacy",
+        help="出网隐私遮罩：status / preview / set / test",
+    )
+    pv_sub = pv.add_subparsers(dest="privacy_command", help="隐私遮罩子命令")
+    pv_st = pv_sub.add_parser("status", help="查看遮罩开关、动作表与统计")
+    pv_st.set_defaults(func=cmd_privacy)
+    pv_pr = pv_sub.add_parser("preview", help="预览一段文本会被怎样遮罩（不改配置）")
+    pv_pr.add_argument("text", nargs="?", default="", help="要预览的文本；不传读 stdin")
+    pv_pr.set_defaults(func=cmd_privacy)
+    pv_se = pv_sub.add_parser("set", help="开关遮罩或设置种类动作")
+    pv_se.add_argument("action", choices=["on", "off"], help="on 开启 / off 关闭")
+    pv_se.add_argument("--kind", default="", help="只设置某个种类的动作：mask/warn/block")
+    pv_se.add_argument("--value", default="", help="与 --kind 搭配的动作值")
+    pv_se.set_defaults(func=cmd_privacy)
+    pv_te = pv_sub.add_parser("test", help="跑一遍内置规则自检")
+    pv_te.set_defaults(func=cmd_privacy)
+    pv.set_defaults(func=cmd_privacy, privacy_command="status")
 
     # fix-links: auto-repair broken wikilinks
     fl = subparsers.add_parser("fix-links", help="断链修复：自动修正 [[wikilink]] 指向（模糊匹配 + 创建存根笔记）")
