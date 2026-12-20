@@ -1,11 +1,53 @@
 'use client';
 
-import { KeyRound, RefreshCw, Save, PlugZap, AlertTriangle, CheckCircle2, MapPin, MessageCircle, Cpu, CircuitBoard, GraduationCap, Boxes } from 'lucide-react';
+import { KeyRound, RefreshCw, Save, PlugZap, AlertTriangle, CheckCircle2, MapPin, MessageCircle, Cpu, CircuitBoard, GraduationCap, Boxes, Eye, EyeOff } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import type { ApiSettingsData } from '@/lib/cortexia';
 import { Breadcrumbs } from '@/components/Breadcrumbs';
 
 const TOOL_MODES = ['off', 'readonly', 'ask', 'auto', 'trust'];
+
+const inputClass =
+  'w-full rounded-lg border border-border bg-background px-3.5 py-2.5 text-sm text-foreground placeholder:text-muted-foreground/60 focus:border-primary focus:outline-none';
+
+function maskKey(key: string): string {
+  if (!key) return '未设置';
+  if (key.length <= 8) return '••••';
+  return `${key.slice(0, 4)}••••${key.slice(-2)}`;
+}
+
+function SecretInput({
+  value,
+  onChange,
+  placeholder,
+  mono,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  mono?: boolean;
+}) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        type={show ? 'text' : 'password'}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        className={`${inputClass}${mono ? ' font-mono' : ''}`}
+      />
+      <button
+        type="button"
+        onClick={() => setShow((v) => !v)}
+        className="shrink-0 rounded-lg bg-muted p-2.5 text-muted-foreground hover:text-primary"
+        title={show ? '隐藏密钥' : '显示密钥'}
+      >
+        {show ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+      </button>
+    </div>
+  );
+}
 
 function StatusBadge({ ok, okText, badText }: { ok: boolean; okText: string; badText: string }) {
   return (
@@ -177,9 +219,7 @@ export default function ApiSettingsPage() {
     }
   }
 
-  const inputClass =
-    'w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none';
-  const labelClass = 'mb-1 block text-xs text-muted-foreground';
+  const labelClass = 'mb-1.5 block text-sm font-medium text-foreground';
   const rowClass = 'mb-3';
 
   function TestResult({ target }: { target: string }) {
@@ -247,12 +287,13 @@ export default function ApiSettingsPage() {
             </div>
             <div className={rowClass}>
               <label className={labelClass}>Web 服务 Key（amap.webservice_key）</label>
-              <input
-                className={inputClass}
+              <SecretInput
                 value={amapKey}
-                onChange={(e) => setAmapKey(e.target.value)}
+                onChange={setAmapKey}
                 placeholder="高德开放平台 Web 服务 Key"
+                mono
               />
+              <p className="mt-1.5 text-xs text-muted-foreground">当前：{maskKey(amapKey)}</p>
             </div>
             <button
               onClick={() => void test('amap', { webservice_key: amapKey })}
@@ -281,13 +322,15 @@ export default function ApiSettingsPage() {
               </div>
               <div>
                 <label className={labelClass}>Secret（留空不修改）</label>
-                <input
-                  className={inputClass}
-                  type="password"
+                <SecretInput
                   value={wecomSecret}
-                  onChange={(e) => setWecomSecret(e.target.value)}
+                  onChange={setWecomSecret}
                   placeholder={data.wecom.has_secret ? '已保存，留空保持不变' : '机器人 Secret'}
+                  mono
                 />
+                {data.wecom.has_secret && (
+                  <p className="mt-1.5 text-xs text-muted-foreground">当前：已保存（留空保持不变）</p>
+                )}
               </div>
               <div>
                 <label className={labelClass}>本地 API 地址</label>
@@ -331,20 +374,29 @@ export default function ApiSettingsPage() {
               </div>
               <div className="sm:col-span-2">
                 <label className={labelClass}>App ID</label>
-                <input className={inputClass} value={lcscAppId} onChange={(e) => setLcscAppId(e.target.value)} />
+                <SecretInput
+                  value={lcscAppId}
+                  onChange={setLcscAppId}
+                  placeholder="LCSC App ID"
+                  mono
+                />
               </div>
               <div>
                 <label className={labelClass}>Access Key</label>
-                <input className={inputClass} value={lcscAccessKey} onChange={(e) => setLcscAccessKey(e.target.value)} />
+                <SecretInput
+                  value={lcscAccessKey}
+                  onChange={setLcscAccessKey}
+                  placeholder="LCSC Access Key"
+                  mono
+                />
               </div>
               <div>
                 <label className={labelClass}>Secret Key（留空不修改）</label>
-                <input
-                  className={inputClass}
-                  type="password"
+                <SecretInput
                   value={lcscSecretKey}
-                  onChange={(e) => setLcscSecretKey(e.target.value)}
+                  onChange={setLcscSecretKey}
                   placeholder={data.componentHub.lcsc_has_secret ? '已保存，留空保持不变' : 'Secret Key'}
+                  mono
                 />
               </div>
               <label className="flex items-center gap-2 text-sm text-foreground">
@@ -392,11 +444,9 @@ export default function ApiSettingsPage() {
               </div>
               <div>
                 <label className={labelClass}>密码（留空不修改）</label>
-                <input
-                  className={inputClass}
-                  type="password"
+                <SecretInput
                   value={hwPassword}
-                  onChange={(e) => setHwPassword(e.target.value)}
+                  onChange={setHwPassword}
                   placeholder={data.hardware.has_password ? '已保存，留空保持不变' : '密码'}
                 />
               </div>
@@ -438,13 +488,13 @@ export default function ApiSettingsPage() {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className={labelClass}>DeepXiv Token</label>
-                <input
-                  className={inputClass}
-                  type="password"
+                <SecretInput
                   value={deepxivToken}
-                  onChange={(e) => setDeepxivToken(e.target.value)}
+                  onChange={setDeepxivToken}
                   placeholder="DEEPXIV_TOKEN"
+                  mono
                 />
+                <p className="mt-1.5 text-xs text-muted-foreground">当前：{maskKey(deepxivToken)}</p>
               </div>
               <div>
                 <label className={labelClass}>搜索提供商</label>
