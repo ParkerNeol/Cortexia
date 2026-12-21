@@ -65,6 +65,7 @@ from cortexia_session_extract import (
     cmd_memory_maintain,
     cmd_memory_commitments,
 )
+from cortexia_session_discover import cmd_session_discover
 from cortexia_project_scaffold import cmd_scaffold
 import cortexia_llm_meter as _meter
 from cortexia_llm_content import (
@@ -8348,6 +8349,28 @@ def main() -> None:
     si.add_argument("--keep", action="store_true",
                     help="提取后保留原始日志（默认删除）")
     si.set_defaults(func=cmd_session_import)
+
+    # session-discover — 自动扫描本机 agent 会话（Claude Code / CodeBuddy / Codex）
+    sdisc = subparsers.add_parser(
+        "session-discover",
+        help="扫描本机 agent 会话文件，自动收进待处理队列并记录 token/cache 用量",
+    )
+    sdisc.add_argument("--dry-run", action="store_true",
+                       help="只列出可导入的会话，不写待处理日志/状态/用量")
+    sdisc.add_argument("--no-spawn", action="store_true",
+                       help="只导入待处理日志，不后台启动 session-auto 提取")
+    sdisc.add_argument("--tier", default=None, help="提取用模型层级 (fast/capable)")
+    sdisc.add_argument("--days", type=int, default=None,
+                       help="回看天数（按文件最后修改时间，默认取配置 3 天）")
+    sdisc.add_argument("--all", action="store_true",
+                       help="忽略回看天数限制，扫描全部历史会话")
+    sdisc.add_argument("--idle-minutes", type=int, default=None,
+                       help="文件安静多久才算会话已结束（默认取配置 10 分钟）")
+    sdisc.add_argument("--agent", action="append", default=None,
+                       help="只扫描指定 agent（claude-code/codebuddy/workbuddy/codex，可重复）")
+    sdisc.add_argument("--home", default=None,
+                       help="覆盖用户主目录（调试用）")
+    sdisc.set_defaults(func=cmd_session_discover)
 
     # ------------------------------------------------------------------
     # authorize / permission / claw — 脑-手闭环命令 (Phase 3)

@@ -119,6 +119,36 @@ def _append_usage(entry: dict, root: str | Path | None = None) -> None:
             pass
 
 
+def append_external(entries, root: str | Path | None = None) -> int:
+    """追加外部来源的计量条目（如 agent 会话文件里解析出的真实用量）。
+
+    保留条目自带的 ts；返回实际写入条数。失败返回 0，不影响调用方。
+    """
+    if not entries:
+        return 0
+    global _append_count
+    written = 0
+    with _append_lock:
+        try:
+            path = usage_path(root)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as fh:
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    payload = dict(entry)
+                    if not payload.get("ts"):
+                        payload["ts"] = datetime.now(CST).isoformat(timespec="seconds")
+                    fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    written += 1
+                    _append_count += 1
+                    if _append_count % _PRUNE_EVERY == 0:
+                        _prune_usage(path)
+        except OSError:
+            return written
+    return written
+
+
 def _prune_usage(path: Path) -> None:
     cutoff = (datetime.now(CST) - timedelta(days=USAGE_KEEP_DAYS)).date().isoformat()
     try:
@@ -149,7 +179,8 @@ def usage_summary(days: int = 7, root: str | Path | None = None,
     path = usage_path(root)
     buckets: dict[tuple[str, str, str], dict] = {}
     totals = {"calls": 0, "ok_calls": 0, "prompt_tokens": 0,
-              "completion_tokens": 0, "total_tokens": 0, "ms": 0}
+              "completion_tokens": 0, "total_tokens": 0,
+              "cache_read_tokens": 0, "cache_creation_tokens": 0, "ms": 0}
     if path.exists():
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
@@ -170,20 +201,27 @@ def usage_summary(days: int = 7, root: str | Path | None = None,
             row = buckets.setdefault(key, {
                 "date": day, "backend": backend, "model": model,
                 "calls": 0, "ok_calls": 0, "prompt_tokens": 0,
-                "completion_tokens": 0, "total_tokens": 0, "ms": 0,
+                "completion_tokens": 0, "total_tokens": 0,
+                "cache_read_tokens": 0, "cache_creation_tokens": 0, "ms": 0,
             })
             pt = int(entry.get("prompt_tokens") or 0)
             ct = int(entry.get("completion_tokens") or 0)
             tt = int(entry.get("total_tokens") or (pt + ct))
+            cr = int(entry.get("cache_read_tokens") or 0)
+            cc = int(entry.get("cache_creation_tokens") or 0)
             ms = int(entry.get("ms") or 0)
             row["calls"] += 1
             row["prompt_tokens"] += pt
             row["completion_tokens"] += ct
             row["total_tokens"] += tt
+            row["cache_read_tokens"] += cr
+            row["cache_creation_tokens"] += cc
             totals["calls"] += 1
             totals["prompt_tokens"] += pt
             totals["completion_tokens"] += ct
             totals["total_tokens"] += tt
+            totals["cache_read_tokens"] += cr
+            totals["cache_creation_tokens"] += cc
             if entry.get("ok"):
                 row["ok_calls"] += 1
                 row["ms"] += ms

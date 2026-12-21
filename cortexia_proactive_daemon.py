@@ -130,6 +130,20 @@ def _experience_item(now: datetime, root, cfg) -> dict:
         return {"error": f"{type(exc).__name__}: {exc}"}
 
 
+def _agent_sessions_step(now: datetime, root, cfg, dry_run: bool = False) -> dict:
+    """自动发现本机 agent 会话文件（Claude Code / CodeBuddy / Codex）。
+
+    与 dream 一样只在真实数据目录运行；间隔由模块内的 interval_minutes 控制。
+    """
+    if root and Path(root).resolve() != VAULT_DIR.resolve():
+        return {"skipped": "custom_root"}
+    try:
+        import cortexia_session_discover as discovery
+        return discovery.run(now=now, root=root, cfg=cfg, dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
 def _dream_step(now: datetime, root, cfg) -> dict:
     """记忆整合。门控在模块内：默认 24 小时 + 新增 3 个会话才真正调 LLM。"""
     if root and Path(root).resolve() != VAULT_DIR.resolve():
@@ -153,6 +167,8 @@ def run_once(now: datetime | None = None, root: str | Path | None = None,
         ("experience", lambda: _experience_item(now, root, cfg)),
         ("sessions", lambda: session_closeout.run(
             now=now, root=root, cfg=cfg, dry_run=dry_run)),
+        ("agent_sessions", lambda: _agent_sessions_step(
+            now, root, cfg, dry_run=dry_run)),
         ("dream", lambda: _dream_step(now, root, cfg)),
         ("reminders", lambda: _reminder_items(now, root, cfg)),
         ("weather", lambda: weather.run(now=now, root=root, cfg=cfg,

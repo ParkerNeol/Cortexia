@@ -69,6 +69,18 @@ DEFAULT_CONFIG = {
         "min_turns": 1,
         "max_age_hours": 48,
     },
+    "session_discovery": {
+        "enabled": True,
+        "interval_minutes": 30,
+        "idle_minutes": 10,
+        "lookback_days": 3,
+        "min_turns": 2,
+        "min_chars": 60,
+        "max_file_mb": 50,
+        "max_turn_chars": 20000,
+        "tier": "fast",
+        "agents": ["claude-code", "codebuddy", "workbuddy", "codex"],
+    },
     "component_hub": {
         "enabled": True,
         "low_stock_daily": True,
