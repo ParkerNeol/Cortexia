@@ -1310,6 +1310,10 @@ export function saveLlmOperations(input: {
   modelVariables?: LlmModelVariable[];
 }): LlmOperationsData {
   const cfg = readJson<Record<string, unknown>>(CONFIG_FILE, {});
+  const oldOps =
+    cfg.llm_operations && typeof cfg.llm_operations === 'object' && !Array.isArray(cfg.llm_operations)
+      ? (cfg.llm_operations as Record<string, Record<string, unknown>>)
+      : {};
   const ops: Record<
     string,
     {
@@ -1319,6 +1323,8 @@ export function saveLlmOperations(input: {
       fallback_model?: string;
       model_variable?: string;
       fallback_model_variable?: string;
+      hedge_seconds?: number;
+      deadline_seconds?: number;
     }
   > = {};
   for (const [key, sel] of Object.entries(input.operations ?? {})) {
@@ -1330,6 +1336,8 @@ export function saveLlmOperations(input: {
       fallback_model?: string;
       model_variable?: string;
       fallback_model_variable?: string;
+      hedge_seconds?: number;
+      deadline_seconds?: number;
     } = {};
     for (const field of [
       'backend',
@@ -1342,7 +1350,17 @@ export function saveLlmOperations(input: {
       const value = typeof sel?.[field] === 'string' ? (sel[field] as string).trim() : '';
       if (value) entry[field] = value;
     }
-    if (Object.keys(entry).length > 0) ops[key] = entry;
+    if (Object.keys(entry).length > 0) {
+      // 表单里没有的字段（hedge_seconds / deadline_seconds）沿用旧值，避免保存时被清掉
+      const old = oldOps[key];
+      if (old && typeof old === 'object') {
+        for (const field of ['hedge_seconds', 'deadline_seconds'] as const) {
+          const value = old[field];
+          if (typeof value === 'number' && Number.isFinite(value)) entry[field] = value;
+        }
+      }
+      ops[key] = entry;
+    }
   }
   // 模型变量：整体替换，保持 {名字: {backend, model}} 的形状
   const variables: Record<string, { backend: string; model: string }> = {};

@@ -680,6 +680,8 @@ def resolve(key: str, cfg: Optional[dict] = None) -> dict:
         or fb_var.get("model", ""),
         "model_variable": str(sel.get("model_variable") or "").strip(),
         "fallback_model_variable": str(sel.get("fallback_model_variable") or "").strip(),
+        "hedge_seconds": sel.get("hedge_seconds"),
+        "deadline_seconds": sel.get("deadline_seconds"),
     }
 
 
@@ -1107,7 +1109,7 @@ def set_operation(key: str, backend: str = "", model: str = "",
     ops = cfg.get("llm_operations")
     if not isinstance(ops, dict):
         ops = {}
-    entry: dict[str, str] = {}
+    entry: dict[str, Any] = {}
     if backend.strip():
         entry["backend"] = backend.strip()
     if model.strip():
@@ -1121,6 +1123,11 @@ def set_operation(key: str, backend: str = "", model: str = "",
     if fallback_model_variable.strip():
         entry["fallback_model_variable"] = fallback_model_variable.strip()
     if entry:
+        # 保留条目里不在表单上的字段（hedge_seconds / deadline_seconds 等）
+        old = ops.get(key) if isinstance(ops.get(key), dict) else {}
+        for field in ("hedge_seconds", "deadline_seconds"):
+            if field in old and field not in entry:
+                entry[field] = old[field]
         ops[key] = entry
     else:
         ops.pop(key, None)
@@ -1133,11 +1140,12 @@ def set_operation(key: str, backend: str = "", model: str = "",
 def set_all(selections: dict[str, dict]) -> None:
     """批量写入（设置页保存用）。selections: {key: {backend, model, fallback_*, model_variable, ...}}。"""
     cfg = _read_config_file()
+    old_ops = cfg.get("llm_operations") if isinstance(cfg.get("llm_operations"), dict) else {}
     ops = {}
     for key, sel in selections.items():
         if key not in _OP_BY_KEY or not isinstance(sel, dict):
             continue
-        entry: dict[str, str] = {}
+        entry: dict[str, Any] = {}
         for field in (
             "backend",
             "model",
@@ -1149,6 +1157,13 @@ def set_all(selections: dict[str, dict]) -> None:
             value = str(sel.get(field) or "").strip()
             if value:
                 entry[field] = value
+        # hedge/deadline 不在设置页表单里，保存时沿用旧值，避免被清掉
+        old = old_ops.get(key) if isinstance(old_ops.get(key), dict) else {}
+        for field in ("hedge_seconds", "deadline_seconds"):
+            if sel.get(field) not in (None, ""):
+                entry[field] = sel[field]
+            elif old.get(field) not in (None, ""):
+                entry[field] = old[field]
         if entry:
             ops[key] = entry
     cfg["llm_operations"] = ops
