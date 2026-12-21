@@ -13,13 +13,11 @@ import {
   Clock,
   AlertTriangle,
   Pin,
-  Layers,
-  Calendar,
   Lightbulb,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useApi } from '@/hooks/use-api';
-import type { EssayView, FactTopic, FactView, MemoryData } from '@/lib/cortexia';
+import type { EssayView, FactView, MemoryData } from '@/lib/cortexia';
 
 const LIFECYCLE_LABEL: Record<string, string> = {
   long: '长期',
@@ -33,17 +31,15 @@ const LIFECYCLE_COLOR: Record<string, string> = {
   turn: 'text-muted-foreground border-border',
 };
 
-function fmtDate(iso: string): string {
-  return iso || '未知';
-}
-
 function FactRow({
   fact,
   topic,
+  relPath,
   onChanged,
 }: {
   fact: FactView;
-  topic: FactTopic;
+  topic: string;
+  relPath: string;
   onChanged: () => void;
 }) {
   const [editing, setEditing] = useState(false);
@@ -75,7 +71,7 @@ function FactRow({
       setEditing(false);
       return;
     }
-    await patch({ action: 'edit', relPath: topic.relPath, factId: fact.id, text: draft });
+    await patch({ action: 'edit', relPath, factId: fact.id, text: draft });
     setEditing(false);
   };
 
@@ -114,18 +110,14 @@ function FactRow({
           <div className="min-w-0 flex-1">
             <p className="text-sm leading-relaxed text-foreground">{fact.text}</p>
             <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-              <span>{fmtDate(fact.date)}</span>
-              <span>·</span>
-              <span className={fact.confidence === 'inferred' ? 'text-[#ffb347]' : ''}>
-                {fact.confidence === 'stated' ? '用户原话' : '推断'}
-              </span>
+              <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">{topic}</span>
               <span
                 className={`rounded border px-1.5 py-0.5 ${LIFECYCLE_COLOR[fact.lifecycle] ?? ''}`}
               >
                 {LIFECYCLE_LABEL[fact.lifecycle] ?? fact.lifecycle}
               </span>
+              {fact.confidence === 'inferred' && <span className="text-[#ffb347]">推断</span>}
               {fact.expires && <span>到期 {fact.expires}</span>}
-              <span className="font-mono opacity-50">{fact.id}</span>
             </div>
             {err && <p className="mt-1 text-[11px] text-[#ff4757]">{err}</p>}
           </div>
@@ -140,7 +132,7 @@ function FactRow({
             <button
               onClick={() => {
                 if (!window.confirm('删除这条记忆？会移到历史，不会物理抹掉。')) return;
-                void patch({ action: 'delete', relPath: topic.relPath, factId: fact.id });
+                void patch({ action: 'delete', relPath, factId: fact.id });
               }}
               disabled={busy}
               title="删除"
@@ -149,52 +141,6 @@ function FactRow({
               <Trash2 className="w-3.5 h-3.5" />
             </button>
           </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function TopicCard({
-  topic,
-  onChanged,
-}: {
-  topic: FactTopic;
-  onChanged: () => void;
-}) {
-  const [openHistory, setOpenHistory] = useState(false);
-  return (
-    <div className="neural-card no-hover p-4">
-      <div className="mb-3 flex items-center justify-between">
-        <h3 className="text-sm font-semibold text-foreground">{topic.topic}</h3>
-        <span className="text-xs text-muted-foreground">{topic.facts.length} 条</span>
-      </div>
-      <div className="space-y-2">
-        {topic.facts.map((f) => (
-          <FactRow key={f.id} fact={f} topic={topic} onChanged={onChanged} />
-        ))}
-      </div>
-      {topic.history.length > 0 && (
-        <div className="mt-3 border-t border-border/50 pt-2">
-          <button
-            onClick={() => setOpenHistory((v) => !v)}
-            className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-          >
-            {openHistory ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-            已取代 {topic.history.length} 条
-          </button>
-          {openHistory && (
-            <div className="mt-2 space-y-1.5">
-              {topic.history.map((f) => (
-                <div key={f.id} className="rounded border border-border/40 px-2 py-1.5 text-xs text-muted-foreground">
-                  <span className="line-through opacity-70">{f.text}</span>
-                  <span className="ml-2 opacity-50">
-                    {f.date} · {f.id}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       )}
     </div>
@@ -271,11 +217,8 @@ function EmptyState({ hasTopics }: { hasTopics: boolean }) {
 export default function MemoryPage() {
   const { data, error, loading, reload } = useApi<MemoryData>('/api/memory');
   const [query, setQuery] = useState('');
-  const [activeTopic, setActiveTopic] = useState<string>('全部');
-  const [view, setView] = useState<'list' | 'timeline'>('list');
 
   const topics = data?.topics ?? [];
-  const topicNames = useMemo(() => ['全部', ...topics.map((t) => t.topic)], [topics]);
 
   const essays = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -289,23 +232,11 @@ export default function MemoryPage() {
     );
   }, [data, query]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return topics
-      .filter((t) => activeTopic === '全部' || t.topic === activeTopic)
-      .map((t) => ({
-        ...t,
-        facts: q ? t.facts.filter((f) => f.text.toLowerCase().includes(q)) : t.facts,
-      }))
-      .filter((t) => t.facts.length > 0);
-  }, [topics, activeTopic, query]);
-
   // 时间轴：把所有事实按日期聚合，日期倒序
   const byDate = useMemo(() => {
     const q = query.trim().toLowerCase();
     const map = new Map<string, { topic: string; relPath: string; fact: FactView }[]>();
     for (const t of topics) {
-      if (activeTopic !== '全部' && t.topic !== activeTopic) continue;
       for (const f of t.facts) {
         if (q && !f.text.toLowerCase().includes(q)) continue;
         const list = map.get(f.date) ?? [];
@@ -314,7 +245,7 @@ export default function MemoryPage() {
       }
     }
     return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
-  }, [topics, activeTopic, query]);
+  }, [topics, query]);
 
   const openCommitments = (data?.commitments ?? []).filter((c) => c.status === 'open');
 
@@ -326,7 +257,7 @@ export default function MemoryPage() {
           <div>
             <h1 className="text-2xl font-bold text-foreground">记忆</h1>
             <p className="text-sm text-muted-foreground">
-              一行条事实，按主题分文件；随笔和想法单独一栏
+              一行条事实，按时间轴排列；随笔和想法单独一栏
             </p>
           </div>
         </div>
@@ -436,9 +367,9 @@ export default function MemoryPage() {
         </div>
       )}
 
-      {/* 搜索 + 视图切换 + 主题过滤 */}
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <div className="relative flex-1 min-w-[200px]">
+      {/* 搜索 */}
+      <div className="mb-4">
+        <div className="relative">
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <input
             value={query}
@@ -447,94 +378,40 @@ export default function MemoryPage() {
             className="w-full rounded-lg border border-border bg-background py-2 pl-9 pr-3 text-sm text-foreground focus:border-primary focus:outline-none"
           />
         </div>
-        <div className="flex gap-1 rounded-lg border border-border p-0.5">
-          <button
-            onClick={() => setView('list')}
-            className={`flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs transition-colors ${
-              view === 'list' ? 'bg-primary/15 text-primary' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5" /> 列表
-          </button>
-          <button
-            onClick={() => setView('timeline')}
-            className={`flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs transition-colors ${
-              view === 'timeline' ? 'bg-primary/15 text-primary' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            <Calendar className="w-3.5 h-3.5" /> 时间轴
-          </button>
-        </div>
-        <div className="flex flex-wrap gap-1.5">
-          {topicNames.slice(0, 12).map((name) => (
-            <button
-              key={name}
-              onClick={() => setActiveTopic(name)}
-              className={`rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-                activeTopic === name
-                  ? 'border-primary bg-primary/15 text-primary'
-                  : 'border-border text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              {name}
-            </button>
-          ))}
-        </div>
       </div>
 
-      {/* 列表视图 */}
-      {view === 'list' &&
-        (filtered.length === 0 ? (
-          <EmptyState hasTopics={topics.length > 0} />
-        ) : (
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {filtered.map((t) => (
-              <TopicCard key={t.relPath} topic={t} onChanged={() => void reload()} />
+      {/* 时间轴视图 */}
+      {byDate.length === 0 ? (
+        <EmptyState hasTopics={topics.length > 0} />
+      ) : (
+        <div className="relative pl-6">
+          {/* 竖线 */}
+          <div className="absolute left-2 top-1 bottom-1 w-px bg-border" />
+          <div className="space-y-6">
+            {byDate.map(([date, items]) => (
+              <div key={date} className="relative">
+                {/* 节点圆点 */}
+                <div className="absolute -left-[18px] top-1.5 h-2.5 w-2.5 rounded-full border-2 border-primary bg-background" />
+                <div className="mb-2 flex items-center gap-2">
+                  <span className="text-sm font-semibold text-foreground">{date}</span>
+                  <span className="text-xs text-muted-foreground">{items.length} 条</span>
+                </div>
+                <div className="space-y-1.5">
+                  {items.map(({ topic, relPath, fact }) => (
+                    <FactRow
+                      key={`${relPath}-${fact.id}`}
+                      fact={fact}
+                      topic={topic}
+                      relPath={relPath}
+                      onChanged={() => void reload()}
+                    />
+                  ))}
+                </div>
+              </div>
             ))}
           </div>
-        ))}
-
-      {/* 时间轴视图 */}
-      {view === 'timeline' &&
-        (byDate.length === 0 ? (
-          <EmptyState hasTopics={topics.length > 0} />
-        ) : (
-          <div className="relative pl-6">
-            {/* 竖线 */}
-            <div className="absolute left-2 top-1 bottom-1 w-px bg-border" />
-            <div className="space-y-6">
-              {byDate.map(([date, items]) => (
-                <div key={date} className="relative">
-                  {/* 节点圆点 */}
-                  <div className="absolute -left-[18px] top-1.5 h-2.5 w-2.5 rounded-full border-2 border-primary bg-background" />
-                  <div className="mb-2 flex items-center gap-2">
-                    <span className="text-sm font-semibold text-foreground">{date}</span>
-                    <span className="text-xs text-muted-foreground">{items.length} 条</span>
-                  </div>
-                  <div className="space-y-1.5">
-                    {items.map(({ topic, relPath, fact }) => (
-                      <div
-                        key={`${relPath}-${fact.id}`}
-                        className="rounded-lg border border-border/50 bg-background/40 px-3 py-2"
-                      >
-                        <p className="text-sm text-foreground">{fact.text}</p>
-                        <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                          <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">{topic}</span>
-                          <span
-                            className={`rounded border px-1.5 py-0.5 ${LIFECYCLE_COLOR[fact.lifecycle] ?? ''}`}
-                          >
-                            {LIFECYCLE_LABEL[fact.lifecycle] ?? fact.lifecycle}
-                          </span>
-                          {fact.confidence === 'inferred' && <span className="text-[#ffb347]">推断</span>}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        ))}
+        </div>
+      )}
     </div>
   );
 }
