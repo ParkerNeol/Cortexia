@@ -1,9 +1,10 @@
-"""PCB 布线器与规范审计。
+"""PCB 布线器与基本规则审计。
 
 给 Cortexia 的 eda 插件和 CLI 共用：
 - route_board(): 读当前 PCB 的焊盘，用栅格 A* 自己布线，写回走线与过孔。
   不用编辑器自带的自动布线（用户已明确不要）。
-- audit_board(): 按 workspace/notes/PCB-Layout设计规范-提炼.md 的量化条目打分。
+- audit_board(): 基本规则审计（丝印、过孔压盘、电感禁布区、器件重叠、
+  焊盘短路、信号连通），规则说明见 skills/hardware-design/SKILL.md。
 
 坐标单位 mil。EDA 侧只通过 lceda-pro CLI 调用，不依赖前端。
 """
@@ -27,6 +28,17 @@ TRACK = 8.0         # 信号线宽
 WIDE = {"GND": 40.0, "VCC3V3": 40.0, "VBUS5V": 20.0}  # >=1mm
 SENSITIVE = {"OSC_IN", "OSC_OUT", "SWDIO", "SWCLK"}
 POWER = ("GND", "VCC3V3", "VBUS5V")
+INDUCTOR_PREFIXES = ("L", "FB")
+SILK_TOP, SILK_BOTTOM = 3, 4
+# 路由模块版本号：插件热重载时靠它判断后端进程里缓存的旧模块要不要 reload
+_ROUTER_REV = 3
+try:
+    _LOADED_MTIME = Path(__file__).stat().st_mtime
+except OSError:
+    _LOADED_MTIME = None
+MULTI_LAYER = 12
+# EPCB_PrimitiveRegionRuleType：禁止布线 / 禁止铺铜（禁止区域）
+KEEPOUT_NO_WIRES, KEEPOUT_NO_FILLS, KEEPOUT_NO_POURS = 5, 6, 7
 # 两轴都超过这个值才算器件真的压在一起；小重叠多半是外框撑出来的（丝印/趴铜）
 DEEP_OVERLAP = 30.0
 # 4 层：1 顶、2 底、15 内1(GND)、16 内2(VCC)
@@ -108,13 +120,22 @@ for (const c of comps) {
   const id = c.getState_PrimitiveId();
   const pins = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id)) || [];
   const bb = (await eda.pcb_Primitive.getPrimitivesBBox([id])) || { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+  const rot = c.getState_Rotation();
+  const pads = [];
+  for (const p of pins) {
+    // getState_Pad() 给的是未旋转的焊盘尺寸；旋转后的真实外框只能从画布 bbox 取
+    let pbb = null;
+    try { pbb = await eda.pcb_Primitive.getPrimitivesBBox([p.getState_PrimitiveId()]); } catch (e) {}
+    pads.push({ id: p.getState_PrimitiveId(), number: p.getState_PadNumber(), net: p.getState_Net(),
+      x: p.getState_X(), y: p.getState_Y(), layer: p.getState_Layer(), pad: p.getState_Pad(),
+      hole: p.getState_Hole(), metal: p.getState_Metallization(), rot,
+      bb: pbb ? { minX: pbb.minX, minY: pbb.minY, maxX: pbb.maxX, maxY: pbb.maxY } : null });
+  }
   out.components.push({
     id, designator: c.getState_Designator(), x: c.getState_X(), y: c.getState_Y(),
-    rotation: c.getState_Rotation(), layer: c.getState_Layer(),
+    rotation: rot, layer: c.getState_Layer(),
     bbox: { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY },
-    pads: pins.map(p => ({ id: p.getState_PrimitiveId(), number: p.getState_PadNumber(), net: p.getState_Net(),
-      x: p.getState_X(), y: p.getState_Y(), layer: p.getState_Layer(), pad: p.getState_Pad(),
-      hole: p.getState_Hole(), metal: p.getState_Metallization() }))
+    pads
   });
 }
 for (const l of await eda.pcb_PrimitiveLine.getAll()) {
@@ -123,10 +144,122 @@ for (const l of await eda.pcb_PrimitiveLine.getAll()) {
     w: l.getState_LineWidth() });
 }
 for (const v of await eda.pcb_PrimitiveVia.getAll()) {
-  out.vias.push({ id: v.getState_PrimitiveId(), net: v.getState_Net(), x: v.getState_X(), y: v.getState_Y() });
+  let vd = 24, vh = 12, vt = null;
+  try { const d = v.getState_Diameter ? Number(v.getState_Diameter()) : 0; if (d) vd = d; } catch (e) {}
+  try { const h = v.getState_HoleDiameter ? Number(v.getState_HoleDiameter()) : 0; if (h) vh = h; } catch (e) {}
+  try { if (v.getState_ViaType) vt = v.getState_ViaType(); } catch (e) {}
+  out.vias.push({ id: v.getState_PrimitiveId(), net: v.getState_Net(), x: v.getState_X(), y: v.getState_Y(),
+    dia: vd, hole: vh, via_type: vt });
+}
+function polyBounds(src) {
+  const xs = [], ys = [];
+  function one(a) {
+    if (!Array.isArray(a) || !a.length) return;
+    if (Array.isArray(a[0])) { for (const sub of a) one(sub); return; }
+    if (typeof a[0] === 'string') {
+      if (a[0] === 'R' && typeof a[1] === 'number') {
+        const x = a[1], y = a[2], w = a[3], h = a[4];
+        xs.push(x, x + w); ys.push(y, y + h); return;
+      }
+      if (a[0] === 'CIRCLE' && typeof a[1] === 'number') {
+        const cx = a[1], cy = a[2], r = a[3];
+        xs.push(cx - r, cx + r); ys.push(cy - r, cy + r); return;
+      }
+    }
+    let i = 0;
+    while (i < a.length) {
+      if (typeof a[i] === 'number' && typeof a[i + 1] === 'number') {
+        xs.push(a[i]); ys.push(a[i + 1]); i += 2;
+      } else i++;
+    }
+  }
+  one(src);
+  if (!xs.length) return null;
+  return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
 }
 for (const p of await eda.pcb_PrimitivePour.getAll()) {
-  out.pours.push({ id: p.getState_PrimitiveId(), net: p.getState_Net(), layer: p.getState_Layer() });
+  const pid = p.getState_PrimitiveId();
+  let pbb = null;
+  try { pbb = await eda.pcb_Primitive.getPrimitivesBBox([pid]); } catch (e) {}
+  let pout = null;
+  try {
+    const cp = p.getState_ComplexPolygon ? p.getState_ComplexPolygon() : null;
+    if (cp && cp.getSource) pout = polyBounds(cp.getSource());
+  } catch (e) {}
+  out.pours.push({ id: pid, net: p.getState_Net(), layer: p.getState_Layer(),
+    bbox: pbb ? { minX: pbb.minX, minY: pbb.minY, maxX: pbb.maxX, maxY: pbb.maxY } : null,
+    outline: pout });
+}
+out.regions = [];
+try {
+  for (const r of (await eda.pcb_PrimitiveRegion.getAll()) || []) {
+    const rid = r.getState_PrimitiveId();
+    let rbb = null;
+    try { rbb = await eda.pcb_Primitive.getPrimitivesBBox([rid]); } catch (e) {}
+    let rt = [];
+    try { rt = r.getState_RuleType() || []; } catch (e) {}
+    let rname = "";
+    try { rname = (r.getState_RegionName ? r.getState_RegionName() : "") || ""; } catch (e) {}
+    out.regions.push({ id: rid, layer: r.getState_Layer(), rule_type: rt, name: rname,
+      bbox: rbb ? { minX: rbb.minX, minY: rbb.minY, maxX: rbb.maxX, maxY: rbb.maxY } : null });
+  }
+} catch (e) {}
+out.silk = [];
+function lineBBox(l) {
+  const w = (l.getState_LineWidth ? l.getState_LineWidth() : 0) || 0;
+  const h = w / 2;
+  return { minX: Math.min(l.getState_StartX(), l.getState_EndX()) - h,
+           minY: Math.min(l.getState_StartY(), l.getState_EndY()) - h,
+           maxX: Math.max(l.getState_StartX(), l.getState_EndX()) + h,
+           maxY: Math.max(l.getState_StartY(), l.getState_EndY()) + h };
+}
+async function pushSilk(layer, kind, item, text, extra) {
+  const sid = item.getState_PrimitiveId();
+  let bb = null;
+  if (kind === "line") { try { bb = lineBBox(item); } catch (e) {} }
+  else { try { bb = await eda.pcb_Primitive.getPrimitivesBBox([sid]); } catch (e) {} }
+  if (!bb || bb.minX === undefined) return;
+  const rec = { id: sid, kind, layer, text: text || "",
+    bbox: { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY } };
+  // 文字/位号属性：记下锚点 (x, y) 和旋转，挪位号字时要用（bbox 随 rotation 变化）
+  if (kind === "attr" || kind === "text") {
+    try { rec.x = item.getState_X(); rec.y = item.getState_Y(); rec.rotation = item.getState_Rotation(); } catch (e) {}
+  }
+  if (extra) Object.assign(rec, extra);
+  out.silk.push(rec);
+}
+for (const ly of [3, 4]) {
+  try {
+    for (const s of (await eda.pcb_PrimitiveString.getAll(ly)) || []) {
+      let txt = ""; try { txt = s.getState_Text(); } catch (e) {}
+      await pushSilk(ly, "text", s, txt);
+    }
+  } catch (e) {}
+  try {
+    for (const l of (await eda.pcb_PrimitiveLine.getAll(undefined, ly)) || []) {
+      await pushSilk(ly, "line", l, "");
+    }
+  } catch (e) {}
+  try {
+    for (const a of (await eda.pcb_PrimitiveArc.getAll(undefined, ly)) || []) {
+      await pushSilk(ly, "arc", a, "");
+    }
+  } catch (e) {}
+  try {
+    for (const p of (await eda.pcb_PrimitivePolyline.getAll(undefined, ly)) || []) {
+      await pushSilk(ly, "polyline", p, "");
+    }
+  } catch (e) {}
+  try {
+    for (const t of (await eda.pcb_PrimitiveAttribute.getAll(undefined, ly)) || []) {
+      let vis = true; try { vis = t.getState_ValueVisible(); } catch (e) {}
+      if (vis === false) continue;
+      let val = ""; try { val = t.getState_Value(); } catch (e) {}
+      let key = ""; try { key = t.getState_Key(); } catch (e) {}
+      let parent = ""; try { parent = t.getState_ParentPrimitiveId(); } catch (e) {}
+      await pushSilk(ly, "attr", t, val, { key: key || "", parent: parent || "" });
+    }
+  } catch (e) {}
 }
 out.layers = (await eda.pcb_Layer.getAllLayers()).filter(l => l.type === 'SIGNAL').map(l => ({ id: l.id, name: l.name, status: l.layerStatus }));
 return out;
@@ -165,7 +298,10 @@ const pls = await eda.pcb_PrimitivePolyline.getAll();
 const o = pls.find(p => p.getState_Layer() === 11);
 if (!o) return null;
 const bb = await eda.pcb_Primitive.getPrimitivesBBox([o.getState_PrimitiveId()]);
-return { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY };
+// bbox 包含板框描边线宽；板框实际边界取中心线（线宽的一半要扣掉）
+let h = 0;
+try { const lw = o.getState_LineWidth ? Number(o.getState_LineWidth()) : 0; if (lw > 0) h = lw / 2; } catch (e) {}
+return { minX: bb.minX + h, minY: bb.minY + h, maxX: bb.maxX - h, maxY: bb.maxY - h };
 """
 
 
@@ -178,13 +314,34 @@ def snapshot(session_id: str) -> dict:
 
 
 def _shape_wh(pad_item) -> tuple[float, float]:
+    """焊盘在板上的实际宽高（含器件旋转）。
+
+    snapshot 会带上焊盘画布 bbox（旋转后），优先用它；拿不到时退回
+    getState_Pad() 的原始尺寸并按器件旋转角 90/270 交换宽高。
+    """
+    bb = pad_item.get("bb")
+    if isinstance(bb, dict):
+        try:
+            w = float(bb["maxX"]) - float(bb["minX"])
+            h = float(bb["maxY"]) - float(bb["minY"])
+            if w > 0 and h > 0:
+                return w, h
+        except (KeyError, TypeError, ValueError):
+            pass
     sh = pad_item.get("pad") or []
     if sh and sh[0] == "POLYGON":
         nums = [v for v in sh[1] if isinstance(v, (int, float))]
         xs, ys = nums[0::2], nums[1::2]
         return max(xs) - min(xs), max(ys) - min(ys)
     if len(sh) > 2:
-        return float(sh[1]), float(sh[2])
+        w, h = float(sh[1]), float(sh[2])
+        try:
+            rot = float(pad_item.get("rot") or 0)
+        except (TypeError, ValueError):
+            rot = 0.0
+        if int(round(rot)) % 180 == 90:
+            w, h = h, w
+        return w, h
     return 20.0, 20.0
 
 
@@ -239,6 +396,14 @@ def _build_router(data, opts):
                "maxX": math.ceil((max(xs) + m) / 50) * 50, "maxY": math.ceil((max(ys) + m) / 50) * 50}
 
     g = Grid(box, step)
+    # 丝印区域禁止打过孔（走线可以跨丝印，换层过孔不行）
+    via_block = set()
+    silk_boxes = opts.get("silk_boxes") or []
+    for sb in silk_boxes:
+        x0, y0, x1, y1 = sb["minX"] - 12, sb["minY"] - 12, sb["maxX"] + 12, sb["maxY"] + 12
+        for ii in range(g.ci(x0), g.ci(x1) + 1):
+            for jj in range(g.cj(y0), g.cj(y1) + 1):
+                via_block.add((ii, jj))
     nets = defaultdict(list)
     for p in pads:
         nets[p["net"]].append(p)
@@ -285,13 +450,15 @@ def _build_router(data, opts):
                 block[0][(i, j)] = "__EDGE__"
                 block[1][(i, j)] = "__EDGE__"
 
-    # 晶振下方禁布信号（如果给了 keepout 组件）
+    # 晶振下方禁布信号；电感下方全禁（走线/过孔/铺铜都不过）
     keepout = set()
+    keepout_all = set()
     for ko in opts.get("keepouts", []):
         x0, y0, x1, y1 = ko["box"]
+        target = keepout_all if ko.get("all_nets") else keepout
         for i in range(g.ci(x0), g.ci(x1) + 1):
             for j in range(g.cj(y0), g.cj(y1) + 1):
-                keepout.add((i, j))
+                target.add((i, j))
 
     def is_blocked(li, i, j, net, width):
         extra = int(math.ceil(max(0.0, (width - TRACK) / 2) / step))
@@ -308,6 +475,8 @@ def _build_router(data, opts):
                 t = occ[li].get((ci2, cj2))
                 if t is not None and t != net:
                     return True
+        if (i, j) in keepout_all:
+            return True
         if net not in ("GND", "OSC_IN", "OSC_OUT") and (i, j) in keepout:
             return True
         return False
@@ -342,7 +511,7 @@ def _build_router(data, opts):
                 break
             i, j, li = st
             other = 1 - li
-            if not is_blocked(other, i, j, net, width):
+            if (i, j) not in via_block and not is_blocked(other, i, j, net, width):
                 nst = (i, j, other)
                 nd = d + 8.0
                 if nd < dist.get(nst, INF):
@@ -601,20 +770,236 @@ return out;
 
 
 def layout_map(session_id: str) -> dict:
-    """板子布局一览：板框 + 每个器件的位置和占位。挪器件前用它拿坐标，
-    不要去读 pad 属性（`c.pads` 是空属性，坐标会全是 0）。"""
+    """板子布局一览：板框 + 每个器件的位置/占位/焊盘 + 丝印文字和位号字的位置。
+
+    挪器件、挪位号字前用它拿坐标，不要去读 pad 属性（`c.pads` 是空属性，坐标会全是 0）。
+    texts 里 kind=attr 是位号/属性字（key=Designator 是位号），kind=text 是丝印文字；
+    x/y 是文字锚点（旋转后的文字框一角），bbox 是画布上的实际外框，挪位号字用 pcb_move_text。
+    """
     data = snapshot(session_id)
     comps = []
     for c in data["components"]:
         bb = c["bbox"]
+        pads = []
+        for p in c.get("pads", []):
+            pr = _pad_rect(p)
+            pads.append({"number": p.get("number"), "net": p.get("net"),
+                         "x": round(float(p["x"]), 1), "y": round(float(p["y"]), 1),
+                         "bbox": {k: round(float(v), 1) for k, v in pr.items()}})
         comps.append({
             "designator": c["designator"], "x": round(c["x"], 1), "y": round(c["y"], 1),
             "rotation": c["rotation"], "layer": c["layer"],
             "minX": round(bb["minX"], 1), "minY": round(bb["minY"], 1),
             "maxX": round(bb["maxX"], 1), "maxY": round(bb["maxY"], 1),
             "w": round(bb["maxX"] - bb["minX"], 1), "h": round(bb["maxY"] - bb["minY"], 1),
+            "pads": pads,
         })
-    return {"board": board_box(session_id), "components": sorted(comps, key=lambda c: c["designator"])}
+    texts = []
+    for s in data.get("silk") or []:
+        if s.get("kind") not in ("text", "attr"):
+            continue
+        rec = _silk_info(s)
+        if s.get("parent"):
+            rec["parent"] = s["parent"]
+        texts.append(rec)
+    return {"board": board_box(session_id),
+            "components": sorted(comps, key=lambda c: c["designator"]),
+            "texts": sorted(texts, key=lambda t: (str(t.get("kind")), str(t.get("text")), str(t.get("id"))))}
+
+
+_MOVE_TEXT = r"""
+const items = %s;
+const catalog = [];
+for (const ly of [3, 4]) {
+  try {
+    for (const a of (await eda.pcb_PrimitiveAttribute.getAll(undefined, ly)) || []) {
+      let val = ''; try { val = a.getState_Value(); } catch (e) {}
+      let key = ''; try { key = a.getState_Key(); } catch (e) {}
+      let vis = true; try { vis = a.getState_ValueVisible(); } catch (e) {}
+      let parent = ''; try { parent = a.getState_ParentPrimitiveId(); } catch (e) {}
+      catalog.push({ id: a.getState_PrimitiveId(), kind: 'attr', layer: ly,
+                     key: key || '', text: val || '', parent: parent || '', visible: vis !== false });
+    }
+  } catch (e) {}
+  try {
+    for (const s of (await eda.pcb_PrimitiveString.getAll(ly)) || []) {
+      let txt = ''; try { txt = s.getState_Text(); } catch (e) {}
+      catalog.push({ id: s.getState_PrimitiveId(), kind: 'text', layer: ly,
+                     key: '', text: txt || '', parent: '', visible: true });
+    }
+  } catch (e) {}
+}
+function pick(it) {
+  if (it.id) {
+    return catalog.find(c => c.id === it.id) || null;
+  }
+  if (it.designator) {
+    const want = String(it.designator);
+    const hits = catalog.filter(c => c.kind === 'attr' && c.key === 'Designator' && c.text === want);
+    if (hits.length) return hits.find(c => c.visible) || hits[0];
+    return catalog.find(c => c.kind === 'attr' && c.key === 'Designator' && c.text.toLowerCase() === want.toLowerCase()) || null;
+  }
+  if (it.text) {
+    const want = String(it.text);
+    let hits = catalog.filter(c => c.text === want && (!it.kind || c.kind === it.kind));
+    if (!hits.length) hits = catalog.filter(c => c.text === want);
+    if (hits.length > 1) return { ambiguous: hits.map(c => c.id) };
+    return hits[0] || null;
+  }
+  return null;
+}
+const out = [];
+for (const it of items) {
+  const label = it.designator || it.text || it.id || '';
+  let cur = null;
+  try { cur = pick(it); } catch (e) { out.push({ target: label, ok: false, error: String(e && e.message || e) }); continue; }
+  if (cur && cur.ambiguous) { out.push({ target: label, ok: false, error: '匹配到多个文字，请改用 id: ' + cur.ambiguous.join(',') }); continue; }
+  if (!cur) { out.push({ target: label, ok: false, error: '找不到对应的文字/位号' }); continue; }
+  try {
+    const s = cur.kind === 'attr' ? await eda.pcb_PrimitiveAttribute.get(cur.id)
+                                  : await eda.pcb_PrimitiveString.get(cur.id);
+    let x = s.getState_X(), y = s.getState_Y();
+    let bb = null;
+    try { bb = await eda.pcb_Primitive.getPrimitivesBBox([cur.id]); } catch (e) {}
+    if (bb && (it.cx !== undefined && it.cx !== null || it.cy !== undefined && it.cy !== null)) {
+      const bcx = (bb.minX + bb.maxX) / 2, bcy = (bb.minY + bb.maxY) / 2;
+      if (it.cx !== undefined && it.cx !== null) x = x + (it.cx - bcx);
+      if (it.cy !== undefined && it.cy !== null) y = y + (it.cy - bcy);
+    }
+    if (it.x !== undefined && it.x !== null) x = it.x;
+    if (it.y !== undefined && it.y !== null) y = it.y;
+    const prop = { x: x, y: y };
+    if (it.rotation !== undefined && it.rotation !== null) prop.rotation = it.rotation;
+    if (cur.kind === 'attr') { await eda.pcb_PrimitiveAttribute.modify(cur.id, prop); }
+    else { await eda.pcb_PrimitiveString.modify(cur.id, prop); }
+    const r = cur.kind === 'attr' ? await eda.pcb_PrimitiveAttribute.get(cur.id)
+                                  : await eda.pcb_PrimitiveString.get(cur.id);
+    let nb = null;
+    try { nb = await eda.pcb_Primitive.getPrimitivesBBox([cur.id]); } catch (e) {}
+    out.push({ target: label, ok: true, id: cur.id, kind: cur.kind, text: cur.text, key: cur.key,
+               layer: cur.layer,
+               x: r.getState_X(), y: r.getState_Y(), rotation: r.getState_Rotation(),
+               bbox: nb ? { minX: nb.minX, minY: nb.minY, maxX: nb.maxX, maxY: nb.maxY } : null });
+  } catch (e) {
+    out.push({ target: label, ok: false, error: String(e && e.message || e) });
+  }
+}
+await eda.pcb_Document.save();
+return out;
+"""
+
+
+def move_text(session_id: str, items: list[dict]) -> dict:
+    """移动/旋转 PCB 丝印文字和位号字（属性文字），一次可挪多个。
+
+    items: [{designator? | id? | text?, x?, y?, cx?, cy?, rotation?}]
+      designator  按位号找该器件的 Designator 属性字（如 "C1"）
+      id          直接给文字图元 id（pcb_layout 的 texts[].id / pcb_audit items 里拿）
+      text        按文字内容找（重名时改用 id）
+      x / y       新的锚点坐标 mil（锚点是文字框一角：rot 0 框=[x,x+fs]×[y,y+fs]，
+                  rot 90 框=[x-fs,x]×[y,y+fs]，fs 是字号）
+      cx / cy     想把文字框中心挪到的位置 mil（按当前外框中心换算锚点）
+      rotation    新旋转角（可选）
+    改完 get() 回读并重新取 bbox，最后保存。
+    """
+    cleaned = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        item = {}
+        for k in ("id", "designator", "text", "kind"):
+            if it.get(k) is not None and str(it.get(k)).strip():
+                item[k] = str(it[k]).strip()
+        if not any(k in item for k in ("id", "designator", "text")):
+            continue
+        for k in ("x", "y", "cx", "cy", "rotation"):
+            if it.get(k) is not None and it.get(k) != "":
+                item[k] = float(it[k])
+        cleaned.append(item)
+    if not cleaned:
+        raise RuntimeError("items 为空：每项至少给 designator / id / text 之一")
+    result = _invoke(session_id, _MOVE_TEXT % json.dumps(cleaned, ensure_ascii=False), 240000)
+    moved = [r for r in result if r.get("ok")]
+    failed = [r for r in result if not r.get("ok")]
+    return {"moved": moved, "failed": failed, "count": len(moved)}
+
+
+_NORMALIZE_TEXT = r"""
+const catalog = [];
+for (const ly of [3, 4]) {
+  try {
+    for (const a of (await eda.pcb_PrimitiveAttribute.getAll(undefined, ly)) || []) {
+      let val = ''; try { val = a.getState_Value(); } catch (e) {}
+      let key = ''; try { key = a.getState_Key(); } catch (e) {}
+      let vis = true; try { vis = a.getState_ValueVisible(); } catch (e) {}
+      if (vis !== false) catalog.push({ id: a.getState_PrimitiveId(), kind: 'attr', layer: ly, key: key || '', text: val || '' });
+    }
+  } catch (e) {}
+  try {
+    for (const s of (await eda.pcb_PrimitiveString.getAll(ly)) || []) {
+      let txt = ''; try { txt = s.getState_Text(); } catch (e) {}
+      catalog.push({ id: s.getState_PrimitiveId(), kind: 'text', layer: ly, key: '', text: txt || '' });
+    }
+  } catch (e) {}
+}
+function canon(a) {
+  let r = ((Number(a) % 360) + 360) % 360;
+  const q = (Math.round(r / 90) * 90) % 180;
+  return q === 90 ? 90 : 0;
+}
+async function getObj(c) {
+  return c.kind === 'attr' ? await eda.pcb_PrimitiveAttribute.get(c.id) : await eda.pcb_PrimitiveString.get(c.id);
+}
+async function modifyObj(c, prop) {
+  return c.kind === 'attr' ? await eda.pcb_PrimitiveAttribute.modify(c.id, prop) : await eda.pcb_PrimitiveString.modify(c.id, prop);
+}
+const out = [];
+for (const c of catalog) {
+  let cur = 0;
+  try {
+    const s = await getObj(c);
+    cur = Number(s.getState_Rotation() || 0);
+  } catch (e) { continue; }
+  const want = canon(cur);
+  const norm = ((cur % 360) + 360) % 360;
+  if (Math.abs(norm - want) <= 0.01) continue;
+  let bb0 = null;
+  try { bb0 = await eda.pcb_Primitive.getPrimitivesBBox([c.id]); } catch (e) {}
+  const c0 = bb0 ? { x: (bb0.minX + bb0.maxX) / 2, y: (bb0.minY + bb0.maxY) / 2 } : null;
+  try {
+    await modifyObj(c, { rotation: want });
+    let r = await getObj(c);
+    let x = r.getState_X(), y = r.getState_Y();
+    let bb1 = null;
+    try { bb1 = await eda.pcb_Primitive.getPrimitivesBBox([c.id]); } catch (e) {}
+    if (c0 && bb1) {
+      const dx = c0.x - (bb1.minX + bb1.maxX) / 2;
+      const dy = c0.y - (bb1.minY + bb1.maxY) / 2;
+      if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+        await modifyObj(c, { x: x + dx, y: y + dy });
+        r = await getObj(c);
+        try { bb1 = await eda.pcb_Primitive.getPrimitivesBBox([c.id]); } catch (e) {}
+      }
+    }
+    out.push({ id: c.id, kind: c.kind, layer: c.layer, text: c.text, key: c.key,
+               from: cur, to: r.getState_Rotation(), x: r.getState_X(), y: r.getState_Y(),
+               bbox: bb1 ? { minX: bb1.minX, minY: bb1.minY, maxX: bb1.maxX, maxY: bb1.maxY } : null });
+  } catch (e) {}
+}
+if (out.length) await eda.pcb_Document.save();
+return out;
+"""
+
+
+def normalize_text(session_id: str, data: dict | None = None) -> dict:
+    """把丝印文字/属性文字旋转角统一到 0°（横）和 90°（竖）两个标准方向。
+
+    180° 归到 0°、270° 归到 90°，其它角度取最近的 0/90；旋转后按文字框中心
+    保持不变回挪锚点，避免文字跑位。改完保存，返回实际改动的条目。
+    """
+    res = _invoke(session_id, _NORMALIZE_TEXT, 240000) or []
+    changed = [r for r in res if isinstance(r, dict) and r.get("id")]
+    return {"count": len(changed), "changed": changed}
 
 
 def move_components(session_id: str, moves: list[dict]) -> dict:
@@ -640,6 +1025,19 @@ def move_components(session_id: str, moves: list[dict]) -> dict:
     return {"moved": moved, "failed": failed, "count": len(moved)}
 
 
+def clear_routing(session_id: str) -> dict:
+    """只清走线和过孔（保留器件、板框、铺铜），不布线。
+
+    重新布局 / 重布前清空旧走线用这个，不要再翻 eda 文档手拼 clearRouting。
+    """
+    res = _invoke(session_id, _CLEAR, 600000) or {}
+    return {
+        "cleared": True,
+        "lines_removed": int(res.get("lines") or 0),
+        "vias_removed": int(res.get("vias") or 0),
+    }
+
+
 def _emit(session_id, segs, vias, chunk=1200):
     total = {"created": 0, "failed": 0, "errors": []}
     items = [("s", s) for s in segs] + [("v", v) for v in vias]
@@ -656,12 +1054,61 @@ def _emit(session_id, segs, vias, chunk=1200):
     return total
 
 
-_SURFACE_POURS = r"""
+_POUR_HELPERS = r"""
+function _polyBounds(src) {
+  const xs = [], ys = [];
+  function one(a) {
+    if (!Array.isArray(a) || !a.length) return;
+    if (Array.isArray(a[0])) { for (const sub of a) one(sub); return; }
+    if (typeof a[0] === 'string') {
+      if (a[0] === 'R' && typeof a[1] === 'number') {
+        const x = a[1], y = a[2], w = a[3], h = a[4];
+        xs.push(x, x + w); ys.push(y, y + h); return;
+      }
+      if (a[0] === 'CIRCLE' && typeof a[1] === 'number') {
+        const cx = a[1], cy = a[2], r = a[3];
+        xs.push(cx - r, cx + r); ys.push(cy - r, cy + r); return;
+      }
+    }
+    let i = 0;
+    while (i < a.length) {
+      if (typeof a[i] === 'number' && typeof a[i + 1] === 'number') {
+        xs.push(a[i]); ys.push(a[i + 1]); i += 2;
+      } else i++;
+    }
+  }
+  one(src);
+  if (!xs.length) return null;
+  return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
+}
+function _pourBox(p) {
+  let poly = null;
+  try { poly = p.getState_ComplexPolygon(); } catch (e) {}
+  if (!poly) return null;
+  try { if (poly.getSource) return _polyBounds(poly.getSource()); } catch (e) {}
+  return null;
+}
+function _pourMatches(p, wb) {
+  const bb = _pourBox(p);
+  if (!bb) return false;
+  return Math.abs(bb.minX - wb.minX) <= 2 && Math.abs(bb.minY - wb.minY) <= 2 &&
+         Math.abs(bb.maxX - wb.maxX) <= 2 && Math.abs(bb.maxY - wb.maxY) <= 2;
+}
+"""
+
+
+_SURFACE_POURS = _POUR_HELPERS + r"""
 const pours = await eda.pcb_PrimitivePour.getAll();
-const have = new Set(pours.map(p => p.getState_Layer() + ':' + p.getState_Net()));
 const B = %s;
+// 铺铜严格贴板框线（B 已是板框中心线），不再内缩
+const WB = { minX: B.minX, minY: B.minY, maxX: B.maxX, maxY: B.maxY };
 async function make(net, layer, name) {
-  const poly = eda.pcb_MathPolygon.createPolygon([B.minX + 80, B.minY + 80, 'L', B.maxX - 80, B.minY + 80, B.maxX - 80, B.maxY - 80, B.minX + 80, B.maxY - 80, B.minX + 80, B.minY + 80]);
+  const same = pours.filter(p => p.getState_Layer() === layer && p.getState_Net() === net);
+  const keep = same.find(p => _pourMatches(p, WB));
+  const stale = same.filter(p => p !== keep);
+  if (stale.length) await eda.pcb_PrimitivePour.delete(stale.map(p => p.getState_PrimitiveId()));
+  if (keep) return keep.getState_PrimitiveId();
+  const poly = eda.pcb_MathPolygon.createPolygon([WB.minX, WB.minY, 'L', WB.maxX, WB.minY, WB.maxX, WB.maxY, WB.minX, WB.maxY, WB.minX, WB.minY]);
   const pl = await eda.pcb_PrimitivePolyline.create(net, layer, poly, 10, false);
   const pour = await pl.convertToPour();
   if (pour.setState_PourName) pour.setState_PourName(name);
@@ -669,8 +1116,8 @@ async function make(net, layer, name) {
   return pour.getState_PrimitiveId();
 }
 const out = {};
-if (!have.has('1:GND')) out.top = await make('GND', 1, 'GND_TOP');
-if (!have.has('2:GND')) out.bottom = await make('GND', 2, 'GND_BOTTOM');
+out.top = await make('GND', 1, 'GND_TOP');
+out.bottom = await make('GND', 2, 'GND_BOTTOM');
 await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 await eda.pcb_Document.save();
 return out;
@@ -692,14 +1139,22 @@ def _seg_dist(px, py, a, b):
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
-def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0):
-    """在板面按 ~13mm 间距布 GND 缝合过孔，避开焊盘和走线。"""
-    vias = []
+def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0, keepouts=(), vias=(), silk_boxes=()):
+    """在板面按 ~13mm 间距布 GND 缝合过孔，避开焊盘、走线、过孔、禁布区和丝印。"""
+    out = []
     x = box["minX"] + margin
     while x <= box["maxX"] - margin:
         y = box["minY"] + margin
         while y <= box["maxY"] - margin:
             ok = True
+            for ko in keepouts:
+                x0, y0, x1, y1 = ko
+                if x0 <= x <= x1 and y0 <= y <= y1:
+                    ok = False
+                    break
+            if not ok:
+                y += spacing
+                continue
             for p in pads:
                 if math.hypot(p["x"] - x, p["y"] - y) < max(p["w"], p["h"]) / 2 + 18:
                     ok = False
@@ -710,57 +1165,152 @@ def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0):
                         ok = False
                         break
             if ok:
-                vias.append({"net": "GND", "x": round(x, 1), "y": round(y, 1), "hole": 12, "dia": 24})
+                for v in vias:
+                    if v.get("net") != "GND" and math.hypot(v["x"] - x, v["y"] - y) < 16 + 12 + CLEAR:
+                        ok = False
+                        break
+            if ok:
+                # 过孔不打在丝印上（含位号/值/轮廓）
+                for sb in silk_boxes:
+                    if (sb["minX"] - 16 <= x <= sb["maxX"] + 16 and
+                            sb["minY"] - 16 <= y <= sb["maxY"] + 16):
+                        ok = False
+                        break
+            if ok:
+                out.append({"net": "GND", "x": round(x, 1), "y": round(y, 1), "hole": 12, "dia": 24})
             y += spacing
         x += spacing
-    return vias
+    return out
 
 
-_PLANES = r"""
+_PLANES = _POUR_HELPERS + r"""
 const pours = await eda.pcb_PrimitivePour.getAll();
-const have = new Set(pours.map(p => p.getState_Layer() + ':' + p.getState_Net()));
 const B = %s;
-function box() { return eda.pcb_MathPolygon.createPolygon([B.minX + 40, B.minY + 40, 'L', B.maxX - 40, B.minY + 40, B.maxX - 40, B.maxY - 40, B.minX + 40, B.maxY - 40, B.minX + 40, B.minY + 40]); }
+const PNET = %s;
+// 内层平面同样严格贴板框线
+const WB = { minX: B.minX, minY: B.minY, maxX: B.maxX, maxY: B.maxY };
 async function make(net, layer, name) {
-  const pl = await eda.pcb_PrimitivePolyline.create(net, layer, box(), 10, false);
+  // 同层其它网络的旧平面（例如换过电源网名）一并清掉，避免死铜
+  const onLayer = pours.filter(p => p.getState_Layer() === layer);
+  const same = onLayer.filter(p => p.getState_Net() === net);
+  const keep = same.find(p => _pourMatches(p, WB));
+  const stale = onLayer.filter(p => p !== keep);
+  if (stale.length) await eda.pcb_PrimitivePour.delete(stale.map(p => p.getState_PrimitiveId()));
+  if (keep) return keep.getState_PrimitiveId();
+  const poly = eda.pcb_MathPolygon.createPolygon([WB.minX, WB.minY, 'L', WB.maxX, WB.minY, WB.maxX, WB.maxY, WB.minX, WB.maxY, WB.minX, WB.minY]);
+  const pl = await eda.pcb_PrimitivePolyline.create(net, layer, poly, 10, false);
   const pour = await pl.convertToPour();
   if (pour.setState_PourName) pour.setState_PourName(name);
   await pour.rebuildCopperRegion();
   return pour.getState_PrimitiveId();
 }
 const out = {};
-if (!have.has('15:GND')) out.gnd = await make('GND', 15, 'GND_PLANE');
-if (!have.has('16:VCC3V3')) out.vcc = await make('VCC3V3', 16, 'VCC_PLANE');
+out.gnd = await make('GND', 15, 'GND_PLANE');
+if (PNET) out.power = await make(PNET, 16, 'POWER_PLANE');
+else {
+  const stale = pours.filter(p => p.getState_Layer() === 16);
+  if (stale.length) await eda.pcb_PrimitivePour.delete(stale.map(p => p.getState_PrimitiveId()));
+}
 await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
 await eda.pcb_Document.save();
 return out;
 """
 
 
-def ensure_planes(session_id: str, box) -> dict:
+def _pick_power_plane_net(data) -> str | None:
+    """选内层电源平面接哪个网：板上有 3V3/VCC3V3/VDD 这类主电源网就优先它，
+    否则取焊盘最多的非地电源网；没有就返回 None（只铺 GND 平面）。"""
+    counts = defaultdict(int)
+    for comp in data.get("components", []):
+        for p in comp.get("pads", []):
+            net = p.get("net")
+            if not net or p.get("layer") == MULTI_LAYER:
+                continue
+            if _is_ground_net(net):
+                continue
+            counts[net] += 1
+    cands = [n for n in counts if _is_power_net(n)]
+    if not cands:
+        return None
+    preferred = ("VCC3V3", "3V3", "VDD", "VCC", "3.3V", "+3V3")
+    for name in preferred:
+        if name in counts:
+            return name
+    return max(cands, key=lambda n: (counts[n], n))
+
+
+def ensure_planes(session_id: str, box, power_net: str | None = "VCC3V3") -> dict:
     layers = _invoke(session_id, "return (await eda.pcb_Layer.getAllLayers()).filter(l=>l.type==='SIGNAL'&&l.layerStatus!==0).map(l=>l.id);")
     if 15 not in layers or 16 not in layers:
         _invoke(session_id, "await eda.pcb_Layer.setTheNumberOfCopperLayers(4); await eda.pcb_Document.save(); return true;")
-    return _invoke(session_id, _PLANES % json.dumps(box), 240000)
+    return _invoke(session_id, _PLANES % (json.dumps(box), json.dumps(power_net or "")), 240000)
 
 
-def _power_stubs(pads, opts):
-    """给 SMD 的电源/地焊盘加短线和过孔，连到内层平面。"""
+_KEEPOUT_REGIONS = r"""
+const want = %s;
+const regions = (await eda.pcb_PrimitiveRegion.getAll()) || [];
+const created = [];
+for (const w of want) {
+  const [x0, y0, x1, y1] = w.box;
+  let have = false;
+  for (const r of regions) {
+    let layer = null, rt = [], bb = null;
+    try { layer = r.getState_Layer(); } catch (e) {}
+    if (Number(layer) !== 12) continue;
+    try { rt = (r.getState_RuleType() || []).map(Number); } catch (e) {}
+    if (!rt.includes(5) || !rt.includes(7)) continue;
+    try { bb = await eda.pcb_Primitive.getPrimitivesBBox([r.getState_PrimitiveId()]); } catch (e) {}
+    if (bb && bb.minX <= x0 + 1 && bb.minY <= y0 + 1 && bb.maxX >= x1 - 1 && bb.maxY >= y1 - 1) {
+      have = true; break;
+    }
+  }
+  if (have) continue;
+  const poly = eda.pcb_MathPolygon.createPolygon([x0, y0, 'L', x1, y0, x1, y1, x0, y1, x0, y0]);
+  const region = await eda.pcb_PrimitiveRegion.create(12, poly, [5, 6, 7], w.name, 10, false);
+  if (region) created.push(region.getState_PrimitiveId());
+}
+await eda.pcb_Document.save();
+return { created };
+"""
+
+
+def ensure_keepout_regions(session_id: str, boxes: list[dict]) -> dict:
+    """在有磁性的器件（电感/磁珠）下方建禁止区域：禁止走线/填充/铺铜。"""
+    if not boxes:
+        return {"created": []}
+    return _invoke(session_id, _KEEPOUT_REGIONS % json.dumps(boxes), 240000)
+
+
+def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=()):
+    """给 SMD 的电源/地焊盘加短线和过孔，连到内层平面。
+
+    候选过孔必须在板框内（留出过孔半径+间距），避开禁布区、所有异网焊盘、
+    已布的异网走线和过孔。找不到合法落点时跳过该焊盘（不硬塞）。
+    """
     stubs, vias = [], []
     plane_nets = set(opts.get("plane_nets", ("GND", "VCC3V3")))
-    others = [p for p in pads if p["net"] not in plane_nets]
     keepouts = opts.get("keepouts") or []
+    silk_boxes = opts.get("silk_boxes") or []
+    box = opts.get("box")
+    via_r, hole = 12.0, 12.0
+    stub_w = 20.0
+    inset = via_r + CLEAR
+    seg_clear = stub_w / 2 + CLEAR
+    placed_vias = list(avoid_vias or [])
     for p in pads:
         if p["net"] not in plane_nets or p["th"]:
             continue
         w, h = p["w"], p["h"]
-        cands = []
-        for dx, dy in ((0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)):
-            dist = opts.get("stub_distance", max(h, w) / 2 + 24)
-            cands.append((p["x"] + dx * dist, p["y"] + dy * dist))
+        others = [o for o in pads if o["net"] != p["net"]]
+        dist = opts.get("stub_distance", max(h, w) / 2 + 24)
+        cands = [(p["x"] + dx * dist, p["y"] + dy * dist)
+                 for dx, dy in ((0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))]
         chosen = None
         for cx, cy in cands:
             ok = True
+            if box and not (box["minX"] + inset <= cx <= box["maxX"] - inset and
+                            box["minY"] + inset <= cy <= box["maxY"] - inset):
+                continue
             for ko in keepouts:
                 x0, y0, x1, y1 = ko["box"]
                 if x0 <= cx <= x1 and y0 <= cy <= y1:
@@ -768,19 +1318,56 @@ def _power_stubs(pads, opts):
                     break
             if not ok:
                 continue
+            # 过孔落点避开丝印（位号/值/轮廓），避免过孔打在字上
+            for sb in silk_boxes:
+                if (sb["minX"] - inset <= cx <= sb["maxX"] + inset and
+                        sb["minY"] - inset <= cy <= sb["maxY"] + inset):
+                    ok = False
+                    break
+            if not ok:
+                continue
             for o in others:
-                if abs(o["x"] - cx) < o["w"] / 2 + 14 and abs(o["y"] - cy) < o["h"] / 2 + 14:
+                if abs(o["x"] - cx) < o["w"] / 2 + via_r + CLEAR and abs(o["y"] - cy) < o["h"] / 2 + via_r + CLEAR:
+                    ok = False
+                    break
+                # 短线从焊盘中心拉到过孔，途经区域不能压到异网焊盘
+                if o is not p:
+                    sx0, sx1 = sorted((p["x"], cx))
+                    sy0, sy1 = sorted((p["y"], cy))
+                    if (sx1 + seg_clear > o["x"] - o["w"] / 2 and sx0 - seg_clear < o["x"] + o["w"] / 2 and
+                            sy1 + seg_clear > o["y"] - o["h"] / 2 and sy0 - seg_clear < o["y"] + o["h"] / 2):
+                        ok = False
+                        break
+            if not ok:
+                continue
+            for s in avoid_segs:
+                if s.get("net") == p["net"]:
+                    continue
+                if _seg_dist(cx, cy, s["a"], s["b"]) < via_r + s.get("w", TRACK) / 2 + CLEAR:
+                    ok = False
+                    break
+                if _seg_seg_dist((p["x"], p["y"]), (cx, cy), tuple(s["a"]), tuple(s["b"])) < seg_clear + s.get("w", TRACK) / 2:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            for v in placed_vias:
+                if v.get("net") == p["net"]:
+                    continue
+                if math.hypot(v["x"] - cx, v["y"] - cy) < via_r + 12 + CLEAR:
                     ok = False
                     break
             if ok:
                 chosen = (cx, cy)
                 break
         if chosen:
-            vias.append({"net": p["net"], "x": round(chosen[0], 1), "y": round(chosen[1], 1), "hole": 12, "dia": 24})
+            v = {"net": p["net"], "x": round(chosen[0], 1), "y": round(chosen[1], 1), "hole": hole, "dia": via_r * 2}
+            vias.append(v)
+            placed_vias.append(v)
             stubs.append({"net": p["net"], "layer": p["layer"] if p["layer"] in (1, 2) else LAYER_TOP,
                           "a": [round(p["x"], 3), round(p["y"], 3)],
                           "b": [round(chosen[0], 3), round(chosen[1], 3)],
-                          "w": 20})
+                          "w": stub_w})
     return stubs, vias
 
 
@@ -794,7 +1381,6 @@ def route_board(session_id: str, **opts) -> dict:
     if opts.get("adjust_drc_rules", True):
         set_drc_clearance(session_id, float(opts.get("clearance", CLEAR)))
     opts.setdefault("box", board)
-    ensure_planes(session_id, board)
     data = snapshot(session_id)
     # 晶振下方禁布：按 X1 的包围盒外扩
     keepouts = []
@@ -802,23 +1388,51 @@ def route_board(session_id: str, **opts) -> dict:
         if opts.get("crystal_designator", "X1") == comp["designator"]:
             bb = comp["bbox"]
             keepouts.append({"box": [bb["minX"] - 40, bb["minY"] - 40, bb["maxX"] + 40, bb["maxY"] + 40]})
+    # 电感/磁珠下方禁止区域：不走线、不过孔、铺铜避开
+    keepout_boxes = []
+    for comp in data["components"]:
+        if _is_inductor(comp["designator"]):
+            body = _inductor_body_rect(comp)
+            ko_box = [body["minX"], body["minY"], body["maxX"], body["maxY"]]
+            keepouts.append({"box": ko_box, "all_nets": True})
+            keepout_boxes.append({"name": "KEEPOUT_" + comp["designator"], "box": ko_box})
+    ensure_keepout_regions(session_id, keepout_boxes)
+    power_plane = _pick_power_plane_net(data)
+    ensure_planes(session_id, board, power_net=power_plane)
     opts = dict(opts)
     opts.setdefault("keepouts", keepouts)
-    opts.setdefault("plane_nets", ("VCC3V3",))
+    opts.setdefault("silk_boxes", [s["bbox"] for s in (data.get("silk") or []) if s.get("bbox")])
+    # 平面网 = 所有接地网 + 内层电源平面接的网；GND 焊盘也要打过孔连到内层 GND 平面
+    plane_nets = opts.get("plane_nets")
+    if plane_nets is None:
+        nets_in_board = {p.get("net") for c in data["components"] for p in c["pads"] if p.get("net")}
+        gnds = tuple(sorted(n for n in nets_in_board if _is_ground_net(n))) or ("GND",)
+        plane_nets = tuple(sorted(set(gnds) | ({power_plane} if power_plane else set())))
+    opts["plane_nets"] = tuple(plane_nets)
+    opts.setdefault("skip_nets", tuple(opts["plane_nets"]))
     segs, vias, stats, pads, box = _build_router(data, opts)
-    stubs, pvias = _power_stubs(pads, opts)
+    stubs, pvias = _power_stubs(pads, opts, avoid_segs=segs, avoid_vias=vias)
     segs.extend(stubs)
     vias.extend(pvias)
     emitted = _emit(session_id, segs, vias, opts.get("chunk", 1200))
     pours = ensure_surface_pours(session_id, board)
-    stitches = _stitch_vias(box, pads, segs)
+    stitches = _stitch_vias(box, pads, segs,
+                            keepouts=[ko["box"] for ko in (opts.get("keepouts") or [])],
+                            vias=vias, silk_boxes=opts.get("silk_boxes") or ())
     stitch_res = _emit(session_id, [], stitches, opts.get("chunk", 1200)) if stitches else {"created": 0}
     _rebuild(session_id)
+    try:
+        text_norm = normalize_text(session_id, data=data)
+    except Exception as exc:  # noqa: BLE001 - 文字规范化失败不阻断布线
+        text_norm = {"count": 0, "error": str(exc)}
     failed_nets = [n for n, s in stats.items() if not s["ok"]]
     return {"nets": len(stats), "segments": len(segs), "vias": len(vias) + len(stitches),
             "failed_nets": failed_nets, "emitted": emitted,
+            "plane_nets": list(opts["plane_nets"]), "power_stubs": len(stubs),
+            "power_plane": power_plane,
             "surface_pours": pours, "stitching_vias": stitch_res.get("created", 0), "box": box,
             "drc_clearance_mil": opts.get("clearance", CLEAR),
+            "normalized_texts": text_norm.get("count", 0),
             "cleared": cleared}
 
 
@@ -845,11 +1459,30 @@ def _seg_seg_dist(a1, a2, b1, b2):
                _seg_dist(b1[0], b1[1], a1, a2), _seg_dist(b2[0], b2[1], a1, a2))
 
 
-def _net_islands(data, skip=("GND", "VCC3V3")):
+def _plane_nets_for(data) -> tuple:
+    """板上实际走平面的网：所有地网 + `_pick_power_plane_net` 选出的电源平面网。"""
+    nets = set()
+    for comp in data.get("components", []):
+        for p in comp.get("pads", []):
+            net = p.get("net")
+            if net and _is_ground_net(net):
+                nets.add(net)
+    if not nets:
+        nets.add("GND")
+    power = _pick_power_plane_net(data)
+    if power:
+        nets.add(power)
+    return tuple(sorted(nets))
+
+
+def _net_islands(data, skip=None):
     """按同网铜皮的几何接触算连通岛。返回 {net: 岛数}（仅统计有 >=2 个焊盘的网）。
 
-    电源网靠内层平面连通，不走线段，直接跳过。
+    电源网靠内层平面连通，不走线段，直接跳过。skip 为 None 时按板上实际
+    平面网（地网 + 自动选出的电源平面网）跳过。
     """
+    if skip is None:
+        skip = _plane_nets_for(data)
     items_by_net = defaultdict(list)
     for comp in data["components"]:
         for p in comp["pads"]:
@@ -1117,19 +1750,11 @@ CA_GRID = 25.0             # CA 松弛元胞边长 mil
 CA_ITERS = 12              # 松弛轮数上限
 CA_PASSES = 2              # 全局选址扫几遍
 CA_FINE = 10.0             # 第二遍锚定器件的细步长 mil
-CA_EDGE = 60.0             # 板边留白 mil
-CA_GAP = 10.0              # 器件外框最小间隙 mil
-CA_CONNECTOR_GAP = 100.0   # 连接器相邻摆放的间距（插拔空间，约 2.5mm）
-CA_DECOUPLE_RADIUS = 260.0  # 去耦电容焊盘到 VCC 引脚上限（audit 阈值 350）
-CA_RESET_RADIUS = 300.0
-CA_BOOT_RADIUS = 420.0
-CA_LDO_RADIUS = 420.0
-CA_LED_RADIUS = 700.0
+CA_EDGE = 30.0
+CA_GAP = 10.0
 CA_W_WIRE = 1.0
-CA_W_ANCHOR = {"decouple": 0.40, "passive": 0.35, "reset": 0.15, "boot": 0.12, "ldo": 0.20, "led": 0.10}
-CA_W_EDGE = 0.20
-CA_LED_PAIRS = (("D1", "R6"), ("D2", "R7"))
-# 通用角色识别：不写死 STM32 的网络名，按位号前缀 + 拓扑判定
+CA_W_GROUP = 0.45
+CA_W_RELATION = 0.35
 CONNECTOR_PREFIXES = ("J", "CN", "P", "USB", "CON", "HDR", "XH", "SW")
 _POWER_NET_RE = re.compile(r"^(?:VCC|VDD|VBUS|VIN|VOUT|PWR|3V3|5V|12V|24V|\+?\d+(?:\.\d+)?V)", re.I)
 _GROUND_NET_RE = re.compile(r"^(?:A|D|P)?GND$", re.I)
@@ -1146,6 +1771,10 @@ def _is_ground_net(net: str | None) -> bool:
 def _designator_prefix(designator: str) -> str:
     m = re.match(r"^[A-Za-z]+", designator or "")
     return m.group(0).upper() if m else ""
+
+
+def _is_inductor(designator: str) -> bool:
+    return _designator_prefix(designator) in INDUCTOR_PREFIXES
 
 
 def _ca_net_weight(net: str) -> float:
@@ -1230,20 +1859,6 @@ def _ca_is_decouple(comp: dict) -> bool:
     return has_gnd and has_pwr
 
 
-def _ca_anchor_dist(members: list[dict], anchors: list[tuple[float, float]],
-                    net: str | None = None) -> float:
-    best = None
-    for m in members:
-        for p in m.get("pads", []):
-            if net and p.get("net") != net:
-                continue
-            for ax, ay in anchors:
-                d = math.hypot(p["x"] - ax, p["y"] - ay)
-                if best is None or d < best:
-                    best = d
-    return best if best is not None else float("inf")
-
-
 def _ca_other_points(states: dict, exclude: set[str]) -> dict[str, list[tuple[float, float]]]:
     by_net = defaultdict(list)
     for d, c in states.items():
@@ -1267,7 +1882,7 @@ def _ca_wire_cost(members: list[dict], other_points: dict) -> float:
                for net, pts in nets.items())
 
 
-def _ca_feasible(members: list[dict], unit: dict, states: dict, exclude: set[str],
+def _ca_feasible(members: list[dict], states: dict, exclude: set[str],
                  box: dict) -> bool:
     for m in members:
         if not _ca_inside(m, box, CA_EDGE):
@@ -1277,18 +1892,92 @@ def _ca_feasible(members: list[dict], unit: dict, states: dict, exclude: set[str
                 continue
             if _ca_overlap(m, other, CA_GAP) > 0:
                 return False
-    if unit.get("anchors"):
-        if _ca_anchor_dist(members, unit["anchors"], unit.get("net")) > unit["radius"]:
-            return False
     return True
 
 
-def _ca_energy(members: list[dict], unit: dict, other_points: dict, box: dict) -> float:
-    energy = _ca_wire_cost(members, other_points) * CA_W_WIRE
-    if unit.get("anchors"):
-        energy += _ca_anchor_dist(members, unit["anchors"], unit.get("net")) \
-            * CA_W_ANCHOR.get(unit.get("kind"), 0.1)
-    return energy
+def _ca_group_map(groups: list[dict] | None, designators: list[str]) -> tuple[dict[str, str], list[dict]]:
+    known = set(designators)
+    membership = {}
+    normalized = []
+    for i, group in enumerate(groups or []):
+        name = str(group.get("name") or f"zone_{i + 1}").strip()
+        members = []
+        for raw in group.get("members") or []:
+            d = str(raw).strip()
+            if d in known and d not in membership:
+                membership[d] = name
+                members.append(d)
+        if members:
+            normalized.append({"name": name, "members": members})
+    return membership, normalized
+
+
+def _ca_group_centers(states: dict, group_map: dict[str, str], replacing: dict[str, dict] | None = None,
+                      exclude: set[str] | None = None) -> dict[str, tuple[float, float]]:
+    replacing = replacing or {}
+    exclude = exclude or set()
+    points = defaultdict(list)
+    for d, comp in states.items():
+        group = group_map.get(d)
+        if group and d not in exclude and d not in replacing:
+            points[group].append(_ca_center(comp))
+    for d, comp in replacing.items():
+        group = group_map.get(d)
+        if group:
+            points[group].append(_ca_center(comp))
+    return {name: (sum(p[0] for p in xy) / len(xy), sum(p[1] for p in xy) / len(xy))
+            for name, xy in points.items() if xy}
+
+
+def _ca_group_cost(members: list[dict], states: dict, exclude: set[str],
+                   group_map: dict[str, str], relations: list[dict]) -> tuple[float, float]:
+    replacing = {m["designator"]: m for m in members}
+    centers = _ca_group_centers(states, group_map, replacing, exclude)
+    points = defaultdict(list)
+    for d, comp in states.items():
+        name = group_map.get(d)
+        if name and d not in exclude and d not in replacing:
+            points[name].append(_ca_center(comp))
+    for d, comp in replacing.items():
+        name = group_map.get(d)
+        if name:
+            points[name].append(_ca_center(comp))
+    compact = 0.0
+    for items in points.values():
+        pairs = [math.hypot(items[i][0] - items[j][0], items[i][1] - items[j][1])
+                 for i in range(len(items)) for j in range(i + 1, len(items))]
+        if pairs:
+            compact += sum(pairs) / len(pairs)
+
+    relation_cost = 0.0
+    for rel in relations:
+        a, b = str(rel.get("a") or ""), str(rel.get("b") or "")
+        if a not in centers or b not in centers:
+            continue
+        ax, ay = centers[a]
+        bx, by = centers[b]
+        kind = rel.get("relation")
+        if kind == "near":
+            relation_cost += math.hypot(ax - bx, ay - by)
+        elif kind == "left_of":
+            relation_cost += max(0.0, ax - bx)
+        elif kind == "right_of":
+            relation_cost += max(0.0, bx - ax)
+        elif kind == "above":
+            relation_cost += max(0.0, by - ay)
+        elif kind == "below":
+            relation_cost += max(0.0, ay - by)
+    return compact, relation_cost
+
+
+def _ca_energy(members: list[dict], other_points: dict, states: dict, exclude: set[str],
+               group_map: dict[str, str], relations: list[dict]) -> tuple[float, dict]:
+    wire = _ca_wire_cost(members, other_points)
+    group, relation = _ca_group_cost(members, states, exclude, group_map, relations)
+    return wire * CA_W_WIRE + group * CA_W_GROUP + relation * CA_W_RELATION, {
+        "wire_length": wire, "group_compactness": group, "zone_relations": relation,
+    }
+
 
 
 def _ca_pick_core(comps: dict) -> str:
@@ -1303,126 +1992,6 @@ def _ca_pick_core(comps: dict) -> str:
     return best[1] if best else ""
 
 
-def _ca_recenter(states: dict, box: dict, core: str, connectors: list[str]) -> None:
-    """固定件归位：连接器贴底边相邻成簇、水平居中；核心 IC 放在连接器带上方剩余区域的中点。
-
-    importChanges 会把器件按原理图坐标抛到板上，直接把它们当锚点会把整块板
-    拉歪，所以先归位再让可移动件围着它们排。
-    连接器按插拔空间（CA_CONNECTOR_GAP）相邻摆放，不沿整条边撑开——撑开会
-    在中间留下大片无法利用的空白（见专家知识「PCB布局-连接器与板框」）。
-    """
-    conns = sorted(d for d in connectors if d in states and d != core)
-    conn_h = max((states[d]["bbox"]["maxY"] - states[d]["bbox"]["minY"] for d in conns), default=0.0)
-
-    if core and core in states:
-        c = states[core]
-        mx, my = _ca_center(c)
-        cx = (box["minX"] + box["maxX"]) / 2.0
-        band_top = box["minY"] + CA_EDGE + conn_h + (CA_GAP if conns else 0.0)
-        cy = (band_top + (box["maxY"] - CA_EDGE)) / 2.0
-        cand = _ca_shift_comp(c, cx - mx, cy - my)
-        others = [oc for od, oc in states.items() if od != core and od not in conns]
-        if not (_ca_inside(cand, box, CA_EDGE)
-                and all(_ca_overlap(cand, oc, CA_GAP) <= 0 for oc in others)):
-            # 剩余区域放不下就退回板中心（至少别乱漂）
-            cy = (box["minY"] + box["maxY"]) / 2.0
-            cand = _ca_shift_comp(c, cx - mx, cy - my)
-        if _ca_inside(cand, box, CA_EDGE):
-            states[core] = cand
-
-    if not conns:
-        return
-    widths = [states[d]["bbox"]["maxX"] - states[d]["bbox"]["minX"] for d in conns]
-    inner = (box["maxX"] - box["minX"]) - 2 * CA_EDGE
-    total = sum(widths)
-    if total > inner:
-        return
-    gap = CA_CONNECTOR_GAP
-    if len(conns) > 1 and total + gap * (len(conns) - 1) > inner:
-        gap = max(CA_GAP, (inner - total) / (len(conns) - 1))
-    cluster = total + gap * max(0, len(conns) - 1)
-    x_cur = box["minX"] + CA_EDGE + max(0.0, (inner - cluster) / 2.0)
-    y_edge = box["minY"] + CA_EDGE
-    for d, w in zip(conns, widths):
-        c = states[d]
-        bb = c["bbox"]
-        dx = (x_cur + w / 2.0) - (bb["minX"] + bb["maxX"]) / 2.0
-        dy = y_edge - bb["minY"]
-        cand = _ca_shift_comp(c, dx, dy)
-        # 只和固定件（连接器/核心 IC）比重叠；可移动件之后由 CA 搜索重新摆放
-        fixed = [oc for od, oc in states.items() if od != d and (od in conns or od == core)]
-        ok = _ca_inside(cand, box, 0.0) and all(
-            _ca_overlap(cand, oc, CA_GAP) <= 0 for oc in fixed)
-        if ok:
-            states[d] = cand
-        x_cur += w + gap
-
-
-def _ca_build_units(comps: dict, movable: list[str], core: str = "") -> list[dict]:
-    """把可移动器件分成选址单位：去耦电容贴核心 IC 电源引脚，两脚无源件贴它服侍的引脚。"""
-    def pads_of(designator, net=None):
-        c = comps.get(designator)
-        return [(p["x"], p["y"]) for p in (c or {}).get("pads", [])
-                if net is None or p.get("net") == net]
-
-    def nets_of(designator):
-        return {p.get("net") for p in comps[designator].get("pads", []) if p.get("net")}
-
-    units = []
-    used = set()
-
-    # 去耦电容：锚到核心 IC 同一电源网的引脚；核心 IC 没有该网就锚到其它器件的同网焊盘
-    for d in movable:
-        if d in used or not _ca_is_decouple(comps[d]):
-            continue
-        pwr = [n for n in sorted(nets_of(d)) if _is_power_net(n) and not _is_ground_net(n)]
-        anchors, net = [], pwr[0] if pwr else None
-        for n in pwr:
-            anchors += pads_of(core, n) if core else []
-        if not anchors:
-            for n in pwr:
-                for od in comps:
-                    if od in (d, core):
-                        continue
-                    anchors += pads_of(od, n)
-        if anchors:
-            units.append({"members": [d], "anchors": anchors, "net": net,
-                          "radius": CA_DECOUPLE_RADIUS, "kind": "decouple"})
-            used.add(d)
-
-    # 两脚无源件：锚到它和核心 IC 共用的信号网引脚，贴着引脚放
-    for d in movable:
-        if d in used:
-            continue
-        c = comps[d]
-        if len(c.get("pads", [])) != 2:
-            continue
-        nets = sorted(n for n in nets_of(d) if n)
-        anchors, net = [], None
-        for n in nets:
-            if _is_power_net(n):
-                continue
-            a = pads_of(core, n) if core else []
-            if a:
-                anchors += a
-                net = n
-                break
-        if not anchors:
-            continue
-        units.append({"members": [d], "anchors": anchors, "net": net,
-                      "radius": CA_RESET_RADIUS, "kind": "passive"})
-        used.add(d)
-
-    for d in movable:
-        if d not in used:
-            units.append({"members": [d], "anchors": None, "net": None,
-                          "radius": None, "kind": "free"})
-            used.add(d)
-
-    units.sort(key=lambda u: (0 if u.get("anchors") else 1, u.get("radius") or 0))
-    return units
-
-
 def _ca_lattice(lo: float, hi: float, step: float) -> list[float]:
     out = []
     v = lo
@@ -1435,100 +2004,19 @@ def _ca_lattice(lo: float, hi: float, step: float) -> list[float]:
 def _ca_translations(unit: dict, comps: dict, box: dict, step: float) -> list[tuple[float, float]]:
     members = [comps[d] for d in unit["members"]]
     cx, cy = _ca_center(members[0])
-    if unit.get("anchors"):
-        half = max(max(m["bbox"]["maxX"] - m["bbox"]["minX"],
-                       m["bbox"]["maxY"] - m["bbox"]["minY"]) for m in members) / 2.0 + CA_GAP
-        r = unit["radius"] + half
-        xs, ys = [], []
-        for ax, ay in unit["anchors"]:
-            xs.extend(_ca_lattice(max(ax - r, box["minX"] + CA_EDGE),
-                                  min(ax + r, box["maxX"] - CA_EDGE), step))
-            ys.extend(_ca_lattice(max(ay - r, box["minY"] + CA_EDGE),
-                                  min(ay + r, box["maxY"] - CA_EDGE), step))
-        x_lo, x_hi = min(xs), max(xs)
-        y_lo, y_hi = min(ys), max(ys)
-    else:
-        x_lo, x_hi = box["minX"] + CA_EDGE, box["maxX"] - CA_EDGE
-        y_lo, y_hi = box["minY"] + CA_EDGE, box["maxY"] - CA_EDGE
+    x_lo, x_hi = box["minX"] + CA_EDGE, box["maxX"] - CA_EDGE
+    y_lo, y_hi = box["minY"] + CA_EDGE, box["maxY"] - CA_EDGE
     return [(tx - cx, ty - cy) for tx in _ca_lattice(x_lo, x_hi, step)
             for ty in _ca_lattice(y_lo, y_hi, step)]
 
 
-def _ca_geometry_checks(states: dict, max_distance: float = 350.0) -> dict:
-    """只算几何类审计规则，供重排前后对比；走线类规则不受器件位移影响。"""
+def _ca_geometry_checks(states: dict) -> dict:
+    """只算几何类基本规则（器件重叠/异网焊盘短路），供重排前后对比。"""
     comps = list(states.values())
-
-    def pads_of(net, designators=None):
-        out = []
-        for c in comps:
-            if designators is not None and c["designator"] not in designators:
-                continue
-            for p in c.get("pads", []):
-                if p.get("net") == net:
-                    out.append((p, c["designator"]))
-        return out
-
-    def nearest(a, b):
-        best = None
-        for p, da in a:
-            for q, db in b:
-                if da == db:
-                    continue
-                d = math.hypot(p["x"] - q["x"], p["y"] - q["y"])
-                if best is None or d < best[0]:
-                    best = (d, da, db)
-        return best
-
     rules = {}
 
     def put(name, ok, detail, value):
         rules[name] = {"ok": bool(ok), "detail": detail, "value": value}
-
-    for net in ("OSC_IN", "OSC_OUT"):
-        n = nearest(pads_of(net, {"U1"}), [(p, d) for p, d in pads_of(net) if d != "U1"])
-        put(f"crystal_near_mcu:{net}", bool(n) and n[0] <= max_distance,
-            f"{n[0]:.0f} mil" if n else "找不到 OSC 焊盘", round(n[0], 1) if n else None)
-
-    core = _ca_pick_core(states)
-    caps = {d for d in states if _designator_prefix(d) == "C"}
-    pwr_nets = sorted({p.get("net") for p in states.get(core, {}).get("pads", [])
-                       if _is_power_net(p.get("net")) and not _is_ground_net(p.get("net"))})
-    for net in pwr_nets:
-        vdd = pads_of(net, {core})
-        cap_pads = pads_of(net, caps)
-        if not cap_pads:
-            put(f"decouple_vdd:{net}", False, f"没有接到 {net} 的电容", None)
-            continue
-        for i, (p, _) in enumerate(vdd):
-            best = min(cap_pads, key=lambda t: math.hypot(p["x"] - t[0]["x"], p["y"] - t[0]["y"]))
-            d = math.hypot(p["x"] - best[0]["x"], p["y"] - best[0]["y"])
-            put(f"decouple_vdd:{net}", d <= max_distance,
-                f"{core} 引脚 {p.get('number') or i} → {best[1]} {d:.0f} mil", round(d, 1))
-
-    for net in ("CC1", "CC2"):
-        usb = pads_of(net, {"J1"})
-        res = [(p, d) for p, d in pads_of(net) if d.startswith("R") and d != "J1"]
-        n = nearest(usb, res)
-        if n:
-            put(f"cc_resistor_near_usb:{net}", n[0] <= max_distance,
-                f"J1/{n[1]} 距离 {n[0]:.0f} mil", round(n[0], 1))
-
-    n = nearest(pads_of("NRST", {"U1"}), [(p, d) for p, d in pads_of("NRST") if d != "U1"])
-    if n:
-        put("reset_near_mcu", n[0] <= max_distance,
-            f"U1 NRST → {n[2]} 距离 {n[0]:.0f} mil", round(n[0], 1))
-
-    xs = [c["bbox"][k] for c in comps for k in ("minX", "maxX")]
-    ys = [c["bbox"][k] for c in comps for k in ("minY", "maxY")]
-    if xs and ys:
-        bx = (min(xs), max(xs), min(ys), max(ys))
-        for d in sorted(states):
-            if _designator_prefix(d) not in CONNECTOR_PREFIXES:
-                continue
-            c = states[d]
-            edge = min(c["bbox"]["minX"] - bx[0], c["bbox"]["minY"] - bx[2],
-                       bx[1] - c["bbox"]["maxX"], bx[3] - c["bbox"]["maxY"])
-            put(f"connector_at_edge:{d}", edge <= 250, f"距最外器件 {edge:.0f} mil", round(edge, 1))
 
     overlaps = _component_overlaps({"components": comps})
     put("component_overlap", not overlaps,
@@ -1536,18 +2024,60 @@ def _ca_geometry_checks(states: dict, max_distance: float = 350.0) -> dict:
     shorts = _pad_conflicts({"components": comps})
     put("pad_short", not shorts,
         "无异网焊盘短路" if not shorts else f"{len(shorts)} 对短路", len(shorts))
-
     passed = sum(1 for r in rules.values() if r["ok"])
     return {"passed": passed, "total": len(rules), "rules": rules}
 
 
-def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_ITERS,
-             stride: float = CA_STRIDE, apply: bool = True) -> dict:
-    """元胞自动机布局：整体重排。
+def _ca_layout_violations(states: dict, box: dict, fixed: set[str] | None = None) -> list[dict]:
+    """列出候选布局的硬规则违规（越界 / 重叠），每条带位号和原因。
 
-    固定器件当锚点，其余器件/器件组先在 stride 栅格上全局选址，再用 grid_step
-    邻域逐单位松弛（只接受降势且可行的移动）。违反硬约束的候选位置直接丢弃，
-    不靠惩罚项。落盘后旧走线不会跟着动，需要重跑 pcb_route。
+    fixed 集合里的器件不参与判定：它们是锁定的原始位置（可能本来就出板框或
+    贴着别的器件），若拿来拦截，apply 会永远被挡死。只拦优化器自己挪动后
+    才出现的违规。
+    """
+    fixed = fixed or set()
+    comps = list(states.values())
+    out: list[dict] = []
+    for comp in comps:
+        if comp["designator"] in fixed:
+            continue
+        if not _ca_inside(comp, box, CA_EDGE):
+            bb = comp["bbox"]
+            out.append({
+                "designator": comp["designator"],
+                "reason": "outside_board",
+                "detail": (f"越出板框安全边距 {CA_EDGE:g}：bbox "
+                           f"({bb['minX']:.1f},{bb['minY']:.1f})-({bb['maxX']:.1f},{bb['maxY']:.1f})，"
+                           f"板框 ({box['minX']:.1f},{box['minY']:.1f})-({box['maxX']:.1f},{box['maxY']:.1f})"),
+            })
+    for i, comp in enumerate(comps):
+        for other in comps[i + 1:]:
+            if comp["designator"] in fixed and other["designator"] in fixed:
+                continue
+            area = _ca_overlap(comp, other, CA_GAP)
+            if area > 0:
+                out.append({
+                    "designator": comp["designator"],
+                    "reason": "overlap",
+                    "other": other["designator"],
+                    "detail": f"与 {other['designator']} 间距不足 {CA_GAP:g}（外框重叠面积 {area:.1f}）",
+                })
+    return out
+
+
+def _ca_states_feasible(states: dict, box: dict, fixed: set[str] | None = None) -> bool:
+    """候选布局是否满足硬规则（fixed 锁定器件不参与）。"""
+    return not _ca_layout_violations(states, box, fixed)
+
+
+def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_ITERS,
+             stride: float = CA_STRIDE, apply: bool = False,
+             groups: list[dict] | None = None, relations: list[dict] | None = None,
+             fixed: list[str] | None = None) -> dict:
+    """Optimize component positions using net length and optional soft zone preferences.
+
+    Hard constraints are board bounds and component clearance. Groups and zone relations
+    affect the score only; omitted components are optimized without a fixed role template.
     """
     data = snapshot(session_id)
     box = board_box(session_id)
@@ -1555,36 +2085,34 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
         raise RuntimeError("PCB 没有板框")
     comps = {c["designator"]: c for c in data["components"]}
     designators = sorted(comps)
-    movable = [d for d in designators if d not in FROZEN_PARTS]
+    fixed_set = set(fixed or []) & set(designators)
+    movable = [d for d in designators if d not in fixed_set]
+    group_map, normalized_groups = _ca_group_map(groups, designators)
+    valid_groups = {g["name"] for g in normalized_groups}
+    valid_relations = [r for r in (relations or [])
+                       if isinstance(r, dict) and r.get("a") in valid_groups and r.get("b") in valid_groups
+                       and r.get("relation") in {"near", "left_of", "right_of", "above", "below"}]
     original = {d: _ca_shift_comp(comps[d], 0.0, 0.0) for d in designators}
     states = {d: _ca_shift_comp(comps[d], 0.0, 0.0) for d in designators}
-    core = _ca_pick_core(comps)
-    connectors = [d for d in designators if _designator_prefix(d) in CONNECTOR_PREFIXES]
-    _ca_recenter(states, box, core, connectors)
-    units = _ca_build_units(states, movable, core)
+    units = [{"members": [d]} for d in movable]
 
-    # 全局选址扫两遍：第一遍可能被尚未挪走的器件挡住，第二遍按最终位置重扫
     placements = []
     for pass_idx in range(CA_PASSES):
+        step = stride if pass_idx == 0 else grid_step
         for unit in units:
             ds = set(unit["members"])
             current = [states[d] for d in ds]
             other_points = _ca_other_points(states, ds)
             ref = unit["members"][0]
             best_dxy = (states[ref]["x"] - comps[ref]["x"], states[ref]["y"] - comps[ref]["y"])
-            best_e = None
-            if _ca_feasible(current, unit, states, ds, box):
-                best_e = _ca_energy(current, unit, other_points, box)
-            if unit.get("anchors"):
-                step = CA_FINE if pass_idx else grid_step
-            else:
-                step = stride
+            best_e, _ = _ca_energy(current, other_points, states, ds, group_map, valid_relations) \
+                if _ca_feasible(current, states, ds, box) else (float("inf"), {})
             for dx, dy in _ca_translations(unit, comps, box, step):
                 members = [_ca_shift_comp(comps[d], dx, dy) for d in ds]
-                if not _ca_feasible(members, unit, states, ds, box):
+                if not _ca_feasible(members, states, ds, box):
                     continue
-                e = _ca_energy(members, unit, other_points, box)
-                if best_e is None or e < best_e - 1e-9:
+                e, _ = _ca_energy(members, other_points, states, ds, group_map, valid_relations)
+                if e < best_e - 1e-9:
                     best_e = e
                     best_dxy = (dx, dy)
             for d in ds:
@@ -1592,7 +2120,8 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
 
     for unit in units:
         ref = unit["members"][0]
-        placements.append({"members": sorted(unit["members"]), "kind": unit["kind"],
+        placements.append({"members": sorted(unit["members"]),
+                           "group": group_map.get(ref),
                            "dx": round(states[ref]["x"] - comps[ref]["x"], 1),
                            "dy": round(states[ref]["y"] - comps[ref]["y"], 1)})
 
@@ -1602,10 +2131,10 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
         for unit in units:
             ds = set(unit["members"])
             current = [states[d] for d in ds]
-            if not _ca_feasible(current, unit, states, ds, box):
+            if not _ca_feasible(current, states, ds, box):
                 continue
             other_points = _ca_other_points(states, ds)
-            cur_e = _ca_energy(current, unit, other_points, box)
+            cur_e, _ = _ca_energy(current, other_points, states, ds, group_map, valid_relations)
             ref = unit["members"][0]
             base_dx = states[ref]["x"] - comps[ref]["x"]
             base_dy = states[ref]["y"] - comps[ref]["y"]
@@ -1614,9 +2143,9 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
                 dx = base_dx + di * grid_step
                 dy = base_dy + dj * grid_step
                 members = [_ca_shift_comp(comps[d], dx, dy) for d in ds]
-                if not _ca_feasible(members, unit, states, ds, box):
+                if not _ca_feasible(members, states, ds, box):
                     continue
-                e = _ca_energy(members, unit, other_points, box)
+                e, _ = _ca_energy(members, other_points, states, ds, group_map, valid_relations)
                 if e < cur_e - 1e-9 and (best is None or e < best[0]):
                     best = (e, dx, dy)
             if best:
@@ -1633,20 +2162,45 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
         if abs(s["x"] - comps[d]["x"]) > 0.5 or abs(s["y"] - comps[d]["y"]) > 0.5:
             payload.append({"designator": d, "x": round(s["x"], 1), "y": round(s["y"], 1)})
 
+    _, baseline_score = _ca_energy(list(original.values()), {}, original, set(), group_map, valid_relations)
+    _, planned_score = _ca_energy(list(states.values()), {}, states, set(), group_map, valid_relations)
     result = {
         "planned": payload,
         "units": placements,
+        "groups": normalized_groups,
+        "relations": valid_relations,
+        "fixed": sorted(fixed_set),
         "iterations": len(history),
         "history": history[-5:],
         "grid_step": grid_step,
+        "score": {"baseline": baseline_score, "planned": planned_score},
         "checks": {
             "baseline": _ca_geometry_checks(original),
             "planned": _ca_geometry_checks(states),
         },
     }
-    if payload and apply:
+    violations = _ca_layout_violations(states, box, fixed_set)
+    # 锁定件自身的问题（原本就出板框 / 互相重叠）：只是提示，不参与拦截
+    fixed_states = {d: states[d] for d in fixed_set}
+    fixed_violations = _ca_layout_violations(fixed_states, box) if fixed_states else []
+    candidate_feasible = not violations
+    result["candidate_feasible"] = candidate_feasible
+    result["violations"] = violations
+    result["fixed_violations"] = fixed_violations
+    if fixed_violations:
+        result["fixed_hint"] = ("锁定件(fixed)自身越界或重叠，已跳过校验；"
+                                "需要调整时先移开/取消 fixed，再跑布局")
+    did_apply = bool(payload and apply and candidate_feasible)
+    if did_apply:
         result["applied"] = move_components(session_id, payload)
-    after = snapshot(session_id) if payload and apply else data
+    elif payload and apply:
+        result["apply_blocked"] = {
+            "reason": "candidate layout violates board bounds or component clearance",
+            "violations": violations,
+        }
+
+    # Preview counters must describe the proposed layout, not the untouched live board.
+    after = snapshot(session_id) if did_apply else {"components": list(states.values())}
     result["remaining_shorts"] = len(_pad_conflicts(after))
     result["remaining_overlaps"] = len(_component_overlaps(after))
     result["conflicts_before"] = {"shorts": len(_pad_conflicts(data)),
@@ -1654,204 +2208,443 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
     return result
 
 
-def audit_board(session_id: str, max_distance: float = 350.0) -> dict:
-    """按 layout 规范的可量化条目审计当前 PCB。"""
+
+def _pad_rect(p: dict) -> dict:
+    w, h = _shape_wh(p)
+    return {"minX": p["x"] - w / 2.0, "minY": p["y"] - h / 2.0,
+            "maxX": p["x"] + w / 2.0, "maxY": p["y"] + h / 2.0}
+
+
+def _rect_overlap(a: dict, b: dict, tol: float = 0.0) -> bool:
+    return (min(a["maxX"], b["maxX"]) - max(a["minX"], b["minX"]) > tol and
+            min(a["maxY"], b["maxY"]) - max(a["minY"], b["minY"]) > tol)
+
+
+def _seg_hits_rect(a, b, rect: dict, tol: float = 0.0) -> bool:
+    x0, y0 = rect["minX"] - tol, rect["minY"] - tol
+    x1, y1 = rect["maxX"] + tol, rect["maxY"] + tol
+
+    def inside(pt):
+        return x0 <= pt[0] <= x1 and y0 <= pt[1] <= y1
+
+    if inside(a) or inside(b):
+        return True
+    edges = [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)),
+             ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))]
+    return any(_seg_seg_dist(a, b, c, d) <= 1e-6 for c, d in edges)
+
+
+def _silk_label(s: dict) -> str:
+    txt = (s.get("text") or "").strip()
+    kind = s.get("kind") or "silk"
+    return f"{kind}:{txt}" if txt else f"{kind}@{str(s.get('id') or '')[-6:]}"
+
+
+def _r1(v):
+    try:
+        return round(float(v), 2)
+    except (TypeError, ValueError):
+        return v
+
+
+def _bbox_out(bb):
+    if not isinstance(bb, dict):
+        return None
+    try:
+        return {k: _r1(bb[k]) for k in ("minX", "minY", "maxX", "maxY")}
+    except KeyError:
+        return None
+
+
+def _silk_info(s: dict) -> dict:
+    """丝印条目给模型看的字段：id、类别、文字、层、外框，文字/位号另带锚点。"""
+    rec = {"id": s.get("id"), "kind": s.get("kind"), "text": s.get("text") or "",
+           "layer": s.get("layer"), "bbox": _bbox_out(s.get("bbox"))}
+    for k in ("x", "y", "rotation"):
+        if s.get(k) is not None:
+            rec[k] = _r1(s[k])
+    if s.get("key"):
+        rec["key"] = s["key"]
+    return rec
+
+
+def _pad_info(p: dict, d: str) -> dict:
+    return {"designator": d, "number": p.get("number"), "net": p.get("net"),
+            "x": _r1(p.get("x")), "y": _r1(p.get("y")), "bbox": _bbox_out(_pad_rect(p))}
+
+
+def _is_copper_layer(layer) -> bool:
+    try:
+        n = int(layer)
+    except (TypeError, ValueError):
+        return False
+    return n in (1, 2) or 15 <= n <= 46
+
+
+def _inductor_body_rect(comp: dict) -> dict:
+    """电感本体区域：两焊盘之间那块，不把焊盘本身算进去（引脚引出线不算过线）。"""
+    bb = comp["bbox"]
+    rects = [_pad_rect(p) for p in comp.get("pads", []) if p.get("net")]
+    if len(rects) < 2:
+        return bb
+    cx = (bb["minX"] + bb["maxX"]) / 2.0
+    cy = (bb["minY"] + bb["maxY"]) / 2.0
+    xs = [(r["minX"] + r["maxX"]) / 2.0 for r in rects]
+    ys = [(r["minY"] + r["maxY"]) / 2.0 for r in rects]
+    if (max(xs) - min(xs)) >= (max(ys) - min(ys)):
+        left = [r["maxX"] for r in rects if (r["minX"] + r["maxX"]) / 2.0 < cx]
+        right = [r["minX"] for r in rects if (r["minX"] + r["maxX"]) / 2.0 > cx]
+        if left and right and min(right) - max(left) > 1:
+            return {"minX": max(left), "minY": bb["minY"], "maxX": min(right), "maxY": bb["maxY"]}
+    else:
+        bottom = [r["maxY"] for r in rects if (r["minY"] + r["maxY"]) / 2.0 < cy]
+        top = [r["minY"] for r in rects if (r["minY"] + r["maxY"]) / 2.0 > cy]
+        if bottom and top and min(top) - max(bottom) > 1:
+            return {"minX": bb["minX"], "minY": max(bottom), "maxX": bb["maxX"], "maxY": min(top)}
+    return bb
+
+
+def audit_board(session_id: str) -> dict:
+    """基本规则审计：丝印、过孔压盘、电感禁布区、器件重叠、焊盘短路、信号连通。
+
+    只查能客观判定的硬约束；分区、旋转、走线连贯/拐弯、工序顺序属于模型判断，不在这里打分。
+    """
     data = snapshot(session_id)
-    comps = {c["designator"]: c for c in data["components"]}
-    pads = [(p, c["designator"]) for c in data["components"] for p in c["pads"] if p.get("net")]
-
-    def pads_of(net, designators=None):
-        out = []
-        for p, d in pads:
-            if p["net"] != net:
-                continue
-            if designators and d not in designators:
-                continue
-            out.append((p, d))
-        return out
-
-    def nearest(a_list, b_list):
-        best = None
-        for a, da in a_list:
-            for b, db in b_list:
-                if da == db:
-                    continue
-                d = _dist((a["x"], a["y"]), (b["x"], b["y"]))
-                if best is None or d < best[0]:
-                    best = (d, da, db)
-        return best
+    try:
+        box = board_box(session_id)
+    except Exception:
+        box = None
+    comps = data.get("components") or []
+    pads = [(p, c["designator"]) for c in comps for p in c.get("pads", [])]
+    silk = data.get("silk") or []
+    vias = data.get("vias") or []
+    lines = [l for l in (data.get("lines") or []) if _is_copper_layer(l.get("layer"))]
+    pours = data.get("pours") or []
+    regions = data.get("regions") or []
 
     results = []
 
-    def add(rule, ok, detail, value=None):
-        results.append({"rule": rule, "ok": bool(ok), "detail": detail, "value": value})
+    def add(rule, ok, detail, value=None, items=None):
+        rec = {"rule": rule, "ok": bool(ok), "detail": detail, "value": value}
+        if items:
+            rec["items"] = items
+        results.append(rec)
 
-    # 1 晶振贴 MCU OSC 引脚
-    for net in ("OSC_IN", "OSC_OUT"):
-        mcu = pads_of(net, {"U1"})
-        other = [(p, d) for p, d in pads_of(net) if d != "U1"]
-        n = nearest(mcu, other)
-        if n:
-            add(f"crystal_near_mcu:{net}", n[0] <= max_distance,
-                f"{n[1]}/{n[2]} 距离 {n[0]:.0f} mil（上限 {max_distance:.0f}）", round(n[0], 1))
-        else:
-            add(f"crystal_near_mcu:{net}", False, "找不到 OSC 网络焊盘")
-
-    # 2 去耦贴核心 IC 的每个电源引脚（电源网按名称模式识别，不写死 VCC3V3）
-    core = _ca_pick_core(comps)
-    caps = [d for d in comps if _designator_prefix(d) == "C"]
-    pwr_nets = sorted({p.get("net") for p in comps.get(core, {}).get("pads", [])
-                       if _is_power_net(p.get("net")) and not _is_ground_net(p.get("net"))})
-    for net in pwr_nets:
-        vdd = pads_of(net, {core})
-        others = [(q, cd) for q, cd in pads_of(net, caps)]
-        if not others:
-            add(f"decouple_vdd:{net}", False, f"没有接到 {net} 的电容")
-            continue
-        for p, d in vdd:
-            best = min(others, key=lambda t: _dist((p["x"], p["y"]), (t[0]["x"], t[0]["y"])))
-            dist = _dist((p["x"], p["y"]), (best[0]["x"], best[0]["y"]))
-            add(f"decouple_vdd:{net}", dist <= max_distance,
-                f"{core} 引脚 {p.get('number')} 到最近电容 {best[1]} 距离 {dist:.0f} mil", round(dist, 1))
-
-    # 3 CC 下拉贴 USB-C
-    for net in ("CC1", "CC2"):
-        usb = pads_of(net, {"J1"})
-        res = [(p, d) for p, d in pads_of(net) if d.startswith("R")]
-        n = nearest(usb, res)
-        if n:
-            add(f"cc_resistor_near_usb:{net}", n[0] <= max_distance,
-                f"J1/{n[2]} 距离 {n[0]:.0f} mil", round(n[0], 1))
-
-    # 4 NRST 器件靠近引脚
-    mcu = pads_of("NRST", {"U1"})
-    rest = [(p, d) for p, d in pads_of("NRST") if d != "U1"]
-    n = nearest(mcu, rest)
-    if n:
-        add("reset_near_mcu", n[0] <= max_distance,
-            f"U1 NRST 到 {n[2]} 距离 {n[0]:.0f} mil", round(n[0], 1))
-
-    # 5 电源线宽：默认 >= 1mm，焊盘间距 < 60mil 的网（USB-C 25mil）按 0.5mm 要求
-    power_lines = [l for l in data["lines"] if l["net"] in POWER]
-    if power_lines:
-        pitch_cache = {}
-
-        def min_pitch(net):
-            if net not in pitch_cache:
-                pts = [(p["x"], p["y"]) for comp in data["components"] for p in comp["pads"] if p.get("net") == net]
-                pitch_cache[net] = (
-                    min((_dist(pts[i], pts[j]) for i in range(len(pts)) for j in range(i + 1, len(pts))), default=None)
-                    if len(pts) > 1 else None
-                )
-            return pitch_cache[net]
-
-        via_pts = defaultdict(list)
-        for v in data["vias"]:
-            via_pts[v.get("net")].append((v["x"], v["y"]))
-
-        def is_fanout(line):
-            """焊盘到过孔的引出短线：QFP 25mil 间距下只能细，不按主干线宽判。"""
-            for end in (line["a"], line["b"]):
-                if any(_dist(end, pt) <= 1.5 for pt in via_pts.get(line["net"], ())):
-                    return True
-            return False
-
-        violations = []
-        for l in power_lines:
-            if is_fanout(l):
-                continue
-            pitch = min_pitch(l["net"])
-            target = 19.68 if (pitch is not None and pitch < 60) else 39.37
-            if (l["w"] or 0) < target - 0.1:
-                violations.append(l["net"])
-        mains = [l for l in power_lines if not is_fanout(l)]
-        minw = min((l["w"] for l in mains), default=0)
-        note = "" if not violations else f"，线宽不足 {sorted(set(violations))}"
-        add("power_trace_width", not violations,
-            f"主干最窄 {minw:.1f} mil（引出短线 {len(power_lines) - len(mains)} 条不计）{note}",
-            round(minw, 2))
+    # 1 丝印不出板框（板框按包围盒判定）
+    if box:
+        outside = []
+        outside_items = []
+        for s in silk:
+            bb = s["bbox"]
+            if (bb["minX"] < box["minX"] - 1 or bb["minY"] < box["minY"] - 1 or
+                    bb["maxX"] > box["maxX"] + 1 or bb["maxY"] > box["maxY"] + 1):
+                outside.append(_silk_label(s))
+                outside_items.append(_silk_info(s))
+        add("silkscreen_outside_board", not outside,
+            "丝印都在板框内" if not outside else
+            f"{len(outside)} 处丝印超出板框：{'，'.join(outside[:6])}", len(outside),
+            outside_items)
     else:
-        pours = {p["net"] for p in data["pours"]}
-        add("power_by_plane", {"GND", "VCC3V3"} <= pours, "电源靠内层平面，无电源走线")
+        add("silkscreen_outside_board", True, "没有板框，跳过")
 
-    # 6 双面/内层铺地
-    gnd_layers = {p["layer"] for p in data["pours"] if p["net"] == "GND"}
-    add("ground_pour", len(gnd_layers) >= 1, f"GND 铺铜层 {sorted(gnd_layers)}")
-    add("ground_pour_both_sides", {1, 2} <= gnd_layers, f"顶层/底层铺地 {sorted(gnd_layers & {1, 2})}")
+    # 2 丝印不压焊盘
+    on_pad = []
+    on_pad_items = []
+    for s in silk:
+        for p, d in pads:
+            try:
+                pl = int(p.get("layer") or 1)
+            except (TypeError, ValueError):
+                pl = 1
+            if pl == MULTI_LAYER:
+                hit_layer = s["layer"] in (SILK_TOP, SILK_BOTTOM)
+            else:
+                hit_layer = ((s["layer"] == SILK_TOP and pl == 1) or
+                             (s["layer"] == SILK_BOTTOM and pl == 2))
+            if hit_layer and _rect_overlap(s["bbox"], _pad_rect(p)):
+                on_pad.append(f"{_silk_label(s)}×{d}.{p.get('number')}")
+                on_pad_items.append({"silk": _silk_info(s), "pad": _pad_info(p, d)})
+                break
+    add("silkscreen_on_pad", not on_pad,
+        "丝印没有压焊盘" if not on_pad else
+        f"{len(on_pad)} 处丝印压焊盘：{'，'.join(on_pad[:6])}", len(on_pad),
+        on_pad_items)
 
-    # 7 缝合过孔
-    gnd_vias = [v for v in data["vias"] if v["net"] == "GND"]
-    add("stitching_vias", len(gnd_vias) >= 8, f"GND 缝合过孔 {len(gnd_vias)} 个", len(gnd_vias))
+    # 3 丝印之间不重叠：文字/位号相互之间，以及不同器件的外框轮廓之间；
+    #   同一器件自身的轮廓线/文字不算冲突（同封装拐角、位号落在本体框内属正常）
+    def _silk_owner(s):
+        parent = s.get("parent")
+        if parent:
+            for c in comps:
+                if c.get("id") == parent:
+                    return c.get("designator")
+        bb = s.get("bbox") or {}
+        try:
+            cx = (bb["minX"] + bb["maxX"]) / 2.0
+            cy = (bb["minY"] + bb["maxY"]) / 2.0
+        except KeyError:
+            return None
+        cands = []
+        for c in comps:
+            cb = c.get("bbox") or {}
+            try:
+                inside = (cb["minX"] <= cx <= cb["maxX"] and cb["minY"] <= cy <= cb["maxY"])
+                ccx = (cb["minX"] + cb["maxX"]) / 2.0
+                ccy = (cb["minY"] + cb["maxY"]) / 2.0
+            except KeyError:
+                continue
+            if inside:
+                # 互相压住的轮廓（如 J2/C2 边框）按离哪个器件中心更近来归属
+                cands.append((math.hypot(cx - ccx, cy - ccy), c.get("designator")))
+        if not cands:
+            return None
+        cands.sort(key=lambda t: t[0])
+        return cands[0][1]
 
-    # 8 45 度规则：0/45/90 度，焊盘引出线（<=6mil，栅格贴合）不计
-    bad = []
-    for l in data["lines"]:
-        dx = l["b"][0] - l["a"][0]
-        dy = l["b"][1] - l["a"][1]
-        if math.hypot(dx, dy) <= 6.0:
+    overlap = []
+    overlap_items = []
+    for layer in (SILK_TOP, SILK_BOTTOM):
+        items = [s for s in silk if s["layer"] == layer]
+        text_idx = {i for i, s in enumerate(items) if s.get("kind") in ("text", "attr")}
+        owners = [_silk_owner(s) for s in items]
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                ti, tj = i in text_idx, j in text_idx
+                oi, oj = owners[i], owners[j]
+                if not (ti and tj) and oi and oj and oi == oj:
+                    continue
+                if not ti and not tj and oi is None and oj is None:
+                    continue
+                if _rect_overlap(items[i]["bbox"], items[j]["bbox"], tol=0.5):
+                    label = f"{_silk_label(items[i])}×{_silk_label(items[j])}"
+                    if not ti and not tj and oi and oj and oi != oj:
+                        label = f"{oi}轮廓×{oj}轮廓"
+                    overlap.append(label)
+                    rec = {"a": _silk_info(items[i]), "b": _silk_info(items[j])}
+                    if oi: rec["owner_a"] = oi
+                    if oj: rec["owner_b"] = oj
+                    overlap_items.append(rec)
+    add("silkscreen_overlap", not overlap,
+        "丝印之间没有重叠" if not overlap else
+        f"{len(overlap)} 处丝印重叠：{'，'.join(overlap[:6])}", len(overlap),
+        overlap_items)
+
+    # 4 文字方向统一：丝印文字/位号只允许 0°（横）和 90°（竖）两个标准方向
+    bad_orient = []
+    bad_orient_items = []
+    for s in silk:
+        if s.get("kind") not in ("text", "attr"):
             continue
-        ang = math.degrees(math.atan2(abs(dy), abs(dx)))
-        if min(abs(ang - a) for a in (0, 45, 90)) > 1.0:
-            bad.append(l["net"])
-    extra = "" if not bad else f"（{sorted(set(bad))[:6]}）"
-    add("routing_45deg", not bad, f"非 0/45/90 度线段 {len(bad)} 条{extra}", len(bad))
+        rot = s.get("rotation")
+        if rot is None:
+            continue
+        try:
+            r = float(rot) % 360.0
+        except (TypeError, ValueError):
+            continue
+        if r <= 0.5 or abs(r - 90.0) <= 0.5:
+            continue
+        bad_orient.append(f"{_silk_label(s)}@{round(r, 1)}°")
+        bad_orient_items.append(_silk_info(s))
+    add("text_orientation_uniform", not bad_orient,
+        "文字方向统一（仅 0°/90°）" if not bad_orient else
+        f"{len(bad_orient)} 处文字方向未统一（180°→0°、270°→90°）：{'，'.join(bad_orient[:6])}",
+        len(bad_orient), bad_orient_items)
 
-    # 9 晶振禁布区：晶振自己的网和地不算违规
-    x1 = comps.get("X1")
-    if x1:
-        bb = x1["bbox"]
-        own = {p.get("net") for p in x1.get("pads", []) if p.get("net")} | {"GND"}
-        inside = []
-        for l in data["lines"]:
-            if l["net"] in own:
+    # 4 过孔不打在焊盘上
+    via_hits = []
+    via_hit_items = []
+    for v in vias:
+        for p, d in pads:
+            r = _pad_rect(p)
+            if r["minX"] <= v["x"] <= r["maxX"] and r["minY"] <= v["y"] <= r["maxY"]:
+                via_hits.append(f"{d}.{p.get('number')}@{round(v['x'], 1)},{round(v['y'], 1)}")
+                via_hit_items.append({"via": {"id": v.get("id"), "net": v.get("net"),
+                                              "x": _r1(v["x"]), "y": _r1(v["y"])},
+                                      "pad": _pad_info(p, d)})
+                break
+    add("via_on_pad", not via_hits,
+        "过孔没有压在焊盘上" if not via_hits else
+        f"{len(via_hits)} 个过孔压焊盘：{'，'.join(via_hits[:6])}", len(via_hits),
+        via_hit_items)
+
+    # 5 过孔不打在丝印上（过孔直径覆盖到的丝印框）
+    vs_hits = []
+    vs_items = []
+    for v in vias:
+        try:
+            vr = float(v.get("dia") or 24.0) / 2.0
+        except (TypeError, ValueError):
+            vr = 12.0
+        vb = {"minX": v["x"] - vr, "minY": v["y"] - vr, "maxX": v["x"] + vr, "maxY": v["y"] + vr}
+        for s in silk:
+            if not _rect_overlap(vb, s.get("bbox") or {}, tol=0.5):
                 continue
-            for x, y in (l["a"], l["b"]):
-                if bb["minX"] - 40 <= x <= bb["maxX"] + 40 and bb["minY"] - 40 <= y <= bb["maxY"] + 40:
-                    inside.append(l["net"])
+            vs_hits.append(f"via({round(v['x'], 1)},{round(v['y'], 1)})×{_silk_label(s)}")
+            vs_items.append({"via": {"id": v.get("id"), "net": v.get("net"),
+                                     "x": _r1(v["x"]), "y": _r1(v["y"]), "dia": _r1(vr * 2)},
+                             "silk": _silk_info(s)})
+            break
+    add("via_on_silkscreen", not vs_hits,
+        "过孔没有压在丝印上" if not vs_hits else
+        f"{len(vs_hits)} 个过孔压在丝印上：{'，'.join(vs_hits[:6])}", len(vs_hits),
+        vs_items)
+
+    # 5 电感/磁珠下方禁止区域：不走线、不过孔、不铺铜
+    keepout_problems = []
+    keepout_items = []
+    for c in comps:
+        d = c["designator"]
+        if not _is_inductor(d):
+            continue
+        body = _inductor_body_rect(c)
+        hit_lines = [l for l in lines if _seg_hits_rect(tuple(l["a"]), tuple(l["b"]), body)]
+        hit_nets = sorted({(l.get("net") or "?") for l in hit_lines})
+        if hit_nets:
+            keepout_problems.append(f"{d} 下方走线 {hit_nets[:4]}")
+            keepout_items.append({"designator": d, "problem": "lines", "nets": hit_nets[:4],
+                                  "line_ids": [l.get("id") for l in hit_lines[:12]],
+                                  "bbox": _bbox_out(body)})
+        under_vias = [v for v in vias
+                      if body["minX"] <= v["x"] <= body["maxX"]
+                      and body["minY"] <= v["y"] <= body["maxY"]]
+        if under_vias:
+            keepout_problems.append(f"{d} 下方过孔 {len(under_vias)} 个")
+            keepout_items.append({"designator": d, "problem": "vias",
+                                  "via_ids": [v.get("id") for v in under_vias[:12]],
+                                  "bbox": _bbox_out(body)})
+        covered = False
+        for r in regions:
+            rbox = r.get("bbox")
+            try:
+                rlayer = int(r.get("layer"))
+            except (TypeError, ValueError):
+                rlayer = None
+            if not rbox or rlayer != MULTI_LAYER:
+                continue
+            try:
+                rt = [int(x) for x in (r.get("rule_type") or [])]
+            except (TypeError, ValueError):
+                rt = []
+            if KEEPOUT_NO_WIRES in rt and KEEPOUT_NO_POURS in rt:
+                if (rbox["minX"] <= body["minX"] + 1 and rbox["minY"] <= body["minY"] + 1 and
+                        rbox["maxX"] >= body["maxX"] - 1 and rbox["maxY"] >= body["maxY"] - 1):
+                    covered = True
                     break
-        add("crystal_keepout", not inside, f"晶振区非地走线 {sorted(set(inside))}")
+        if not covered and pours:
+            keepout_problems.append(f"{d} 下方没有禁布区，铺铜会盖到")
+            keepout_items.append({"designator": d, "problem": "no_keepout",
+                                  "bbox": _bbox_out(body)})
+    if not any(_is_inductor(c["designator"]) for c in comps):
+        add("inductor_keepout", True, "板上没有电感/磁珠")
+    else:
+        add("inductor_keepout", not keepout_problems,
+            "电感下方禁布区完整（无走线/过孔，铺铜已避让）" if not keepout_problems
+            else "；".join(keepout_problems[:6]), len(keepout_problems),
+            keepout_items)
 
-    # 10 连接器靠板边
-    xs = [c["bbox"][i] for c in data["components"] for i in ("minX", "maxX")]
-    ys = [c["bbox"][i] for c in data["components"] for i in ("minY", "maxY")]
-    if xs and ys:
-        bx = (min(xs), max(xs), min(ys), max(ys))
-        for d in sorted(comps):
-            if _designator_prefix(d) not in CONNECTOR_PREFIXES:
+    # 7 铺铜贴板框：所有铜层铺铜外沿必须贴到板框线，不能内缩留边
+    if box:
+        pour_bad = []
+        pour_items = []
+        for p in pours:
+            try:
+                pl = int(p.get("layer"))
+            except (TypeError, ValueError):
                 continue
-            c = comps[d]
-            edge = min(c["bbox"]["minX"] - bx[0], c["bbox"]["minY"] - bx[2],
-                       bx[1] - c["bbox"]["maxX"], bx[3] - c["bbox"]["maxY"])
-            add(f"connector_at_edge:{d}", edge <= 250, f"距最外器件包围盒 {edge:.0f} mil", round(edge, 1))
+            if not _is_copper_layer(pl):
+                continue
+            out = p.get("outline") or p.get("bbox")
+            if not out:
+                continue
+            # 轮廓多边形精确；只有填充 bbox 时可能被铺铜安全间距内缩几 mil
+            tol = 2.0 if p.get("outline") else 8.0
+            gaps = {
+                "left": round(out["minX"] - box["minX"], 2),
+                "right": round(box["maxX"] - out["maxX"], 2),
+                "bottom": round(out["minY"] - box["minY"], 2),
+                "top": round(box["maxY"] - out["maxY"], 2),
+            }
+            if max(abs(v) for v in gaps.values()) > tol:
+                pour_bad.append(f"{p.get('net')}@L{pl} 距板框 {gaps}")
+                pour_items.append({"id": p.get("id"), "net": p.get("net"), "layer": pl,
+                                   "outline": _bbox_out(out), "gaps_mil": gaps})
+        add("pour_board_outline", not pour_bad,
+            ("铺铜均贴到板框线" if pours else "没有铺铜") if not pour_bad else
+            f"{len(pour_bad)} 块铺铜没有贴到板框线：{'；'.join(pour_bad[:4])}",
+            len(pour_bad), pour_items)
+    else:
+        add("pour_board_outline", True, "没有板框，跳过")
 
-    # 11 布线完整性：同网焊盘必须连到同一个铜岛（电源网走平面，跳过）
+    # 8 过孔在铜区里：与铺铜同网的过孔必须落在该网每个铜层铺铜区内
+    vp_bad = []
+    vp_items = []
+    for v in vias:
+        net = v.get("net")
+        same = []
+        for p in pours:
+            try:
+                pl = int(p.get("layer"))
+            except (TypeError, ValueError):
+                continue
+            if _is_copper_layer(pl) and p.get("net") == net:
+                out = p.get("outline") or p.get("bbox")
+                if out:
+                    same.append((pl, p, out))
+        if not same:
+            continue
+        outside = []
+        for pl, p, out in same:
+            inside = (out["minX"] - 0.5 <= v["x"] <= out["maxX"] + 0.5 and
+                      out["minY"] - 0.5 <= v["y"] <= out["maxY"] + 0.5)
+            if not inside:
+                outside.append(pl)
+        if outside:
+            vp_bad.append(f"{net} via@({round(v['x'], 1)},{round(v['y'], 1)}) 在 L{outside} 铺铜外")
+            vp_items.append({"via": {"id": v.get("id"), "net": net,
+                                     "x": _r1(v["x"]), "y": _r1(v["y"])},
+                             "outside_layers": outside})
+    add("via_in_pour", not vp_bad,
+        "同网过孔都在铺铜铜区内" if not vp_bad else
+        f"{len(vp_bad)} 个过孔落在同网铺铜外：{'；'.join(vp_bad[:6])}", len(vp_bad),
+        vp_items)
+
+    # 9 布线完整性：同网焊盘必须连到同一个铜岛（电源网走平面，跳过）
     islands = _net_islands(data)
     if islands:
         listed = sorted(islands.items())
         head = "，".join(f"{n}（{k} 岛）" for n, k in listed[:8])
         more = f" 等 {len(listed)} 个" if len(listed) > 8 else ""
-        add("routing_complete", False, f"未布通：{head}{more}", len(listed))
+        add("routing_complete", False, f"未布通：{head}{more}", len(listed),
+            [{"net": n, "islands": k} for n, k in listed])
     else:
         add("routing_complete", True, "所有信号网已连通")
 
-    # 12 异网焊盘短路（摆放错了，不是布线问题）
+    # 7 异网焊盘短路（摆放错了，不是布线问题）
     shorts = _pad_conflicts(data)
     if shorts:
         head = "，".join(f"{a}.{na}×{b}.{nb}" for a, na, b, nb, _ in shorts[:6])
-        add("pad_short", False, f"{len(shorts)} 处异网焊盘重叠：{head}", len(shorts))
+        add("pad_short", False, f"{len(shorts)} 处异网焊盘重叠：{head}", len(shorts),
+            [{"a": a, "net_a": na, "b": b, "net_b": nb, "area": area}
+             for a, na, b, nb, area in shorts])
     else:
         add("pad_short", True, "没有异网焊盘重叠")
 
-    # 13 器件干涉（同层外框重叠）
+    # 8 器件干涉（同层外框重叠）
     overlaps = _component_overlaps(data)
     if overlaps:
         head = "，".join(f"{a}/{b} {ox:.0f}×{oy:.0f}mil" for a, b, ox, oy in overlaps[:6])
-        add("component_overlap", False, f"{len(overlaps)} 对器件外框重叠：{head}", len(overlaps))
+        by_des = {c["designator"]: c for c in comps}
+        add("component_overlap", False, f"{len(overlaps)} 对器件外框重叠：{head}", len(overlaps),
+            [{"a": a, "b": b, "overlap_x": ox, "overlap_y": oy,
+              "a_bbox": _bbox_out(by_des[a]["bbox"]), "b_bbox": _bbox_out(by_des[b]["bbox"])}
+             for a, b, ox, oy in overlaps])
     else:
         add("component_overlap", True, "器件外框没有重叠")
 
     passed = sum(1 for r in results if r["ok"])
     return {"passed": passed, "total": len(results), "rules": results}
+
 
 # ---------------------------------------------------------------- 布局度量与三阶段检查
 
@@ -1860,17 +2653,56 @@ _MIL_TO_MM = 0.0254
 _DRC_JS = r"""
 const res = await eda.pcb_Drc.check(true, false, true);
 const items = [];
-function walk(nodes) {
+function objType(n, key) {
+  const o = n[key];
+  if (o && typeof o === 'object' && o.typeName) return String(o.typeName);
+  const ed = n.explanation && n.explanation.errData;
+  if (ed && ed[key + 'Type']) return String(ed[key + 'Type']);
+  return '';
+}
+function objSuffix(n, key) {
+  const o = n[key];
+  if (o && typeof o === 'object' && o.suffix) return String(o.suffix);
+  const ed = n.explanation && n.explanation.errData;
+  if (ed && ed[key + 'Suffix']) return String(ed[key + 'Suffix']);
+  return '';
+}
+function objLabel(n, key) {
+  return (objType(n, key) + ' ' + objSuffix(n, key)).trim();
+}
+function fill(str, params) {
+  return String(str || '').replace(/\{(\w+)\}/g, function (m, k) {
+    const v = params[k];
+    return (v !== undefined && v !== null) ? String(v) : m;
+  });
+}
+function walk(nodes, group) {
   for (const n of (nodes || [])) {
-    if (Array.isArray(n.list) && n.list.length) { walk(n.list); continue; }
+    if (Array.isArray(n.list) && n.list.length) { walk(n.list, n.name || group); continue; }
     const exp = n.explanation;
-    const msg = exp ? (typeof exp === 'string' ? exp : (exp.str || '')) : (n.name || '');
+    const isObj = exp && typeof exp === 'object';
+    const params = isObj && exp.param ? Object.assign({}, exp.param) : {};
+    // param 里的 {obj1}/{obj2} 只是占位文案（Object 1 / object 2），换成真实对象类型 + (网络): 编号
+    if (n.obj1) params.obj1 = objLabel(n, 'obj1');
+    if (n.obj2) params.obj2 = objLabel(n, 'obj2');
+    const errData = isObj ? (exp.errData || {}) : {};
+    const tmpl = exp ? (typeof exp === 'string' ? exp : (exp.str || '')) : (n.name || '');
+    const msg = fill(tmpl, params);
     if (!n.name && !msg && !n.ruleName) continue;
-    items.push({ rule: n.ruleName || n.errorType || n.name || '',
-                 type: n.errorType || '', message: msg });
+    const pos = n.pos || errData.position || null;
+    items.push({
+      rule: n.ruleName || n.errorType || n.name || '',
+      type: n.errorType || '',
+      group: group || '',
+      object: n.errorObjType || '',
+      net: n.net || errData.net || '',
+      layer: n.layer || '',
+      message: msg,
+      pos_mil: pos ? { x: Math.round(pos.x * 10), y: Math.round(pos.y * 10) } : null
+    });
   }
 }
-walk(Array.isArray(res) ? res : []);
+walk(Array.isArray(res) ? res : [], '');
 return { passed: items.length === 0, count: items.length, items: items.slice(0, %d) };
 """
 
@@ -2032,62 +2864,17 @@ def _drc_summary(session_id: str, limit: int = 30) -> dict:
         return {"passed": None, "count": None, "error": str(exc)}
 
 
-def recall_expert_notes(query: str = "", top_k: int = 6) -> list[dict]:
-    """从链图 expert 维度召回专家知识（标题 + 摘要 + 源文件路径）。"""
-    try:
-        from cortexia_chain import ChainGraph
-        from cortexia_note_search import rule_query_tokens, rule_content_tokens
-
-        cg = ChainGraph()
-        out: list[dict] = []
-        seen: set[str] = set()
-        keywords = rule_query_tokens(query) if query else []
-        if keywords:
-            for r in cg.recall(
-                keywords, top_k=top_k, min_confidence=0.30, dimensions=["expert"],
-                include_explicit_only=False, content_keywords=rule_content_tokens(query),
-                query_text="", diffuse=False,
-            ):
-                t = r["tail"]
-                if t.id in seen:
-                    continue
-                seen.add(t.id)
-                out.append({"title": t.title, "summary": t.summary,
-                            "source_path": t.source_path})
-        # 专家笔记总量很小：召回不足时补齐其余专家链尾，别让模型拿不到规则
-        expert_hids = {hid for hid, h in cg.heads.items()
-                       if getattr(h, "dimension", "") == "expert"}
-        for tid, hids in getattr(cg, "tail_heads", {}).items():
-            if not (hids & expert_hids) or tid in seen:
-                continue
-            t = cg.tails.get(tid)
-            if not t or not t.is_note:
-                continue
-            seen.add(tid)
-            out.append({"title": t.title, "summary": t.summary,
-                        "source_path": t.source_path})
-        return out[:top_k + 4]
-    except Exception:
-        return []
+_PRE_ROUTE_SKIP = ("routing_complete", "inductor_keepout", "via_on_silkscreen",
+                   "pour_board_outline", "via_in_pour")
 
 
-_STAGE_QUERY = {
-    "before": "PCB布局 布局原则 功能分区 板框 电源流向 连接器 排针 去耦电容",
-    "during": "PCB布局 器件摆放 去耦电容 连接器 板框 空白区 反馈 功率环路 DC-DC",
-    "after": "PCB布局 检查 布局检查 走线 电源走线 散热 铺铜",
-}
+def review_board(session_id: str, stage: str = "during") -> dict:
+    """布局前/中/后检查材料：几何度量 + 基本规则审计 + 阶段说明。
 
-_PRE_ROUTE_SKIP = ("routing_complete", "routing_45deg", "power_by_plane",
-                   "ground_pour", "ground_pour_both_sides", "stitching_vias")
-
-
-def review_board(session_id: str, stage: str = "during", query: str = "") -> dict:
-    """布局前/中/后检查材料：几何度量 + 规范审计 + 专家知识条目。
-
-    不直接下结论——把数字和规则一起交回给模型判断。stage:
-      before  = 原理图同步后、摆放前：定分区/流向/板框
-      during  = 摆放后、布线前：看重叠、去耦距离、连接器位置、空白区
-      after   = 布线后、投板前：加上 DRC 和走线类规则
+    只给数字和失败项，不替模型下结论。stage:
+      before  = 原理图同步后、摆放前：看板框/器件/连接器度量，定分区与板框
+      during  = 摆放后、布线前：看重叠、丝印、器件外框
+      after   = 布线后、投板前：加上走线/过孔/电感禁布/连通 + 详细 DRC
     """
     stage = stage if stage in ("before", "during", "after") else "during"
     out: dict = {"stage": stage}
@@ -2111,6 +2898,4 @@ def review_board(session_id: str, stage: str = "during", query: str = "") -> dic
         out["audit"] = {"error": str(exc)}
     if stage == "after":
         out["drc"] = _drc_summary(session_id)
-    q = " ".join(x for x in (_STAGE_QUERY.get(stage, ""), query) if x)
-    out["knowledge"] = recall_expert_notes(q)
     return out

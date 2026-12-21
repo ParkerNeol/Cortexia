@@ -163,6 +163,55 @@ def _ensure_pcb_active(root: Path, sid: str) -> dict:
     return _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 60000)
 
 
+# 路由/渲染模块热重载：后端进程首次 import 后会一直用 sys.modules 里的旧模块，
+# 改了 cortexia_pcb_router.py / cortexia_pcb_render.py 要重启后端才生效。
+# 模块自己在 import 时记下 `_LOADED_MTIME`，这里每次比对文件 mtime，变了就
+# importlib.reload（实测 ~6ms），没变直接复用，不用重启后端。
+_MODULE_STATE: dict[str, tuple[float, object]] = {}
+_MODULE_LOCK = __import__("threading").RLock()
+
+
+def _fresh_module(name: str, root: Path):
+    import importlib
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        mtime = (Path(root) / f"{name}.py").stat().st_mtime
+    except OSError:
+        mtime = None
+    mod = sys.modules.get(name)
+    if mod is None:
+        mod = importlib.import_module(name)
+        _MODULE_STATE[name] = (mtime, mod)
+        return mod
+    loaded = getattr(mod, "_LOADED_MTIME", None)
+    with _MODULE_LOCK:
+        # loaded is None：进程里缓存的是加 _LOADED_MTIME 之前的旧版本，重载一次换新
+        if mtime is not None and (loaded is None or loaded != mtime):
+            try:
+                mod = importlib.reload(mod)
+            except Exception:
+                pass
+            _MODULE_STATE[name] = (mtime, mod)
+    return mod
+
+
+def _pcb_router(root: Path):
+    return _fresh_module("cortexia_pcb_router", root)
+
+
+def _pcb_render(root: Path):
+    mod = _fresh_module("cortexia_pcb_render", root)
+    # 渲染模块持有一份 router 引用，router 重载后要让它也指向新模块
+    router = sys.modules.get("cortexia_pcb_router")
+    if router is not None and getattr(mod, "pcb", None) is not router:
+        try:
+            mod.pcb = router
+        except Exception:
+            pass
+    return mod
+
+
 def execute(tool_name: str, args: dict, ctx) -> dict:
     root = _root(ctx)
     try:
@@ -361,11 +410,9 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
-            sys.path.insert(0, str(_root(ctx)))
-            import cortexia_pcb_router as pcb
+            pcb = _pcb_router(_root(ctx))
             return _ok(**pcb.review_board(
-                sid, stage=str(args.get("stage") or "during"),
-                query=str(args.get("query") or "")))
+                sid, stage=str(args.get("stage") or "during")))
 
         if tool_name == "pcb_audit":
             sid = str(args.get("session_id") or "").strip()
@@ -375,9 +422,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
-            sys.path.insert(0, str(_root(ctx)))
-            import cortexia_pcb_router as pcb
-            return _ok(**pcb.audit_board(sid, max_distance=float(args.get("max_distance") or 350)))
+            pcb = _pcb_router(_root(ctx))
+            return _ok(**pcb.audit_board(sid))
 
         if tool_name == "pcb_place":
             sid = str(args.get("session_id") or "").strip()
@@ -387,8 +433,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
-            sys.path.insert(0, str(_root(ctx)))
-            import cortexia_pcb_router as pcb
+            pcb = _pcb_router(_root(ctx))
             opts = {k: args[k] for k in ("margin", "max_radius", "apply") if args.get(k) is not None}
             return _ok(**pcb.resolve_overlaps(sid, **opts))
 
@@ -400,9 +445,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
-            sys.path.insert(0, str(_root(ctx)))
-            import cortexia_pcb_router as pcb
-            opts = {k: args[k] for k in ("grid_step", "iterations", "stride", "apply") if args.get(k) is not None}
+            pcb = _pcb_router(_root(ctx))
+            opts = {k: args[k] for k in ("grid_step", "iterations", "stride", "apply", "groups", "relations", "fixed") if args.get(k) is not None}
             return _ok(**pcb.ca_place(sid, **opts))
 
         if tool_name == "pcb_layout":
@@ -413,8 +457,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
-            sys.path.insert(0, str(_root(ctx)))
-            import cortexia_pcb_router as pcb
+            pcb = _pcb_router(_root(ctx))
             return _ok(**pcb.layout_map(sid))
 
         if tool_name == "pcb_move":
@@ -425,9 +468,71 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
-            sys.path.insert(0, str(_root(ctx)))
-            import cortexia_pcb_router as pcb
+            pcb = _pcb_router(_root(ctx))
             return _ok(**pcb.move_components(sid, args.get("moves") or []))
+
+        if tool_name == "pcb_move_text":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            items = args.get("items")
+            if not isinstance(items, list) or not items:
+                return _fail("缺少非空的 items（每项给 designator / id / text 之一，以及 x/y 或 cx/cy）")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            return _ok(**pcb.move_text(sid, items))
+
+        if tool_name == "pcb_normalize_text":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            return _ok(**pcb.normalize_text(sid))
+
+        if tool_name == "pcb_visualize":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb_render = _pcb_render(_root(ctx))
+            return _ok(**pcb_render.render_board(
+                sid, out_path=args.get("out_path"), scale=args.get("scale")))
+
+        if tool_name == "pcb_check_drc":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            limit = int(args.get("limit") or 30)
+            res = pcb._drc_summary(sid, limit=max(1, min(limit, 200)))
+            if res.get("passed") is None and res.get("error"):
+                return _fail(str(res["error"]))
+            return _ok(**res)
+
+        if tool_name == "pcb_clear_routing":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            return _ok(**pcb.clear_routing(sid))
 
         if tool_name == "pcb_route":
             sid = str(args.get("session_id") or "").strip()
@@ -437,8 +542,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
-            sys.path.insert(0, str(_root(ctx)))
-            import cortexia_pcb_router as pcb
+            pcb = _pcb_router(_root(ctx))
             keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance", "clear_existing", "chunk")
             opts = {k: args[k] for k in keys if args.get(k) is not None}
             return _ok(**pcb.route_board(sid, **opts))
@@ -596,7 +700,7 @@ return { uuid: target, tabId: tabId, ready: !!ready };
 
         if tool_name in (
             "pcb_state", "pcb_add_components", "pcb_add_tracks", "pcb_add_vias",
-            "pcb_set_outline", "pcb_set_copper_layers", "pcb_check_drc",
+            "pcb_set_outline", "pcb_set_copper_layers",
             "pcb_export", "pcb_sync_schematic",
         ):
             spec = {
@@ -606,7 +710,6 @@ return { uuid: target, tabId: tabId, ready: !!ready };
                 "pcb_add_vias": ("pcbAddVias", "vias"),
                 "pcb_set_outline": ("pcbSetBoardOutline", ("rect", "outline")),
                 "pcb_set_copper_layers": ("pcbSetCopperLayers", "count"),
-                "pcb_check_drc": ("pcbCheckDrc", None),
                 "pcb_export": ("pcbExport", "dir"),
                 "pcb_sync_schematic": ("pcbSyncSchematic", None),
             }[tool_name]
