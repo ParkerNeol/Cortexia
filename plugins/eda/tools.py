@@ -163,6 +163,99 @@ def _ensure_pcb_active(root: Path, sid: str) -> dict:
     return _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 60000)
 
 
+# 在已有 Board 下重建/新建 PCB（v4.1.128 实测）：
+# EDA 公开 API 没有「给已有 Board 直接挂新 PCB」的路径——createPcb({boardName}) 无效，
+# 而 createBoard(原理图实体 UUID, PCB UUID) 会新建一块板并吃掉原原理图。所以固定流程是：
+# 删旧 PCB → createPcb() 建游离 PCB → createBoard(schUuid, pcbUuid) → modifyBoardName 改回原板名，
+# 每步后 waitForReady() 并回读 parentBoardName 校验。
+_PCB_RECREATE_JS = r"""
+const a = __CLI__.args || {};
+const waitReady = async () => {
+  try { return await eda.dmt_Project.waitForReady(); } catch (e) { return false; }
+};
+const snapshot = async () => ({
+  boards: ((await eda.dmt_Board.getAllBoardsInfo()) || []).map(b => ({
+    name: b.name,
+    schematic: b.schematic && b.schematic.uuid
+      ? { name: b.schematic.name, uuid: b.schematic.uuid,
+          pages: (b.schematic.page || []).map(p => ({ name: p.name, uuid: p.uuid })) }
+      : null,
+    pcb: b.pcb && b.pcb.uuid ? { name: b.pcb.name, uuid: b.pcb.uuid } : null,
+  })),
+  pcbs: ((await eda.dmt_Pcb.getAllPcbsInfo()) || []).map(p => ({
+    uuid: p.uuid, name: p.name, parentBoardName: p.parentBoardName || null,
+  })),
+});
+const before = await snapshot();
+const wanted = String(a.board || '').trim();
+let board = null;
+if (wanted) {
+  board = before.boards.find(b => b.name === wanted) || null;
+} else {
+  const candidates = before.boards.filter(b => b.schematic && b.schematic.uuid);
+  if (candidates.length === 1) board = candidates[0];
+  else if (candidates.length === 0) throw new Error('工程里没有带原理图的板子，先建板子和原理图');
+  else throw new Error('工程里有多块板子，请传 board 指定板子名：' + candidates.map(b => b.name).join(', '));
+}
+if (!board) throw new Error('找不到板子: ' + wanted);
+if (!board.schematic || !board.schematic.uuid) {
+  throw new Error('板子 ' + board.name + ' 没有关联原理图，无法重建 PCB（EDA 只能通过 原理图+PCB 建板）');
+}
+const originalBoard = board.name;
+const schUuid = board.schematic.uuid;
+const deleteExisting = a.delete_existing !== false;
+let deleted = null;
+if (board.pcb && board.pcb.uuid) {
+  if (!deleteExisting) {
+    throw new Error('板子 ' + originalBoard + ' 下已有 PCB ' + board.pcb.name +
+      '；EDA 不支持一块板挂两块 PCB，重建请设 delete_existing=true（默认）');
+  }
+  await eda.dmt_Pcb.deletePcb(board.pcb.uuid);
+  await waitReady();
+  const checked = await snapshot();
+  if (checked.pcbs.some(p => p.uuid === board.pcb.uuid)) {
+    throw new Error('删除旧 PCB 失败: ' + board.pcb.name);
+  }
+  deleted = { uuid: board.pcb.uuid, name: board.pcb.name };
+}
+const pcbUuid = await eda.dmt_Pcb.createPcb();
+await waitReady();
+if (!pcbUuid) throw new Error('createPcb 返回空，新 PCB 未创建');
+let newBoard = null;
+try { newBoard = await eda.dmt_Board.createBoard(schUuid, pcbUuid); } catch (e) { newBoard = null; }
+await waitReady();
+if (!newBoard) {
+  try { await eda.dmt_Pcb.deletePcb(pcbUuid); await waitReady(); } catch (e) {}
+  throw new Error('createBoard(schematicUuid, pcbUuid) 返回空，已清理新建的游离 PCB');
+}
+let renamed = false;
+if (newBoard !== originalBoard) {
+  try { renamed = await eda.dmt_Board.modifyBoardName(newBoard, originalBoard); } catch (e) { renamed = false; }
+  await waitReady();
+}
+const after = await snapshot();
+const finalBoard = after.boards.find(b => b.name === originalBoard)
+  || after.boards.find(b => b.name === newBoard) || null;
+const finalPcb = after.pcbs.find(p => p.uuid === pcbUuid) || null;
+const ok = !!(finalBoard && finalBoard.schematic && finalBoard.schematic.uuid === schUuid &&
+              finalBoard.pcb && finalBoard.pcb.uuid === pcbUuid &&
+              finalPcb && finalPcb.parentBoardName === finalBoard.name);
+if (!ok) {
+  throw new Error('重建后回读校验失败: board=' + JSON.stringify(finalBoard) + ' pcb=' + JSON.stringify(finalPcb));
+}
+return {
+  board: finalBoard.name,
+  schematic: finalBoard.schematic,
+  deleted_pcb: deleted,
+  pcb: finalPcb,
+  created_board: newBoard,
+  renamed: renamed,
+  boards: after.boards,
+  pcbs: after.pcbs,
+};
+"""
+
+
 # 路由/渲染模块热重载：后端进程首次 import 后会一直用 sys.modules 里的旧模块，
 # 改了 cortexia_pcb_router.py / cortexia_pcb_render.py 要重启后端才生效。
 # 模块自己在 import 时记下 `_LOADED_MTIME`，这里每次比对文件 mtime，变了就
@@ -533,6 +626,23 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
             return _ok(**pcb.clear_routing(sid))
+
+        if tool_name == "pcb_recreate":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            payload = {
+                "board": str(args.get("board") or "").strip(),
+                "delete_existing": args.get("delete_existing", True) is not False,
+            }
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
+            res = _invoke_code(root, sid, _PCB_RECREATE_JS, payload, timeout_ms)
+            if not res.get("ok"):
+                return res
+            value = res.get("value")
+            if isinstance(value, dict):
+                return _ok(session=sid, **value)
+            return res
 
         if tool_name == "pcb_route":
             sid = str(args.get("session_id") or "").strip()
