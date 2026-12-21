@@ -342,7 +342,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布信号线：自动扩到 4 层、内层铺 GND 平面 + 自动选出的主电源平面（3V3/VDD 等，按板上网络选）、栅格 A* 布线、45 度拐角、电源/地 SMD 焊盘自动打短线+过孔接平面、表层 GND 铺铜（铺铜外沿严格贴板框线，不再内缩留边）并加缝合过孔（过孔避让丝印和焊盘、落在同网铺铜内），结束时把丝印/属性文字方向统一到 0°/90°。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；板内挖槽/安装孔下方自动避让。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）每个焊盘加网络名丝印、把位号字挪到所属器件旁。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -370,6 +370,10 @@
             "type": "number",
             "description": "电源焊盘到平面过孔的距离 mil，默认按焊盘尺寸"
           },
+          "layers": {
+            "type": "integer",
+            "description": "铜层数策略：2=强制两层不升层；4=直接用四层；不传=两层优先，布不通才升四层"
+          },
           "clear_existing": {
             "type": "boolean",
             "description": "布线前清掉已有走线和过孔，默认 false；重跑自己的布线时传 true"
@@ -383,7 +387,7 @@
     },
     {
       "name": "pcb_audit",
-      "description": "按基本规则审计当前 PCB：丝印不出板框、丝印不压焊盘、丝印之间不重叠（文字/位号之间，不同器件的外框轮廓之间也会查）、过孔不压焊盘、过孔不打在丝印上、电感/磁珠下方禁布区（不铺铜、不走线、不过孔）、铺铜外沿严格贴板框线、同网过孔落在铺铜铜区内、文字方向统一（仅 0°/90°）、routing_complete（未布通的网）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值；失败项带 items：丝印/焊盘的图元 id、锚点 x/y、rotation、bbox，方便用 pcb_move_text 挪位号字或 pcb_normalize_text 统一方向。只读。",
+      "description": "按基本规则审计当前 PCB：丝印不出板框、丝印不压焊盘、丝印之间不重叠（文字/位号之间，含位号压自身器件外框；不同器件的外框轮廓之间也查）、designator_near_component（位号离所属器件外框不超过 60mil）、connector_pin_labels（连接器每个焊盘旁要有网络名丝印，如 VIN_IN/GND/3V3）、过孔不压焊盘、过孔不打在丝印上、电感/磁珠下方禁布区（不铺铜、不走线、不过孔）、铺铜外沿严格贴板框线、同网过孔落在铺铜铜区内、文字方向统一（仅 0°/90°）、routing_complete（未布通的网，含电源/地及底层/内层铜皮，不再整网跳过）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值；失败项带 items：丝印/焊盘的图元 id、锚点 x/y、rotation、bbox，方便用 pcb_move_text / pcb_place_designators / pcb_label_pins 修正。只读。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -417,13 +421,17 @@
     },
     {
       "name": "pcb_move",
-      "description": "按位号移动/旋转 PCB 器件（一次可挪多个），内部用 pcb_PrimitiveComponent.modify 并回读确认，最后保存。只挪器件本体，位号字（Designator 属性）留在原地不会跟着走，位号压焊盘/出板框要用 pcb_move_text 另挪。挪完位置要重新 pcb_route，旧走线不会跟着动。",
+      "description": "按位号移动/旋转 PCB 器件（一次可挪多个），内部用 pcb_PrimitiveComponent.modify 并回读确认，最后保存。器件移动时位号字（Designator 属性）会自动跟随平移到同一位移，并在挪完后整理位号到器件旁（不压焊盘/丝印/出框，distance ≤60mil，可用 post_text=false 关闭）。挪完位置要重新 pcb_route，旧走线不会跟着动。",
       "input_schema": {
         "type": "object",
         "properties": {
           "session_id": {
             "type": "string",
             "description": "PCB 所在的会话 ID"
+          },
+          "post_text": {
+            "type": "boolean",
+            "description": "挪完自动把位号字整理到器件旁，默认 true"
           },
           "moves": {
             "type": "array",
@@ -521,6 +529,201 @@
       "risk": "high"
     },
     {
+      "name": "pcb_add_texts",
+      "description": "在 PCB 丝印层创建文字（默认顶层丝印 3，底层丝印 4），用 pcb_PrimitiveString.create，可给 cx/cy 让工具按文字框中心换算锚点并回读 bbox，最后保存。连接器焊盘旁的脚位网络名标记、板名/版本等丝印文字用它；批量给连接器加脚位名用 pcb_label_pins 更省事。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "texts": {
+            "type": "array",
+            "description": "要创建的文字列表，每项至少给 text 和 x/y（或 cx/cy），可选 layer/font_size/line_width/rotation/align_mode",
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "x": {
+                  "type": "number",
+                  "description": "锚点 X mil（按 align_mode 解释）"
+                },
+                "y": {
+                  "type": "number",
+                  "description": "锚点 Y mil"
+                },
+                "cx": {
+                  "type": "number",
+                  "description": "可选：想放置的文字框中心 X mil（创建后按 bbox 换算）"
+                },
+                "cy": {
+                  "type": "number",
+                  "description": "可选：想放置的文字框中心 Y mil"
+                },
+                "layer": {
+                  "type": "integer",
+                  "description": "层：3 顶层丝印（默认）/4 底层丝印"
+                },
+                "font_size": {
+                  "type": "number",
+                  "description": "字号 mil，默认 45"
+                },
+                "line_width": {
+                  "type": "number",
+                  "description": "线宽 mil，默认字号约 0.14 倍"
+                },
+                "rotation": {
+                  "type": "number",
+                  "description": "旋转角，默认 0"
+                },
+                "align_mode": {
+                  "type": "integer",
+                  "description": "对齐模式 1..9（默认 3 左下）"
+                }
+              },
+              "required": [
+                "text"
+              ]
+            }
+          }
+        },
+        "required": [
+          "session_id",
+          "texts"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_label_pins",
+      "description": "给连接器（位号前缀 J/CN/P/USB/CON/HDR/XH）的每个有网络焊盘旁自动加网络名丝印文字（如 VIN_IN/GND/3V3），方便打板后辨认针脚。已有同名且靠近焊盘/落在连接器外框内的文字不重复加；新文字自动找不压焊盘/丝印线/已有文字/器件外框且不出板框的位置。默认 apply=true 直接创建并保存。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接创建并保存，false 只返回计划不动板，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_place_designators",
+      "description": "整理位号文字（Designator 属性）位置：把离所属器件超过 60mil、压焊盘/丝印线/别的文字/出板框、或方向不规范的位号字挪到所属器件外框旁最近的无冲突空位（优先 rot=0，放不下试 rot=90），保持不压焊盘/丝印线/其他文字/其他器件外框且不出板框。已经干净且贴在本器件旁的保持不动。默认 apply=true 直接改并保存。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接挪并保存，false 只返回计划，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_add_cutout",
+      "description": "在板框层(11)画内部闭合轮廓作为板内挖槽（开孔/隔离槽），用 pcb_PrimitivePolyline 创建。rect={x,y,w,h} 或 outline=[[x,y],...]（至少 3 点），单位 mil。挖槽下方布线/铺铜会自动避让。安装孔/定位孔用 pcb_add_holes。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "rect": {
+            "type": "object",
+            "description": "矩形挖槽 {x,y,w,h}"
+          },
+          "outline": {
+            "type": "array",
+            "description": "闭合折线点数组",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              }
+            }
+          },
+          "width": {
+            "type": "number",
+            "description": "轮廓线宽 mil，默认 10"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_add_holes",
+      "description": "在板内加安装孔/定位孔（多层 12 的独立非网络圆孔焊盘），holes 每项给 x/y 和 hole_diameter（默认 126mil≈3.2mm，M3 螺丝用），可选 plated/pad_diameter。加完孔下方布线/铺铜自动避让。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "holes": {
+            "type": "array",
+            "description": "孔列表，每项 {x, y, hole_diameter?, pad_diameter?, plated?}",
+            "items": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "hole_diameter": {
+                  "type": "number",
+                  "description": "孔径 mil，默认 126（约 3.2mm）"
+                },
+                "pad_diameter": {
+                  "type": "number",
+                  "description": "外径 mil，默认=孔径（非金属化）或孔径+60（金属化）"
+                },
+                "plated": {
+                  "type": "boolean",
+                  "description": "是否金属化孔壁，默认 false"
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ]
+            }
+          }
+        },
+        "required": [
+          "session_id",
+          "holes"
+        ]
+      },
+      "risk": "high"
+    },
+    {
       "name": "pcb_normalize_text",
       "description": "把当前 PCB 的丝印文字和位号/属性文字旋转角统一到 0°（横）和 90°（竖）两个标准方向：180°→0°、270°→90°，旋转后按文字框中心回挪锚点保持位置，最后保存。改完会返回每条实际改动的 from/to/bbox。pcb_route 结束时也会自动执行一次；单独改正旧板时用它。",
       "input_schema": {
@@ -539,7 +742,7 @@
     },
     {
       "name": "pcb_layout",
-      "description": "列出板框与所有 PCB 器件的位置和占位（位号、x/y、旋转、外框 minX/minY/maxX/maxY、宽高、焊盘坐标与 bbox，单位 mil），以及 texts：丝印文字/位号字（id、kind=attr|text、text、key、锚点 x/y、rotation、bbox、parent）。挪器件/位号字前用它拿坐标，不要自己读 pad 属性。只读。",
+      "description": "列出板框与所有 PCB 器件的位置和占位（位号、x/y、旋转、外框 minX/minY/maxX/maxY、宽高、焊盘坐标与 bbox，单位 mil），以及 texts：丝印文字/位号字（id、kind=attr|text、text、key、锚点 x/y、rotation、bbox、parent）、cutouts（板框层内闭合轮廓=挖槽，带 bbox）、holes（独立安装孔/定位孔，带坐标和孔径）。挪器件/位号字前用它拿坐标，不要自己读 pad 属性。只读。",
       "input_schema": {
         "type": "object",
         "properties": {

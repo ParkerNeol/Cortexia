@@ -123,7 +123,6 @@ def test_pcb_tools_wiring():
         ("pcb_add_vias", {"vias": [{"x": 50, "y": 50}]}, "pcbAddVias"),
         ("pcb_set_outline", {"rect": {"x": 0, "y": 0, "w": 1000, "h": 700}}, "pcbSetBoardOutline"),
         ("pcb_set_copper_layers", {"count": 4}, "pcbSetCopperLayers"),
-        ("pcb_check_drc", {}, "pcbCheckDrc"),
         ("pcb_export", {"dir": "D:/out/board"}, "pcbExport"),
         ("pcb_sync_schematic", {}, "pcbSyncSchematic"),
     ]
@@ -135,6 +134,18 @@ def test_pcb_tools_wiring():
         for k, v in args.items():
             assert payload[k] == v, (tool, k, payload)
         assert "session_id" not in payload and "timeout_ms" not in payload, (tool, payload)
+    # pcb_check_drc 不走扩展，走 router._drc_summary
+    seen = {}
+    orig_router = ed._pcb_router
+    ed._pcb_router = lambda root: SimpleNamespace(
+        _drc_summary=lambda sid, limit=30: seen.setdefault(
+            "limit", limit) and {"passed": True, "count": 0, "items": []})
+    try:
+        r, calls = _run("pcb_check_drc", {"limit": 5})
+        assert r["ok"] and r["passed"] is True, r
+        assert seen.get("limit") == 5, seen
+    finally:
+        ed._pcb_router = orig_router
     print("  [OK] PCB 工具透传")
 
 
@@ -151,6 +162,52 @@ def test_pcb_tools_required_args():
         assert not r["ok"] and "缺少" in r["error"], (tool, r)
         assert not calls, (tool, calls)
     print("  [OK] PCB 必填参数校验")
+
+
+def test_new_pcb_text_and_mech_tools_wiring():
+    cases = [
+        ("pcb_add_texts", {"texts": [{"text": "3V3", "x": 10, "y": 20}]}, "add_texts",
+         "pcb_add_texts"),
+        ("pcb_label_pins", {"apply": False}, "label_connector_pins", "pcb_label_pins"),
+        ("pcb_place_designators", {"apply": True}, "place_designators", "pcb_place_designators"),
+        ("pcb_add_cutout", {"rect": {"x": 0, "y": 0, "w": 50, "h": 20}}, "add_cutout",
+         "pcb_add_cutout"),
+        ("pcb_add_holes", {"holes": [{"x": 30, "y": 30, "hole_diameter": 126}]}, "add_holes",
+         "pcb_add_holes"),
+    ]
+    calls = []
+    orig_router, orig_act = ed._pcb_router, ed._ensure_pcb_active
+    seen = {}
+
+    def fake_router(root):
+        def mk(name):
+            def fn(sid, *a, **k):
+                calls.append((name, sid, a, k))
+                return {"ok": True}
+            return fn
+        return SimpleNamespace(**{name: mk(name) for name in
+                                  ("add_texts", "label_connector_pins",
+                                   "place_designators", "add_cutout", "add_holes")})
+
+    ed._pcb_router = fake_router
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True}
+    try:
+        for tool, args, fn_name, _ in cases:
+            args = dict(args, session_id="SID")
+            r = ed.execute(tool, args, CTX)
+            assert r["ok"], (tool, r)
+            assert calls[-1][0] == fn_name and calls[-1][1] == "SID", (tool, calls[-1])
+        # 空列表/缺参数的校验
+        for tool, args in (("pcb_add_texts", {"session_id": "SID", "texts": []}),
+                           ("pcb_add_holes", {"session_id": "SID", "holes": []}),
+                           ("pcb_add_cutout", {"session_id": "SID"}),
+                           ("pcb_add_texts", {"texts": [{"text": "x"}]})):
+            r = ed.execute(tool, args, CTX)
+            assert not r["ok"] and "缺少" in r["error"], (tool, r)
+    finally:
+        ed._pcb_router = orig_router
+        ed._ensure_pcb_active = orig_act
+    print("  [OK] 新增 PCB 文字/脚位/位号/挖槽/安装孔工具接线")
 
 
 def main() -> int:

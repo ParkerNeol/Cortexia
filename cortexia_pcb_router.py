@@ -20,18 +20,25 @@ from pathlib import Path
 
 DEFAULT_EXE = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
 
-# 布线参数（4 层板，JLC 工艺）
+# 布线参数（默认两层，布不通才升四层，JLC 工艺）
 GRID = 5.0          # 栅格 5 mil
 CLEAR = 4.0         # 通用间距 4 mil
 SENS_CLEAR = 10.0   # 时钟/SWD 按 3W 放宽
 TRACK = 8.0         # 信号线宽
 WIDE = {"GND": 40.0, "VCC3V3": 40.0, "VBUS5V": 20.0}  # >=1mm
+POWER_TRACE = 24.0  # 未在 WIDE 里列出的电源网表层直连线宽（20~40mil）
 SENSITIVE = {"OSC_IN", "OSC_OUT", "SWDIO", "SWCLK"}
 POWER = ("GND", "VCC3V3", "VBUS5V")
 INDUCTOR_PREFIXES = ("L", "FB")
 SILK_TOP, SILK_BOTTOM = 3, 4
+# 位号文字离所属器件外框的最大允许间距（mil）
+DESIGNATOR_MAX_GAP = 60.0
+# 需要加脚位网络名丝印的连接器位号前缀
+PIN_LABEL_PREFIXES = ("J", "CN", "P", "USB", "CON", "HDR", "XH")
+PIN_LABEL_MAX_DIST = 80.0
+PIN_LABEL_FONT = 25.0
 # 路由模块版本号：插件热重载时靠它判断后端进程里缓存的旧模块要不要 reload
-_ROUTER_REV = 3
+_ROUTER_REV = 4
 try:
     _LOADED_MTIME = Path(__file__).stat().st_mtime
 except OSError:
@@ -261,6 +268,34 @@ for (const ly of [3, 4]) {
     }
   } catch (e) {}
 }
+out.cutouts = [];
+try {
+  const pls11 = (await eda.pcb_PrimitivePolyline.getAll(undefined, 11)) || [];
+  const boxes = [];
+  for (const pl of pls11) {
+    let b = null;
+    try { b = await eda.pcb_Primitive.getPrimitivesBBox([pl.getState_PrimitiveId()]); } catch (e) {}
+    if (b) boxes.push({ id: pl.getState_PrimitiveId(), bbox: { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY } });
+  }
+  // 最大的是外框，其余闭合轮廓当挖槽
+  boxes.sort((a, b) => (b.bbox.maxX - b.bbox.minX) * (b.bbox.maxY - b.bbox.minY)
+    - (a.bbox.maxX - a.bbox.minX) * (a.bbox.maxY - a.bbox.minY));
+  out.cutouts = boxes.slice(1);
+} catch (e) {}
+out.holes = [];
+try {
+  for (const pd of ((await eda.pcb_PrimitivePad.getAll()) || [])) {
+    let hole = null; try { hole = pd.getState_Hole(); } catch (e) {}
+    if (!hole) continue;
+    let hnet = ''; try { hnet = pd.getState_Net(); } catch (e) {}
+    if (hnet) continue;  // 器件通孔焊盘不算独立安装孔
+    let b = null;
+    try { b = await eda.pcb_Primitive.getPrimitivesBBox([pd.getState_PrimitiveId()]); } catch (e) {}
+    out.holes.push({ id: pd.getState_PrimitiveId(), x: pd.getState_X(), y: pd.getState_Y(),
+      hole: hole,
+      bbox: b ? { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY } : null });
+  }
+} catch (e) {}
 out.layers = (await eda.pcb_Layer.getAllLayers()).filter(l => l.type === 'SIGNAL').map(l => ({ id: l.id, name: l.name, status: l.layerStatus }));
 return out;
 """
@@ -294,10 +329,18 @@ def set_drc_clearance(session_id: str, clearance_mil: float) -> bool:
 
 
 _BOARD_BOX = r"""
-const pls = await eda.pcb_PrimitivePolyline.getAll();
-const o = pls.find(p => p.getState_Layer() === 11);
-if (!o) return null;
-const bb = await eda.pcb_Primitive.getPrimitivesBBox([o.getState_PrimitiveId()]);
+const pls = (await eda.pcb_PrimitivePolyline.getAll() || []).filter(p => p.getState_Layer() === 11);
+if (!pls.length) return null;
+// 内层闭合轮廓是挖槽；外框取包围盒面积最大的那条
+let o = null, bb = null, bestA = -1;
+for (const p of pls) {
+  let b = null;
+  try { b = await eda.pcb_Primitive.getPrimitivesBBox([p.getState_PrimitiveId()]); } catch (e) {}
+  if (!b) continue;
+  const a = (b.maxX - b.minX) * (b.maxY - b.minY);
+  if (a > bestA) { bestA = a; o = p; bb = b; }
+}
+if (!o || !bb) return null;
 // bbox 包含板框描边线宽；板框实际边界取中心线（线宽的一半要扣掉）
 let h = 0;
 try { const lw = o.getState_LineWidth ? Number(o.getState_LineWidth()) : 0; if (lw > 0) h = lw / 2; } catch (e) {}
@@ -370,11 +413,24 @@ class Grid:
         return 0 <= i < self.nx and 0 <= j < self.ny
 
 
+def _net_width(name: str, opts: dict) -> float:
+    """网络走线宽度：配置优先；电源网未配置时用 POWER_TRACE（20~40mil），信号用 track。"""
+    wide = opts.get("wide") or {}
+    if name in wide:
+        return float(wide[name])
+    if name in WIDE:
+        return float(WIDE[name])
+    if _is_power_net(name) and not _is_ground_net(name):
+        return float(opts.get("power_track", POWER_TRACE))
+    return float(opts.get("track", TRACK))
+
+
 def _build_router(data, opts):
     step = opts.get("grid", GRID)
     clear = opts.get("clearance", CLEAR)
     sens_clear = opts.get("sensitive_clearance", SENS_CLEAR)
-    skip = set(opts.get("skip_nets", ("GND", "VCC3V3")))
+    # 默认只跳过地网（靠表层铺铜 + 地过孔连通）；电源网默认在表层拉宽线直连
+    skip = set(opts.get("skip_nets", ("GND",)))
 
     pads = []
     for comp in data["components"]:
@@ -496,6 +552,10 @@ def _build_router(data, opts):
         prev = {}
         pq = []
         import heapq
+        # 表层优先：电源网换到底层/打过孔代价很高，尽量顶层直连
+        is_pwr = bool(net and _is_power_net(net) and not _is_ground_net(net))
+        via_cost = 24.0 if is_pwr else 8.0
+        lay_pen = 1.0 + (2.0 if is_pwr else 0.25)
         for li in start_layers:
             st = (si, sj, li)
             dist[st] = 0.0
@@ -513,7 +573,7 @@ def _build_router(data, opts):
             other = 1 - li
             if (i, j) not in via_block and not is_blocked(other, i, j, net, width):
                 nst = (i, j, other)
-                nd = d + 8.0
+                nd = d + via_cost
                 if nd < dist.get(nst, INF):
                     dist[nst] = nd
                     prev[nst] = st
@@ -523,7 +583,7 @@ def _build_router(data, opts):
                     continue
                 if is_blocked(li, ni, nj, net, width):
                     continue
-                nd = d + c
+                nd = d + c * (1.0 if li == 0 else lay_pen)
                 nst = (ni, nj, li)
                 if nd < dist.get(nst, INF):
                     dist[nst] = nd
@@ -546,7 +606,7 @@ def _build_router(data, opts):
         ps = nets[name]
         if len(ps) < 2:
             return True, []
-        width = width_override if width_override is not None else opts.get("wide", WIDE).get(name, opts.get("track", TRACK))
+        width = width_override if width_override is not None else _net_width(name, opts)
         net_width[name] = width
         clr = clr_override if clr_override is not None else (sens_clear if name in SENSITIVE else clear)
         mx = sum(p["x"] for p in ps) / len(ps)
@@ -658,7 +718,9 @@ def _build_router(data, opts):
         return out
 
     notes = []
-    order = sorted((n for n in nets if n not in skip), key=span)
+    # 电源网先布（两层模式下优先顶层宽线直连），信号网随后
+    order = sorted((n for n in nets if n not in skip),
+                   key=lambda n: (0 if (_is_power_net(n) and not _is_ground_net(n)) else 1, span(n)))
     route_map = {}
     stats = {}
     for name in order:
@@ -666,10 +728,15 @@ def _build_router(data, opts):
         stats[name] = {"pads": len(nets[name]), "edges": len(routes), "ok": ok}
         route_map[name] = routes
 
-    # 二次布线：失败网络用更小间距和线宽再挤一次
+    # 二次布线：失败网络用更小间距和线宽再挤一次（电源网不低于 20mil）
     for name in [n for n in order if not stats[n]["ok"]]:
+        wide = net_width.get(name) or _net_width(name, opts)
+        if _is_power_net(name) and not _is_ground_net(name):
+            w2 = max(20.0, wide * 0.6)
+        else:
+            w2 = max(5.0, TRACK - 2)
         ok, routes = route_net(name, clr_override=max(2.5, clear - 1.5),
-                               width_override=max(5.0, TRACK - 2))
+                               width_override=w2)
         if len(routes) > stats[name]["edges"]:
             route_map[name] = routes
         stats[name] = {"pads": len(nets[name]), "edges": len(routes), "ok": ok}
@@ -677,7 +744,7 @@ def _build_router(data, opts):
     segs = []
     vias = []
     for name in order:
-        width = net_width.get(name, opts.get("wide", WIDE).get(name, opts.get("track", TRACK)))
+        width = net_width.get(name) or _net_width(name, opts)
         for a, b, path in route_map[name]:
             runs = []
             cur_layer = path[0][2]
@@ -746,11 +813,16 @@ def _rebuild(session_id):
 _MOVE = r"""
 const moves = %s;
 const comps = await eda.pcb_PrimitiveComponent.getAll();
+const attrs = [];
+for (const ly of [3, 4]) {
+  try { for (const a of (await eda.pcb_PrimitiveAttribute.getAll(undefined, ly)) || []) attrs.push(a); } catch (e) {}
+}
 const out = [];
 for (const m of moves) {
   const c = comps.find(x => x.getState_Designator() === m.designator);
   if (!c) { out.push({ designator: m.designator, ok: false, error: '找不到器件' }); continue; }
   const id = c.getState_PrimitiveId();
+  const oldX = Number(c.getState_X()), oldY = Number(c.getState_Y());
   const prop = {};
   if (m.x !== undefined && m.x !== null) prop.x = m.x;
   if (m.y !== undefined && m.y !== null) prop.y = m.y;
@@ -758,8 +830,35 @@ for (const m of moves) {
   try {
     await eda.pcb_PrimitiveComponent.modify(id, prop);
     const r = await eda.pcb_PrimitiveComponent.get(id);
+    const dx = Number(r.getState_X()) - oldX;
+    const dy = Number(r.getState_Y()) - oldY;
+    let textMoved = false;
+    if (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6) {
+      for (const a of attrs) {
+        let key = '', par = '', val = '';
+        try { key = a.getState_Key(); } catch (e) {}
+        try { par = a.getState_ParentPrimitiveId(); } catch (e) {}
+        try { val = a.getState_Value(); } catch (e) {}
+        if (key !== 'Designator' || val !== m.designator) continue;
+        if (par && par !== id) continue;
+        try {
+          const aid = a.getState_PrimitiveId();
+          const oldTx = Number(a.getState_X()), oldTy = Number(a.getState_Y());
+          // 重新读一次：有的版本挪器件时编辑器会自动带着属性平移，避免叠加位移
+          let curTx = oldTx, curTy = oldTy;
+          const fresh = await eda.pcb_PrimitiveAttribute.get(aid);
+          curTx = Number(fresh.getState_X()); curTy = Number(fresh.getState_Y());
+          const autoShifted = Math.abs((curTx - oldTx) - dx) < 0.5 && Math.abs((curTy - oldTy) - dy) < 0.5;
+          if (!autoShifted) {
+            await eda.pcb_PrimitiveAttribute.modify(aid, { x: curTx + dx, y: curTy + dy });
+          }
+          textMoved = true;
+        } catch (e) {}
+      }
+    }
     out.push({ designator: m.designator, ok: true,
-               x: r.getState_X(), y: r.getState_Y(), rotation: r.getState_Rotation() });
+               x: r.getState_X(), y: r.getState_Y(), rotation: r.getState_Rotation(),
+               designator_text_moved: textMoved });
   } catch (e) {
     out.push({ designator: m.designator, ok: false, error: String(e && e.message || e) });
   }
@@ -802,9 +901,15 @@ def layout_map(session_id: str) -> dict:
         if s.get("parent"):
             rec["parent"] = s["parent"]
         texts.append(rec)
+    cutouts = [{"id": c.get("id"), "bbox": _bbox_out(c.get("bbox"))}
+               for c in (data.get("cutouts") or []) if c.get("bbox")]
+    holes = [{"id": h.get("id"), "x": _r1(h.get("x")), "y": _r1(h.get("y")),
+              "hole": h.get("hole"), "bbox": _bbox_out(h.get("bbox"))}
+             for h in (data.get("holes") or [])]
     return {"board": board_box(session_id),
             "components": sorted(comps, key=lambda c: c["designator"]),
-            "texts": sorted(texts, key=lambda t: (str(t.get("kind")), str(t.get("text")), str(t.get("id"))))}
+            "texts": sorted(texts, key=lambda t: (str(t.get("kind")), str(t.get("text")), str(t.get("id")))),
+            "cutouts": cutouts, "holes": holes}
 
 
 _MOVE_TEXT = r"""
@@ -1002,7 +1107,7 @@ def normalize_text(session_id: str, data: dict | None = None) -> dict:
     return {"count": len(changed), "changed": changed}
 
 
-def move_components(session_id: str, moves: list[dict]) -> dict:
+def move_components(session_id: str, moves: list[dict], post_text: bool = True) -> dict:
     """按位号移动/旋转器件。moves: [{designator, x?, y?, rotation?}]。
 
     modify 之后必须 get() 才能读到画布上的新值，这里已经带上了。
@@ -1022,7 +1127,14 @@ def move_components(session_id: str, moves: list[dict]) -> dict:
     result = _invoke(session_id, _MOVE % json.dumps(cleaned, ensure_ascii=False), 240000)
     moved = [r for r in result if r.get("ok")]
     failed = [r for r in result if not r.get("ok")]
-    return {"moved": moved, "failed": failed, "count": len(moved)}
+    text_fix = None
+    if moved and post_text:
+        try:
+            text_fix = place_designators(session_id)
+        except Exception as exc:  # noqa: BLE001 - 位号整理失败不阻断挪器件
+            text_fix = {"error": str(exc)}
+    return {"moved": moved, "failed": failed, "count": len(moved),
+            "designators": text_fix}
 
 
 def clear_routing(session_id: str) -> dict:
@@ -1139,7 +1251,7 @@ def _seg_dist(px, py, a, b):
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
-def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0, keepouts=(), vias=(), silk_boxes=()):
+def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0, keepouts=(), vias=(), silk_boxes=(), net="GND"):
     """在板面按 ~13mm 间距布 GND 缝合过孔，避开焊盘、走线、过孔、禁布区和丝印。"""
     out = []
     x = box["minX"] + margin
@@ -1166,7 +1278,7 @@ def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0, keepouts=(), vias
                         break
             if ok:
                 for v in vias:
-                    if v.get("net") != "GND" and math.hypot(v["x"] - x, v["y"] - y) < 16 + 12 + CLEAR:
+                    if v.get("net") != net and math.hypot(v["x"] - x, v["y"] - y) < 16 + 12 + CLEAR:
                         ok = False
                         break
             if ok:
@@ -1177,7 +1289,7 @@ def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0, keepouts=(), vias
                         ok = False
                         break
             if ok:
-                out.append({"net": "GND", "x": round(x, 1), "y": round(y, 1), "hole": 12, "dia": 24})
+                out.append({"net": net, "x": round(x, 1), "y": round(y, 1), "hole": 12, "dia": 24})
             y += spacing
         x += spacing
     return out
@@ -1239,10 +1351,21 @@ def _pick_power_plane_net(data) -> str | None:
     return max(cands, key=lambda n: (counts[n], n))
 
 
+def ensure_copper_layers(session_id: str, count: int) -> bool:
+    """按需设置铜层数（2 或 4）；已经是目标层数就不动。返回是否真的改了。"""
+    count = int(count)
+    layers = _invoke(session_id, "return (await eda.pcb_Layer.getAllLayers()).filter(l=>l.type==='SIGNAL'&&l.layerStatus!==0).map(l=>l.id);") or []
+    has_4 = 15 in layers and 16 in layers
+    if count >= 4 and has_4:
+        return False
+    if count <= 2 and not has_4:
+        return False
+    _invoke(session_id, f"await eda.pcb_Layer.setTheNumberOfCopperLayers({count}); await eda.pcb_Document.save(); return true;")
+    return True
+
+
 def ensure_planes(session_id: str, box, power_net: str | None = "VCC3V3") -> dict:
-    layers = _invoke(session_id, "return (await eda.pcb_Layer.getAllLayers()).filter(l=>l.type==='SIGNAL'&&l.layerStatus!==0).map(l=>l.id);")
-    if 15 not in layers or 16 not in layers:
-        _invoke(session_id, "await eda.pcb_Layer.setTheNumberOfCopperLayers(4); await eda.pcb_Document.save(); return true;")
+    ensure_copper_layers(session_id, 4)
     return _invoke(session_id, _PLANES % (json.dumps(box), json.dumps(power_net or "")), 240000)
 
 
@@ -1371,7 +1494,593 @@ def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=()):
     return stubs, vias
 
 
+
+# ---------------------------------------------------------------- 丝印文字 / 位号 / 挖槽
+
+_CREATE_TEXTS = r"""
+const items = %s;
+const out = [];
+for (const it of items) {
+  try {
+    const s = await eda.pcb_PrimitiveString.create(
+      it.layer, it.x, it.y, it.text, it.font || 'default',
+      it.font_size, it.line_width, it.align_mode, it.rotation,
+      false, 0, false, false);
+    const id = s.getState_PrimitiveId();
+    let r = await eda.pcb_PrimitiveString.get(id);
+    let bb = null;
+    try { bb = await eda.pcb_Primitive.getPrimitivesBBox([id]); } catch (e) {}
+    if (bb && it.cx !== undefined && it.cx !== null && it.cy !== undefined && it.cy !== null) {
+      const dx = it.cx - (bb.minX + bb.maxX) / 2;
+      const dy = it.cy - (bb.minY + bb.maxY) / 2;
+      if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+        await eda.pcb_PrimitiveString.modify(id, {
+          x: Number(r.getState_X()) + dx, y: Number(r.getState_Y()) + dy });
+        r = await eda.pcb_PrimitiveString.get(id);
+        try { bb = await eda.pcb_Primitive.getPrimitivesBBox([id]); } catch (e) {}
+      }
+    }
+    out.push({ ok: true, id: id, text: it.text, layer: it.layer,
+               x: r.getState_X(), y: r.getState_Y(), rotation: r.getState_Rotation(),
+               bbox: bb ? { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY } : null });
+  } catch (e) {
+    out.push({ ok: false, text: it.text, error: String(e && e.message || e) });
+  }
+}
+if (out.some(o => o.ok)) await eda.pcb_Document.save();
+return out;
+"""
+
+_PLACE_TEXT_JS = r"""
+const items = %s;
+const all = new Map();
+for (const ly of [3, 4]) {
+  try {
+    for (const a of (await eda.pcb_PrimitiveAttribute.getAll(undefined, ly)) || []) {
+      all.set(a.getState_PrimitiveId(), { kind: 'attr', o: a });
+    }
+  } catch (e) {}
+  try {
+    for (const s of (await eda.pcb_PrimitiveString.getAll(ly)) || []) {
+      all.set(s.getState_PrimitiveId(), { kind: 'text', o: s });
+    }
+  } catch (e) {}
+}
+async function getObj(rec, id) {
+  return rec.kind === 'attr' ? await eda.pcb_PrimitiveAttribute.get(id)
+                             : await eda.pcb_PrimitiveString.get(id);
+}
+async function modifyObj(rec, id, prop) {
+  return rec.kind === 'attr' ? await eda.pcb_PrimitiveAttribute.modify(id, prop)
+                             : await eda.pcb_PrimitiveString.modify(id, prop);
+}
+const out = [];
+for (const it of items) {
+  const rec = all.get(it.id);
+  if (!rec) { out.push({ id: it.id, ok: false, error: '找不到文字' }); continue; }
+  try {
+    if (it.rotation !== undefined && it.rotation !== null) {
+      const cur = Number(rec.o.getState_Rotation() || 0);
+      const curN = ((cur % 360) + 360) % 360;
+      const wantN = ((it.rotation % 360) + 360) % 360;
+      if (Math.abs(curN - wantN) > 0.5) {
+        await modifyObj(rec, it.id, { rotation: it.rotation });
+      }
+    }
+    let r = await getObj(rec, it.id);
+    let bb = null;
+    try { bb = await eda.pcb_Primitive.getPrimitivesBBox([it.id]); } catch (e) {}
+    if (bb && it.cx !== undefined && it.cx !== null && it.cy !== undefined && it.cy !== null) {
+      const dx = it.cx - (bb.minX + bb.maxX) / 2;
+      const dy = it.cy - (bb.minY + bb.maxY) / 2;
+      if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+        await modifyObj(rec, it.id, { x: Number(r.getState_X()) + dx, y: Number(r.getState_Y()) + dy });
+        r = await getObj(rec, it.id);
+        try { bb = await eda.pcb_Primitive.getPrimitivesBBox([it.id]); } catch (e) {}
+      }
+    }
+    out.push({ id: it.id, ok: true, designator: it.designator || null,
+               x: r.getState_X(), y: r.getState_Y(), rotation: r.getState_Rotation(),
+               bbox: bb ? { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY } : null });
+  } catch (e) {
+    out.push({ id: it.id, ok: false, error: String(e && e.message || e) });
+  }
+}
+if (out.some(o => o.ok)) await eda.pcb_Document.save();
+return out;
+"""
+
+_CUTOUT_JS = r"""
+const items = %s;
+const out = [];
+for (const it of items) {
+  try {
+    const poly = eda.pcb_MathPolygon.createPolygon(it.path);
+    const pl = await eda.pcb_PrimitivePolyline.create('', 11, poly, it.width || 10, false);
+    out.push({ ok: true, id: pl.getState_PrimitiveId() });
+  } catch (e) {
+    out.push({ ok: false, error: String(e && e.message || e) });
+  }
+}
+if (out.some(o => o.ok)) await eda.pcb_Document.save();
+return out;
+"""
+
+_HOLES_JS = r"""
+const items = %s;
+const out = [];
+for (const it of items) {
+  try {
+    const pd = await eda.pcb_PrimitivePad.create(12, '', it.x, it.y, 0,
+      ['ELLIPSE', it.pad_dia, it.pad_dia], '', ['ROUND', it.hole_dia],
+      0, 0, 0, !!it.plated, 0);
+    out.push({ ok: true, id: pd.getState_PrimitiveId(), x: it.x, y: it.y });
+  } catch (e) {
+    out.push({ ok: false, x: it.x, y: it.y, error: String(e && e.message || e) });
+  }
+}
+if (out.some(o => o.ok)) await eda.pcb_Document.save();
+return out;
+"""
+
+
+def _pad_rect_util(p: dict) -> dict:
+    w, h = _shape_wh(p)
+    return {"minX": p["x"] - w / 2.0, "minY": p["y"] - h / 2.0,
+            "maxX": p["x"] + w / 2.0, "maxY": p["y"] + h / 2.0}
+
+
+def _grow(r: dict, m: float) -> dict:
+    return {"minX": r["minX"] - m, "minY": r["minY"] - m,
+            "maxX": r["maxX"] + m, "maxY": r["maxY"] + m}
+
+
+def _rect_at(cx: float, cy: float, w: float, h: float) -> dict:
+    return {"minX": cx - w / 2.0, "minY": cy - h / 2.0,
+            "maxX": cx + w / 2.0, "maxY": cy + h / 2.0}
+
+
+def _hits_any(rect: dict, obstacles: list, tol: float = 0.0) -> bool:
+    for o in obstacles:
+        if _rect_overlap(rect, o, tol=tol):
+            return True
+    return False
+
+
+def _inside_box(rect: dict, box: dict | None, margin: float) -> bool:
+    if not box:
+        return True
+    return (rect["minX"] >= box["minX"] + margin and rect["minY"] >= box["minY"] + margin
+            and rect["maxX"] <= box["maxX"] - margin and rect["maxY"] <= box["maxY"] - margin)
+
+
+def _fixed_obstacles(data: dict, grow: float = 4.0) -> list[dict]:
+    """文字摆放要避开的固定障碍：过孔、挖槽、安装孔/通孔（挪不动的图元）。"""
+    out = []
+    for v in data.get("vias") or []:
+        try:
+            vr = float(v.get("dia") or 24.0) / 2.0
+            out.append(_grow(_rect_at(float(v["x"]), float(v["y"]), vr * 2, vr * 2), grow))
+        except (KeyError, TypeError, ValueError):
+            continue
+    for fe in (data.get("cutouts") or []) + (data.get("holes") or []):
+        bb = fe.get("bbox")
+        if bb:
+            try:
+                out.append(_grow({k: float(bb[k]) for k in ("minX", "minY", "maxX", "maxY")}, grow))
+            except (KeyError, TypeError, ValueError):
+                pass
+    return out
+
+
+def _text_size(s: dict) -> tuple[float, float]:
+    """文字在 rotation=0 时的宽高（由当前 bbox 还原，rot 90 时宽高互换）。"""
+    bb = s.get("bbox")
+    if not bb:
+        return 45.0, 45.0
+    w = float(bb["maxX"]) - float(bb["minX"])
+    h = float(bb["maxY"]) - float(bb["minY"])
+    try:
+        rot = float(s.get("rotation") or 0) % 180.0
+    except (TypeError, ValueError):
+        rot = 0.0
+    if 45.0 <= rot <= 135.0:
+        return h, w
+    return w, h
+
+
+def add_texts(session_id: str, texts: list[dict]) -> dict:
+    """在 PCB 丝印层创建文字（默认顶层丝印层 3），可指定中心 cx/cy/旋转/字号。"""
+    cleaned = []
+    for it in texts or []:
+        if not isinstance(it, dict):
+            continue
+        txt = str(it.get("text") or "").strip()
+        if not txt:
+            continue
+        try:
+            rec = {"text": txt, "x": float(it.get("x") or 0.0), "y": float(it.get("y") or 0.0)}
+        except (TypeError, ValueError):
+            continue
+        try:
+            layer = int(it.get("layer") or SILK_TOP)
+        except (TypeError, ValueError):
+            layer = SILK_TOP
+        rec["layer"] = layer if layer in (SILK_TOP, SILK_BOTTOM) else SILK_TOP
+        rec["font"] = str(it.get("font") or "default")
+        try:
+            fs = float(it.get("font_size") or 45.0)
+        except (TypeError, ValueError):
+            fs = 45.0
+        rec["font_size"] = fs
+        try:
+            rec["line_width"] = float(it.get("line_width") or max(3.0, fs * 0.14))
+        except (TypeError, ValueError):
+            rec["line_width"] = max(3.0, fs * 0.14)
+        try:
+            rec["align_mode"] = int(it.get("align_mode") or 3)
+        except (TypeError, ValueError):
+            rec["align_mode"] = 3
+        try:
+            rec["rotation"] = float(it.get("rotation") or 0.0)
+        except (TypeError, ValueError):
+            rec["rotation"] = 0.0
+        for key in ("cx", "cy"):
+            if it.get(key) is not None and it.get(key) != "":
+                try:
+                    rec[key] = float(it[key])
+                except (TypeError, ValueError):
+                    pass
+        cleaned.append(rec)
+    if not cleaned:
+        raise RuntimeError("texts 为空")
+    res = _invoke(session_id, _CREATE_TEXTS % json.dumps(cleaned, ensure_ascii=False), 240000) or []
+    created = [r for r in res if isinstance(r, dict) and r.get("ok")]
+    failed = [r for r in res if isinstance(r, dict) and not r.get("ok")]
+    return {"created": created, "failed": failed, "count": len(created)}
+
+
+def label_connector_pins(session_id: str, data: dict | None = None, apply: bool = True) -> dict:
+    """给连接器（J/CN/P/USB/CON/HDR/XH 前缀）的每个焊盘加网络名丝印，方便打板后辨针脚。
+
+    已有同名、同层、靠近该焊盘或落在连接器外框内的文字不重复加。新文字选在焊盘或
+    连接器外框旁的空位（不压焊盘/丝印线/已有文字、不出板框），默认字号 25。
+    """
+    data = data or snapshot(session_id)
+    if not isinstance(data, dict) or not data.get("components"):
+        return {"planned": [], "existing": 0, "created": 0, "items": [], "failed": []}
+    try:
+        box = board_box(session_id)
+    except Exception:
+        box = None
+    comps = data.get("components") or []
+    silk = data.get("silk") or []
+    pads = [(p, c["designator"]) for c in comps for p in c.get("pads", []) if p.get("net")]
+    pad_rects = [_pad_rect_util(p) for p, _ in pads]
+    fixed_rects = _fixed_obstacles(data, 6.0)
+    line_rects, text_items = [], []
+    for s in silk:
+        bb = s.get("bbox")
+        if not bb:
+            continue
+        if s.get("kind") in ("text", "attr"):
+            text_items.append(s)
+        else:
+            line_rects.append(bb)
+    comp_rects = [c["bbox"] for c in comps if c.get("bbox")]
+    placed_rects: list[dict] = []
+    plans = []
+    existing = 0
+    fs = float(PIN_LABEL_FONT)
+    lw = max(3.0, round(fs * 0.16, 1))
+    for c in sorted(comps, key=lambda x: str(x.get("designator"))):
+        des = str(c.get("designator") or "")
+        if _designator_prefix(des) not in PIN_LABEL_PREFIXES:
+            continue
+        cbox = c.get("bbox")
+        if not cbox:
+            continue
+        for p in [q for q in c.get("pads", []) if q.get("net")]:
+            net = str(p["net"])
+            pra = _pad_rect_util(p)
+            try:
+                pl = int(p.get("layer") or 1)
+            except (TypeError, ValueError):
+                pl = 1
+            layer = SILK_BOTTOM if pl == 2 else SILK_TOP
+            have = False
+            for s in text_items:
+                if str(s.get("text") or "").strip().lower() != net.strip().lower():
+                    continue
+                if int(s.get("layer") or SILK_TOP) != layer:
+                    continue
+                sbb = s.get("bbox")
+                if not sbb:
+                    continue
+                if _rect_gap(sbb, pra) <= PIN_LABEL_MAX_DIST or _rect_overlap(sbb, cbox, tol=0.0):
+                    have = True
+                    break
+            if have:
+                existing += 1
+                continue
+            tw = max(fs * 0.75, len(net) * fs * 0.68)
+            th = fs
+            obs_pads = [_grow(r, 6.0) for r in pad_rects]
+            obs_silk = [_grow(r, 3.0) for r in line_rects]
+            obs_text = [_grow(s["bbox"], 3.0) for s in text_items if s.get("bbox")]
+            obs_comp = [_grow(r, 2.0) for r in comp_rects]
+            best = None
+            for rot, (w, h) in ((0.0, (tw, th)), (90.0, (th, tw))):
+                for gap in (8.0, 16.0, 26.0, 40.0):
+                    cands = [
+                        (p["x"], cbox["minY"] - gap - h / 2.0),
+                        (p["x"], cbox["maxY"] + gap + h / 2.0),
+                        (cbox["minX"] - gap - w / 2.0, p["y"]),
+                        (cbox["maxX"] + gap + w / 2.0, p["y"]),
+                        (p["x"], pra["minY"] - gap - h / 2.0),
+                        (p["x"], pra["maxY"] + gap + h / 2.0),
+                        (pra["minX"] - gap - w / 2.0, p["y"]),
+                        (pra["maxX"] + gap + w / 2.0, p["y"]),
+                    ]
+                    for cx, cy in cands:
+                        rect = _rect_at(cx, cy, w, h)
+                        if not _inside_box(rect, box, 6.0):
+                            continue
+                        if _hits_any(rect, obs_pads) or _hits_any(rect, obs_silk) \
+                                or _hits_any(rect, obs_text) or _hits_any(rect, obs_comp) \
+                                or _hits_any(rect, fixed_rects) \
+                                or _hits_any(rect, placed_rects):
+                            continue
+                        near = (_rect_gap(rect, pra) <= PIN_LABEL_MAX_DIST
+                                or _rect_overlap(rect, cbox, tol=0.0))
+                        if not near:
+                            continue
+                        score = math.hypot(cx - p["x"], cy - p["y"]) + gap * 1.5 + (80.0 if rot else 0.0)
+                        if best is None or score < best[0]:
+                            best = (score, cx, cy, rot, rect)
+            if best is None:
+                continue
+            _, cx, cy, rot, rect = best
+            placed_rects.append(_grow(rect, 2.0))
+            plans.append({"designator": des, "pad": p.get("number"), "net": net,
+                          "layer": layer, "rotation": rot, "cx": round(cx, 2), "cy": round(cy, 2),
+                          "bbox": _bbox_out(rect)})
+    result = {"planned": plans, "existing": existing, "created": 0, "items": [], "failed": []}
+    if plans and apply:
+        payload = []
+        for it in plans:
+            w, h = ((it["bbox"]["maxX"] - it["bbox"]["minX"]), (it["bbox"]["maxY"] - it["bbox"]["minY"]))
+            payload.append({
+                "text": it["net"], "layer": it["layer"], "font": "default",
+                "font_size": fs, "line_width": lw, "align_mode": 3,
+                "rotation": it["rotation"],
+                "x": round(it["cx"] - w / 2.0, 2), "y": round(it["cy"] - h / 2.0, 2),
+                "cx": it["cx"], "cy": it["cy"],
+            })
+        res = add_texts(session_id, payload)
+        result["created"] = res.get("count", 0)
+        result["items"] = res.get("created", [])
+        result["failed"] = res.get("failed", [])
+    return result
+
+
+def _designator_cands(comp: dict, w: float, h: float):
+    bb = comp["bbox"]
+    cx = (bb["minX"] + bb["maxX"]) / 2.0
+    cy = (bb["minY"] + bb["maxY"]) / 2.0
+    out = []
+    for gap in (6.0, 12.0, 20.0, 32.0, 48.0):
+        ys_b = bb["minY"] - gap - h / 2.0
+        ys_t = bb["maxY"] + gap + h / 2.0
+        xs_l = bb["minX"] - gap - w / 2.0
+        xs_r = bb["maxX"] + gap + w / 2.0
+        xs = [bb["minX"] + w / 2.0, cx, bb["maxX"] - w / 2.0]
+        ys = [bb["minY"] + h / 2.0, cy, bb["maxY"] - h / 2.0]
+        for x in xs:
+            out.append((x, ys_b, gap))
+            out.append((x, ys_t, gap))
+        for y in ys:
+            out.append((xs_l, y, gap))
+            out.append((xs_r, y, gap))
+    return out
+
+
+def place_designators(session_id: str, data: dict | None = None, apply: bool = True) -> dict:
+    """把位号文字摆到所属器件外框旁边（不压焊盘/丝印线/别的文字、不出板框、距离 ≤ 上限）。
+
+    只处理 Designator 属性字；已经干净且贴在本器件旁的保持不动。挪动时优先 rot=0，
+    放不下再试 rot=90；返回 moved / unresolved。
+    """
+    data = data or snapshot(session_id)
+    if not isinstance(data, dict) or not data.get("components"):
+        return {"count": 0, "moved": [], "planned": [], "skipped": 0, "unresolved": []}
+    try:
+        box = board_box(session_id)
+    except Exception:
+        box = None
+    comps = data.get("components") or []
+    silk = data.get("silk") or []
+    comp_by_des = {str(c.get("designator")): c for c in comps}
+    pad_rects = [_pad_rect_util(p) for c in comps for p in c.get("pads", [])]
+    fixed_rects = _fixed_obstacles(data, 4.0)
+    line_rects, text_items = [], []
+    for s in silk:
+        bb = s.get("bbox")
+        if not bb:
+            continue
+        if s.get("kind") in ("text", "attr"):
+            text_items.append(s)
+        else:
+            line_rects.append(bb)
+    des_items = []
+    for s in silk:
+        if s.get("kind") != "attr" or s.get("key") != "Designator":
+            continue
+        txt = str(s.get("text") or "").strip()
+        owner = None
+        for c in comps:
+            if s.get("parent") and c.get("id") == s["parent"]:
+                owner = str(c.get("designator"))
+                break
+        if owner is None and txt in comp_by_des:
+            owner = txt
+        if owner and owner in comp_by_des and s.get("bbox"):
+            des_items.append((owner, s))
+
+    moved, skipped, unresolved = [], 0, []
+    payload = []
+    # 逐条处理；已移动/保留的文字外框实时更新到占用表
+    cur_text_rects = {s.get("id"): dict(s["bbox"]) for s in text_items if s.get("id")}
+    for owner, s in des_items:
+        comp = comp_by_des[owner]
+        sid_ = s.get("id")
+        bb = dict(s["bbox"])
+        tw, th = _text_size(s)
+        try:
+            rot = float(s.get("rotation") or 0) % 360.0
+        except (TypeError, ValueError):
+            rot = 0.0
+        rot_bad = not (rot <= 0.5 or abs(rot - 90.0) <= 0.5)
+        outside = (not _inside_box(bb, box, 2.0))
+        gap_own = _rect_gap(bb, comp["bbox"])
+        collides = False
+        if _hits_any(bb, pad_rects, tol=0.5) or _hits_any(bb, line_rects, tol=0.5):
+            collides = True
+        if not collides:
+            for o in text_items:
+                if o.get("id") == sid_:
+                    continue
+                orb = cur_text_rects.get(o.get("id")) or o.get("bbox")
+                if orb and _rect_overlap(bb, orb, tol=1.0):
+                    collides = True
+                    break
+        if not collides:
+            for c in comps:
+                if c.get("designator") == owner:
+                    continue
+                if c.get("bbox") and _rect_overlap(bb, c["bbox"], tol=1.0):
+                    collides = True
+                    break
+        need = (rot_bad or outside or gap_own > DESIGNATOR_MAX_GAP + 0.01 or collides)
+        if not need:
+            skipped += 1
+            continue
+        obs_pads = [_grow(r, 3.0) for r in pad_rects]
+        obs_lines = [_grow(r, 2.0) for r in line_rects]
+        obs_text = [_grow(cur_text_rects.get(o.get("id")) or o["bbox"], 2.0)
+                    for o in text_items if o.get("id") != sid_ and (cur_text_rects.get(o.get("id")) or o.get("bbox"))]
+        obs_comp = [_grow(c["bbox"], 2.0) for c in comps
+                    if c.get("designator") != owner and c.get("bbox")]
+        best = None
+        for rtry, (w, h) in ((0.0, (tw, th)), (90.0, (th, tw))):
+            for cx, cy, gap in _designator_cands(comp, w, h):
+                rect = _rect_at(cx, cy, w, h)
+                if not _inside_box(rect, box, 6.0):
+                    continue
+                if _hits_any(rect, obs_pads) or _hits_any(rect, obs_lines) \
+                        or _hits_any(rect, obs_text) or _hits_any(rect, obs_comp) \
+                        or _hits_any(rect, fixed_rects):
+                    continue
+                if _rect_gap(rect, comp["bbox"]) > DESIGNATOR_MAX_GAP:
+                    continue
+                ccx = (comp["bbox"]["minX"] + comp["bbox"]["maxX"]) / 2.0
+                ccy = (comp["bbox"]["minY"] + comp["bbox"]["maxY"]) / 2.0
+                score = math.hypot(cx - ccx, cy - ccy) + gap * 1.2 + (60.0 if rtry else 0.0)
+                if best is None or score < best[0]:
+                    best = (score, cx, cy, rtry, rect)
+        if best is None:
+            unresolved.append({"designator": owner, "id": sid_,
+                               "gap_mil": round(gap_own, 1)})
+            continue
+        _, cx, cy, rtry, rect = best
+        cur_text_rects[sid_] = rect
+        moved.append({"designator": owner, "id": sid_, "rotation": rtry,
+                      "cx": round(cx, 2), "cy": round(cy, 2), "bbox": _bbox_out(rect)})
+        payload.append({"id": sid_, "designator": owner, "cx": round(cx, 2),
+                        "cy": round(cy, 2), "rotation": rtry})
+    applied = []
+    if payload and apply:
+        res = _invoke(session_id, _PLACE_TEXT_JS % json.dumps(payload, ensure_ascii=False), 240000) or []
+        applied = [r for r in res if isinstance(r, dict) and r.get("ok")]
+    return {"count": len(applied) if apply else len(payload), "moved": applied if apply else moved,
+            "planned": moved, "skipped": skipped, "unresolved": unresolved}
+
+
+def add_cutout(session_id: str, rect: dict | None = None, outline: list | None = None,
+               width: float = 10.0) -> dict:
+    """在板框层(11)画内部闭合轮廓，作为挖槽（板内开孔）。rect={x,y,w,h} 或 outline=[[x,y],...]。"""
+    if rect:
+        try:
+            x, y = float(rect["x"]), float(rect["y"])
+            w, h = float(rect["w"]), float(rect["h"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"rect 需要 x/y/w/h: {exc}")
+        if w <= 0 or h <= 0:
+            raise RuntimeError("rect 的 w/h 必须大于 0")
+        path = [x, y, "L", x + w, y, x + w, y + h, x, y + h, x, y]
+    elif outline:
+        pts = []
+        for pt in outline:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                try:
+                    pts.append([float(pt[0]), float(pt[1])])
+                except (TypeError, ValueError):
+                    continue
+        if len(pts) < 3:
+            raise RuntimeError("outline 至少需要 3 个点")
+        if pts[0] != pts[-1]:
+            pts.append(pts[0])
+        path = [pts[0][0], pts[0][1], "L"]
+        for pt in pts[1:]:
+            path += [pt[0], pt[1]]
+    else:
+        raise RuntimeError("rect 和 outline 至少给一个")
+    res = _invoke(session_id, _CUTOUT_JS % json.dumps(
+        [{"path": path, "width": float(width)}], ensure_ascii=False), 120000) or []
+    created = [r for r in res if isinstance(r, dict) and r.get("ok")]
+    failed = [r for r in res if isinstance(r, dict) and not r.get("ok")]
+    return {"created": created, "failed": failed, "count": len(created)}
+
+
+def add_holes(session_id: str, holes: list[dict]) -> dict:
+    """在板内加安装孔/定位孔（多层 12 的非网络焊盘圆孔）。"""
+    cleaned = []
+    for it in holes or []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            x, y = float(it.get("x")), float(it.get("y"))
+        except (TypeError, ValueError):
+            continue
+        try:
+            hole_dia = float(it.get("hole_diameter") or it.get("hole") or 126.0)
+        except (TypeError, ValueError):
+            hole_dia = 126.0
+        if hole_dia <= 0:
+            continue
+        plated = bool(it.get("plated", False))
+        try:
+            pad_dia = float(it.get("pad_diameter") or (hole_dia + (60.0 if plated else 0.0)))
+        except (TypeError, ValueError):
+            pad_dia = hole_dia + (60.0 if plated else 0.0)
+        pad_dia = max(pad_dia, hole_dia)
+        cleaned.append({"x": x, "y": y, "hole_dia": hole_dia, "pad_dia": pad_dia, "plated": plated})
+    if not cleaned:
+        raise RuntimeError("holes 为空")
+    res = _invoke(session_id, _HOLES_JS % json.dumps(cleaned, ensure_ascii=False), 180000) or []
+    created = [r for r in res if isinstance(r, dict) and r.get("ok")]
+    failed = [r for r in res if isinstance(r, dict) and not r.get("ok")]
+    return {"created": created, "failed": failed, "count": len(created)}
+
+
 def route_board(session_id: str, **opts) -> dict:
+    """给当前 PCB 布线：默认两层优先，只有布不通（或显式 layers=4）才升四层。
+
+    两层模式：地网靠表层 GND 铺铜 + 地过孔连通；VCC3V3/VDD 等电源网在表层用
+    20~40mil 线宽直接连线（不打过孔绕底层/内层，避免破坏地平面），不打孔走平面。
+    四层模式（两层布不通时回退）：内层铺 GND 平面 + 主电源平面，电源/地 SMD 焊盘
+    打短线+过孔接平面。收尾统一文字方向、给连接器焊盘加网络名丝印、把位号贴到器件旁。
+    """
     cleared = None
     if opts.get("clear_existing"):
         cleared = _invoke(session_id, _CLEAR, 600000)
@@ -1396,21 +2105,53 @@ def route_board(session_id: str, **opts) -> dict:
             ko_box = [body["minX"], body["minY"], body["maxX"], body["maxY"]]
             keepouts.append({"box": ko_box, "all_nets": True})
             keepout_boxes.append({"name": "KEEPOUT_" + comp["designator"], "box": ko_box})
+    # 板内挖槽和安装孔/通孔下方同样禁止走线过孔
+    for fe in (data.get("cutouts") or []) + (data.get("holes") or []):
+        bb = fe.get("bbox")
+        if not bb:
+            continue
+        ko_box = [bb["minX"], bb["minY"], bb["maxX"], bb["maxY"]]
+        keepouts.append({"box": ko_box, "all_nets": True})
     ensure_keepout_regions(session_id, keepout_boxes)
-    power_plane = _pick_power_plane_net(data)
-    ensure_planes(session_id, board, power_net=power_plane)
     opts = dict(opts)
     opts.setdefault("keepouts", keepouts)
     opts.setdefault("silk_boxes", [s["bbox"] for s in (data.get("silk") or []) if s.get("bbox")])
-    # 平面网 = 所有接地网 + 内层电源平面接的网；GND 焊盘也要打过孔连到内层 GND 平面
-    plane_nets = opts.get("plane_nets")
-    if plane_nets is None:
-        nets_in_board = {p.get("net") for c in data["components"] for p in c["pads"] if p.get("net")}
-        gnds = tuple(sorted(n for n in nets_in_board if _is_ground_net(n))) or ("GND",)
-        plane_nets = tuple(sorted(set(gnds) | ({power_plane} if power_plane else set())))
-    opts["plane_nets"] = tuple(plane_nets)
-    opts.setdefault("skip_nets", tuple(opts["plane_nets"]))
+
+    nets_in_board = {p.get("net") for c in data["components"] for p in c["pads"] if p.get("net")}
+    gnd_nets = tuple(sorted(n for n in nets_in_board if _is_ground_net(n))) or ("GND",)
+    want_layers = int(opts.get("layers") or 0)
+    use_4 = want_layers == 4
+    power_plane = None
+    upgraded = False
+
+    def _configure(use_four: bool):
+        nonlocal power_plane
+        if use_four:
+            ensure_copper_layers(session_id, 4)
+            power_plane = _pick_power_plane_net(data)
+            ensure_planes(session_id, board, power_net=power_plane)
+            plane_nets = tuple(sorted(set(gnd_nets) | ({power_plane} if power_plane else set())))
+        else:
+            # 默认两层模式不主动降层（避免把用户已有的四层板改回两层）；显式 layers=2 才降
+            if want_layers == 2:
+                ensure_copper_layers(session_id, 2)
+            power_plane = None
+            plane_nets = gnd_nets
+        opts["plane_nets"] = plane_nets
+        opts["skip_nets"] = plane_nets
+        return plane_nets
+
+    _configure(use_4)
     segs, vias, stats, pads, box = _build_router(data, opts)
+    failed_nets = [n for n, s in stats.items() if not s["ok"]]
+    # 两层优先：只有两层布不通（且没有显式要求 layers=2）才升四层走内层平面
+    if failed_nets and not use_4 and want_layers != 2:
+        use_4 = True
+        upgraded = True
+        _configure(True)
+        segs, vias, stats, pads, box = _build_router(data, opts)
+        failed_nets = [n for n, s in stats.items() if not s["ok"]]
+
     stubs, pvias = _power_stubs(pads, opts, avoid_segs=segs, avoid_vias=vias)
     segs.extend(stubs)
     vias.extend(pvias)
@@ -1418,21 +2159,37 @@ def route_board(session_id: str, **opts) -> dict:
     pours = ensure_surface_pours(session_id, board)
     stitches = _stitch_vias(box, pads, segs,
                             keepouts=[ko["box"] for ko in (opts.get("keepouts") or [])],
-                            vias=vias, silk_boxes=opts.get("silk_boxes") or ())
+                            vias=vias, silk_boxes=opts.get("silk_boxes") or (),
+                            net=gnd_nets[0])
     stitch_res = _emit(session_id, [], stitches, opts.get("chunk", 1200)) if stitches else {"created": 0}
     _rebuild(session_id)
     try:
         text_norm = normalize_text(session_id, data=data)
     except Exception as exc:  # noqa: BLE001 - 文字规范化失败不阻断布线
         text_norm = {"count": 0, "error": str(exc)}
-    failed_nets = [n for n, s in stats.items() if not s["ok"]]
+    try:
+        res_lbl = label_connector_pins(session_id)
+        pin_labels = {"created": res_lbl.get("created", 0), "existing": res_lbl.get("existing", 0)}
+        if res_lbl.get("planned"):
+            pin_labels["planned_nets"] = [f"{x['designator']}.{x['pad']}={x['net']}"
+                                          for x in res_lbl["planned"][:20]]
+    except Exception as exc:  # noqa: BLE001
+        pin_labels = {"created": 0, "error": str(exc)}
+    try:
+        res_des = place_designators(session_id)
+        designators = {"count": res_des.get("count", 0), "skipped": res_des.get("skipped", 0),
+                       "unresolved": [x.get("designator") for x in res_des.get("unresolved") or []]}
+    except Exception as exc:  # noqa: BLE001
+        designators = {"count": 0, "error": str(exc)}
     return {"nets": len(stats), "segments": len(segs), "vias": len(vias) + len(stitches),
             "failed_nets": failed_nets, "emitted": emitted,
+            "layers": 4 if use_4 else 2, "upgraded_to_4": upgraded,
             "plane_nets": list(opts["plane_nets"]), "power_stubs": len(stubs),
             "power_plane": power_plane,
             "surface_pours": pours, "stitching_vias": stitch_res.get("created", 0), "box": box,
             "drc_clearance_mil": opts.get("clearance", CLEAR),
             "normalized_texts": text_norm.get("count", 0),
+            "pin_labels": pin_labels, "placed_designators": designators,
             "cleared": cleared}
 
 
@@ -1475,35 +2232,84 @@ def _plane_nets_for(data) -> tuple:
     return tuple(sorted(nets))
 
 
+def _point_rect_dist(pt, rect):
+    dx = max(rect["minX"] - pt[0], 0.0, pt[0] - rect["maxX"])
+    dy = max(rect["minY"] - pt[1], 0.0, pt[1] - rect["maxY"])
+    return math.hypot(dx, dy)
+
+
+def _seg_rect_dist(a, b, rect):
+    if _seg_hits_rect(a, b, rect):
+        return 0.0
+    corners = [(rect["minX"], rect["minY"]), (rect["maxX"], rect["minY"]),
+               (rect["maxX"], rect["maxY"]), (rect["minX"], rect["maxY"])]
+    edges = list(zip(corners, corners[1:] + corners[:1]))
+    return min(_seg_seg_dist(a, b, c, d) for c, d in edges)
+
+
+def _rect_gap(a, b):
+    """两个矩形之间的最小间隙（重叠时为 0）。"""
+    dx = max(a["minX"] - b["maxX"], b["minX"] - a["maxX"], 0.0)
+    dy = max(a["minY"] - b["maxY"], b["minY"] - a["maxY"], 0.0)
+    return math.hypot(dx, dy)
+
+
+def _rect_overlap_area(a, b):
+    ox = min(a["maxX"], b["maxX"]) - max(a["minX"], b["minX"])
+    oy = min(a["maxY"], b["maxY"]) - max(a["minY"], b["minY"])
+    return ox * oy if ox > 0 and oy > 0 else 0.0
+
+
 def _net_islands(data, skip=None):
     """按同网铜皮的几何接触算连通岛。返回 {net: 岛数}（仅统计有 >=2 个焊盘的网）。
 
-    电源网靠内层平面连通，不走线段，直接跳过。skip 为 None 时按板上实际
-    平面网（地网 + 自动选出的电源平面网）跳过。
+    覆盖底层/内层走线、过孔（连通所有铜层）以及表层/内层铺铜；电源网和地网
+    也参与统计（不再整网跳过），这样打过孔却不连通的走线会被真实报出来。
     """
-    if skip is None:
-        skip = _plane_nets_for(data)
+    skip = set(skip or ())
+    pours = [p for p in (data.get("pours") or [])
+             if p.get("net") and p.get("net") not in skip and (p.get("outline") or p.get("bbox"))]
+    layers_all = {1, 2}
+    for p in pours:
+        try:
+            layers_all.add(int(p.get("layer")))
+        except (TypeError, ValueError):
+            pass
+    via_layers = set(layers_all) | {15, 16}
     items_by_net = defaultdict(list)
-    for comp in data["components"]:
-        for p in comp["pads"]:
+    for comp in data.get("components", []):
+        for p in comp.get("pads", []):
             net = p.get("net")
             if not net or net in skip:
                 continue
             w, h = _shape_wh(p)
-            layers = {1, 2} if p.get("hole") else {int(p.get("layer") or 1)}
+            layers = set(via_layers) if p.get("hole") else {int(p.get("layer") or 1)}
             items_by_net[net].append({"kind": "pad", "layers": layers, "pt": (p["x"], p["y"]),
                                       "r": max(w, h) / 2.0, "designator": comp["designator"]})
-    for l in data["lines"]:
+    for l in data.get("lines") or []:
         net = l.get("net")
         if not net or net in skip:
             continue
         items_by_net[net].append({"kind": "line", "layers": {int(l["layer"])},
-                                  "seg": (tuple(l["a"]), tuple(l["b"])), "r": (l.get("w") or 8) / 2.0})
-    for v in data["vias"]:
+                                  "seg": (tuple(l["a"]), tuple(l["b"])),
+                                  "r": (l.get("w") or 8) / 2.0})
+    for v in data.get("vias") or []:
         net = v.get("net")
         if not net or net in skip:
             continue
-        items_by_net[net].append({"kind": "via", "layers": {1, 2}, "pt": (v["x"], v["y"]), "r": 12.0})
+        try:
+            vr = float(v.get("dia") or 24.0) / 2.0
+        except (TypeError, ValueError):
+            vr = 12.0
+        items_by_net[net].append({"kind": "via", "layers": set(via_layers),
+                                  "pt": (v["x"], v["y"]), "r": vr})
+    for p in pours:
+        try:
+            pl = int(p.get("layer"))
+        except (TypeError, ValueError):
+            continue
+        rect = p.get("outline") or p.get("bbox")
+        items_by_net[p["net"]].append({"kind": "pour", "layers": {pl}, "rect": rect, "r": 0.0})
 
     out = {}
     for net, items in items_by_net.items():
@@ -1524,6 +2330,14 @@ def _net_islands(data, skip=None):
                 parent[ry] = rx
 
         def gap(a, b):
+            if a["kind"] == "pour" and b["kind"] == "pour":
+                return 0.0 if _rect_overlap(a["rect"], b["rect"], tol=0.0) else 1e9
+            if a["kind"] == "pour" or b["kind"] == "pour":
+                pr = a if a["kind"] == "pour" else b
+                other = b if pr is a else a
+                if other["kind"] == "line":
+                    return _seg_rect_dist(other["seg"][0], other["seg"][1], pr["rect"]) - other["r"]
+                return _point_rect_dist(other["pt"], pr["rect"]) - other["r"]
             if a["kind"] == "line" and b["kind"] == "line":
                 d = _seg_seg_dist(a["seg"][0], a["seg"][1], b["seg"][0], b["seg"][1])
             elif a["kind"] == "line":
@@ -2411,7 +3225,9 @@ def audit_board(session_id: str) -> dict:
             for j in range(i + 1, len(items)):
                 ti, tj = i in text_idx, j in text_idx
                 oi, oj = owners[i], owners[j]
-                if not (ti and tj) and oi and oj and oi == oj:
+                # 同一器件自身的外框线之间（封装拐角/自绘线相交）不算冲突；
+                # 位号/文字压到自身外框或压到自身别的文字仍要报（J2 位号压 J2 边框）
+                if not ti and not tj and oi and oj and oi == oj:
                     continue
                 if not ti and not tj and oi is None and oj is None:
                     continue
@@ -2428,6 +3244,85 @@ def audit_board(session_id: str) -> dict:
         "丝印之间没有重叠" if not overlap else
         f"{len(overlap)} 处丝印重叠：{'，'.join(overlap[:6])}", len(overlap),
         overlap_items)
+
+    # 3b 位号文字要贴在本器件旁（不能远离所属器件）
+    comp_by_des = {c["designator"]: c for c in comps}
+    des_attrs = {}
+    for s in silk:
+        if s.get("kind") != "attr" or s.get("key") != "Designator":
+            continue
+        txt = str(s.get("text") or "").strip()
+        parent = s.get("parent")
+        owner = None
+        for c in comps:
+            if parent and c.get("id") == parent:
+                owner = c["designator"]
+                break
+        if owner is None and txt in comp_by_des:
+            owner = txt
+        if owner and owner in comp_by_des:
+            des_attrs.setdefault(owner, []).append(s)
+    far_des = []
+    for des, attrs in des_attrs.items():
+        c = comp_by_des[des]
+        best = None
+        for s in attrs:
+            if not s.get("bbox"):
+                continue
+            g = _rect_gap(s["bbox"], c["bbox"])
+            if best is None or g < best[0]:
+                best = (g, s)
+        if best and best[0] > DESIGNATOR_MAX_GAP + 0.01:
+            far_des.append({"designator": des, "gap_mil": round(best[0], 1),
+                            "max_mil": DESIGNATOR_MAX_GAP,
+                            "silk": _silk_info(best[1]),
+                            "component_bbox": _bbox_out(c["bbox"])})
+    add("designator_near_component", not far_des,
+        (f"{len(des_attrs)} 个位号贴在所属器件旁（≤{DESIGNATOR_MAX_GAP:g}mil）"
+         if not far_des else
+         f"{len(far_des)} 个位号离所属器件超过 {DESIGNATOR_MAX_GAP:g}mil："
+         + "，".join(f"{it['designator']} 距 {it['gap_mil']}mil" for it in far_des[:6])),
+        len(far_des), far_des)
+
+    # 3c 连接器焊盘要有网络名丝印（VIN_IN/GND/3V3 等），方便打板后辨认针脚
+    label_texts = [s for s in silk if s.get("kind") == "text" and (s.get("text") or "").strip()]
+    pin_missing = []
+    conn_checked = 0
+    for c in comps:
+        des = c["designator"]
+        if _designator_prefix(des) not in PIN_LABEL_PREFIXES:
+            continue
+        net_pads = [p for p in c.get("pads", []) if p.get("net")]
+        if not net_pads:
+            continue
+        conn_checked += 1
+        for p in net_pads:
+            net = str(p["net"])
+            want = net.strip().lower()
+            try:
+                pl = int(p.get("layer") or 1)
+            except (TypeError, ValueError):
+                pl = 1
+            want_layer = SILK_BOTTOM if pl == 2 else SILK_TOP
+            hit = None
+            for t in label_texts:
+                if int(t.get("layer") or SILK_TOP) != want_layer:
+                    continue
+                if str(t.get("text") or "").strip().lower() != want:
+                    continue
+                g = _rect_gap(t["bbox"], _pad_rect(p))
+                if g <= PIN_LABEL_MAX_DIST + 0.01 and (hit is None or g < hit):
+                    hit = g
+            if hit is None:
+                pin_missing.append({"designator": des, "pad": _pad_info(p, des), "net": net,
+                                    "expect_text": net})
+    add("connector_pin_labels", not pin_missing,
+        (("连接器焊盘都有网络名丝印" if conn_checked else "板上没有连接器")
+         if not pin_missing else
+         f"{len(pin_missing)} 个连接器焊盘缺少网络名丝印："
+         + "，".join(f"{it['designator']}.{it['pad']['number']}={it['net']}"
+                     for it in pin_missing[:6])),
+        len(pin_missing), pin_missing)
 
     # 4 文字方向统一：丝印文字/位号只允许 0°（横）和 90°（竖）两个标准方向
     bad_orient = []
@@ -2618,7 +3513,7 @@ def audit_board(session_id: str) -> dict:
         add("routing_complete", False, f"未布通：{head}{more}", len(listed),
             [{"net": n, "islands": k} for n, k in listed])
     else:
-        add("routing_complete", True, "所有信号网已连通")
+        add("routing_complete", True, "所有网络已连通（含电源/地及底层/内层铜皮）")
 
     # 7 异网焊盘短路（摆放错了，不是布线问题）
     shorts = _pad_conflicts(data)
@@ -2865,7 +3760,7 @@ def _drc_summary(session_id: str, limit: int = 30) -> dict:
 
 
 _PRE_ROUTE_SKIP = ("routing_complete", "inductor_keepout", "via_on_silkscreen",
-                   "pour_board_outline", "via_in_pour")
+                   "pour_board_outline", "via_in_pour", "connector_pin_labels")
 
 
 def review_board(session_id: str, stage: str = "during") -> dict:
