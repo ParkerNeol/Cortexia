@@ -22,6 +22,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Wrench,
 } from 'lucide-react';
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
@@ -143,6 +144,10 @@ const CHAPTERS: Chapter[] = [
         title: '新会话与命名',
         body: '点右上角「新会话」立即换一个会话 ID；旧对话保留在历史页。点会话标题可以重命名，名字会写进日志头。每天 07:30 应用会自动开新会话，旧会话进入待提取流程。',
       },
+      {
+        title: '一个会话里多任务并行',
+        body: '同一个会话可以连续发多个问题，每个问题一个任务同时跑（后端每会话并发上限 3，超出排队）。顶部「工作台」显示进行中任务的阶段、最近工具和耗时，完成后回答挂在对应问题下，可以用「回复 #N」跳回。不用切新会话，旧问题也不会打断新问题。',
+      },
     ],
     checklist: [
       '成功发出至少一条消息并收到回复',
@@ -191,6 +196,11 @@ const CHAPTERS: Chapter[] = [
       {
         title: '自动收尾',
         body: '守护进程每天 07:30 把旧会话复制到 _pending/，加上结束标记后批量跑三层提取。一直没命名过的会话会自动补上当天日期。',
+      },
+      {
+        title: '导出话题片段',
+        body: '想把某个话题单独留档，用会话导出按时间窗或关键词圈定范围，整理成 Markdown 写到桌面。默认目录读注册表的桌面位置，桌面被重定向到别的盘也能写对。界面里走 session_export 工具，命令行如下。',
+        code: 'python cortexia-ai.py session-export --from 00:11 --to 00:35 -g 抽象 --title "抽象讨论"',
       },
     ],
     checklist: [
@@ -276,6 +286,10 @@ const CHAPTERS: Chapter[] = [
       {
         title: '和知识库的区别',
         body: '知识笔记是外部资料摄入进来的，事实是关于你的信息，随笔是你自己的思考。三者都进链图，但在记忆页和知识页分开呈现。',
+      },
+      {
+        title: '会话内句柄与自查',
+        body: '召回结果会带 [m1] 这类句柄。想让模型展开某条记忆，直接说「展开 m1」或调 memory_open 取全文；记忆没覆盖时用 memory_search 按线索自查，结果也带句柄。句柄只在当前会话内有效，失效了就重新检索。',
       },
     ],
     checklist: [
@@ -385,7 +399,7 @@ const CHAPTERS: Chapter[] = [
     href: '/settings',
     hrefLabel: '打开设置页',
     intro:
-      '设置页是分类入口：LLM 配置、插件配置、系统信息。所有改动直接写 .cortexia/config.json，保存前自动备份，不需要重启。',
+      '设置页是分类入口：LLM 配置、插件配置、外部智能体、系统信息。所有改动直接写 .cortexia/config.json，保存前自动备份，不需要重启。',
     steps: [
       {
         title: '模型页',
@@ -398,8 +412,8 @@ const CHAPTERS: Chapter[] = [
       },
       {
         title: '模型操作',
-        body: '给路由、意图解析、分词、语义召回、图片识别这些语义操作指定主模型和副模型。主模型失败或超时，副模型接管；都失败才退回确定性实现。',
-        tip: '标「可慢速」的操作可以放心分配给天翼这类慢模型；标「响应敏感」的不要用慢模型。主回答和工具循环不在这张表里，按 fast / capable 层级调度。',
+        body: '给路由、意图解析、分词、语义召回、图片识别这些语义操作指定主模型和副模型。主模型失败或超时，副模型接管；都失败才退回确定性实现。还可以给模型起别名（模型变量），操作里引用变量名，改变量指向时所有引用一起生效。',
+        tip: '标「可慢速」的操作可以放心分配给天翼这类慢模型；标「响应敏感」的不要用慢模型。主回答和工具循环不在这张表里，按 fast / capable 层级调度，工具循环可单独指定后端。',
       },
       {
         title: 'Token 流量',
@@ -408,6 +422,11 @@ const CHAPTERS: Chapter[] = [
       {
         title: '插件配置',
         body: '列出所有插件，展开看工具清单和 risk，一键启停。manifest 每次请求重新扫描，启停立即生效；改插件入口 tools.py 需要重启后端。',
+      },
+      {
+        title: '外部智能体',
+        body: '把任务派给本机 CLI agent（CodeBuddy Code）后台跑，跑完验收后写回链图。这里配置主 agent 的适配器、命令、模型、权限模式、最大轮次和超时，点「测试连接」确认 CLI 可用且已登录。登录态归 CLI 自己管，Cortexia 不碰 token。',
+        tip: 'CodeBuddy 走 -p 非交互模式，用前必须先在本机终端登录过一次；不传工作目录时在独立临时目录执行，不会碰现有工程。',
       },
       {
         title: '系统信息',
@@ -419,6 +438,7 @@ const CHAPTERS: Chapter[] = [
       '知道配置备份存在哪里',
       '看过一次 Token 流量图',
       '启停过一个插件',
+      '配置过外部智能体或看懂它的用法',
     ],
   },
   {
@@ -513,6 +533,54 @@ const CHAPTERS: Chapter[] = [
       '知道企业微信怎么发「停」',
     ],
   },
+  {
+    id: 'hardware',
+    part: 'advanced',
+    icon: Wrench,
+    title: '硬件设计',
+    subtitle: '从需求到原理图、PCB 与生产文件',
+    minutes: 10,
+    href: '/session',
+    hrefLabel: '去会话页试试',
+    tag: 'EDA',
+    intro:
+      '硬件设计是一条长流程：需求 → 方案文档 → 查料 → 画原理图 → 排 PCB → 布线 → 审计 → 导出生产文件。靠 eda 插件驱动嘉立创EDA专业版，配合 component-hub 查库存，硬件任务会拿到更大的工具额度并被「一次做完」闸门推着走到底，不用中途停下来问要不要继续。',
+    steps: [
+      {
+        title: '前置准备',
+        body: '先装好嘉立创EDA专业版（默认 D:/software/嘉立创EDA/lceda-pro/lceda-pro.exe，可在 .cortexia/eda.json 覆盖）。在 EDA「高级 → 扩展管理器」导入 eda-extension 构建的 .eext，扩展提供 external.cortexia.* 批量接口。扩展只在可见会话加载，画图时保持 EDA 窗口打开，headless 会话画不了。',
+        tip: '没导入扩展时，eda_* 基础工具仍可用，sch_* 批量写入工具会返回导入提示。',
+      },
+      {
+        title: '找料与库存',
+        body: '缺 C 编号时用 eda_search 搜系统库器件，返回立创编号、封装和 uuid；再按 uuid 用 component-hub 的 ch_search 查库存。component-hub 是独立项目，监听本机 5000 端口，没部署就跳过库存查询，不影响画图。',
+      },
+      {
+        title: '原理图排版',
+        body: 'sch_read 读器件、网络标签和导线；sch_layout 按功能分区画框、区内器件排开不重叠、标签拉到引线末端，装不下自动升图幅（A4→A1）；sch_audit 查重叠。布局前用 sch_read 整理分区，再交给 sch_layout。',
+      },
+      {
+        title: 'PCB 布局',
+        body: 'pcb_review 分布局前/中/后三阶段：给板框、器件包络余量、利用率、连接器间距、去耦到电源脚距离这些数字，以及基本规则失败项。布局用 pcb_ca_place，它按连线代价加分区/相对位置软偏好自动重排，可以只预览（apply=false）或应用；指定 fixed 的器件会锁定不动。',
+      },
+      {
+        title: '布线与审计',
+        body: 'pcb_route 自研布线（4 层 + 内层平面 + 45 度，不用编辑器自带自动布线），pcb_clear_routing 只清走线和过孔准备重布。pcb_audit 跑基本规则（丝印不出板框、过孔不压焊盘、电感下方禁布、器件不重叠、焊盘不短路、信号连通）；布局后跑一次详细 DRC。',
+      },
+      {
+        title: '导出与长流程',
+        body: 'pcb_export 导出 Gerber、BOM、坐标、网表等生产文件到指定目录。整条流程由「一次做完」闸门兜底：模型中途停（承诺下一步、要料号、问要不要继续）会被推回，缺料号会按参数找平替，不用等用户。硬件任务默认 180 步 / 320 次调用，用尽自动续。',
+        tip: '想批量取工具，用一次 tool_search 的 select: 一次带出多个工具名，少反复查 eda_doc_api。完整流程见 skills/hardware-design/。',
+      },
+    ],
+    checklist: [
+      '装好嘉立创EDA并导入 eda-extension',
+      '用 eda_search 找过一次器件',
+      '跑过 pcb_review 的布局前检查',
+      '用 pcb_ca_place 预览或应用过一次布局',
+      '导出过一次生产文件',
+    ],
+  },
 ];
 
 const CONCEPTS = [
@@ -528,6 +596,12 @@ const CONCEPTS = [
   { term: '工作区（Workspace）', desc: '默认是项目根目录，聊天工具只能在这里读写执行。' },
   { term: '工具模式（Tool Mode）', desc: 'off / readonly / ask / auto / trust，决定要不要审批。' },
   { term: '计划模式（Plan Mode）', desc: '模型只读文件，先交计划，批准后才动手。' },
+  { term: '向量预筛（Embedding）', desc: '语义召回前先用 embedding 取 top-K 候选，再交给 LLM 挑，目录不膨胀。' },
+  { term: '记忆句柄（[mN]）', desc: '召回结果带的会话内编号，用 memory_open 展开全文，只在本会话有效。' },
+  { term: '模型变量', desc: '给模型起别名，操作里引用变量名，改变量指向时所有引用一起生效。' },
+  { term: '外部智能体', desc: '把任务派给本机 CLI agent 后台执行，验收通过后写回链图。' },
+  { term: '工具搜索（tool_search）', desc: '按名字批量取工具，用 select: 一次带出多个，少反复查询。' },
+  { term: '嘉立创EDA（eda 插件）', desc: '驱动专业版画原理图与 PCB，扩展只在可见会话可用。' },
 ];
 
 const TOTAL_MINUTES = CHAPTERS.reduce((sum, chapter) => sum + chapter.minutes, 0);

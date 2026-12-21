@@ -78,15 +78,20 @@
 
 - **技能**：`skills/<name>/SKILL.md`，按需加载的操作手册
 - **插件**：`plugins/<name>/plugin.json + tools.py`，注册新工具函数
-- 现有插件：`localclaw`（设备控制）、`project`、`map-trip`、`schedule`、`watch`、`weather`、`trigger`、`memory-search`、`devtools`、`component-hub`、`hardware`、`eda`
+- 现有插件：`localclaw`（设备控制）、`project`、`map-trip`、`trip-research`、`schedule`、`watch`、`weather`、`trigger`、`memory-search`、`devtools`、`component-hub`、`hardware`（MQTT 设备）、`eda`（嘉立创EDA）、`external-agent`（外部智能体调度）、`session-export`（会话导出）
 
 ### 硬件设计能力（功能完善中）
 
 需求 → 方案文档 → component-hub 查库存 → eda 插件驱动嘉立创EDA画原理图/PCB → DRC → 导出 BOM/Gerber/坐标文件。
 
-- 原理图布局：`cortexia_sch_layout.py`（功能分区、自动升图幅）
-- PCB 布线：`cortexia_pcb_router.py`（4 层 + 内层平面 + 45 度）
-- PCB 审计：按 `专家知识/电子/PCB布局-*.md` 逐条打分
+- 原理图排版：`cortexia_sch_layout.py`（`sch_layout` 功能分区画框、器件排开、自动升图幅；`sch_audit` 重叠审计；`sch_read` 读器件与网络标签）
+- 找料：`eda_search`（搜系统库器件，返回立创编号/封装/uuid）+ component-hub `ch_search` 查库存
+- PCB 布局：`pcb_ca_place`（按连线代价 + 分区软偏好自动重排，支持固定器件）、`pcb_place`、`pcb_review`（布局前/中/后三阶段检查，输出几何度量与规则失败项）
+- PCB 布线：`cortexia_pcb_router.py`（`pcb_route` 4 层 + 内层平面 + 45 度；`pcb_clear_routing` 只清走线和过孔）
+- PCB 审计与导出：`pcb_audit` 基本规则（丝印、过孔压焊盘、电感禁布区、器件重叠、焊盘短路、连通）；`pcb_export` 导出 Gerber/BOM/坐标/网表
+- 前置校验：接入 `jlc-pcb-layout` 的计算器与网表 ERC（`skills/hardware-design/jlc/`，只做数值计算与原理图校验，不引入其 PCB 审计规则）
+
+完整流程见技能 `skills/hardware-design/`。硬件任务给更大的工具额度，长流程靠「一次做完」闸门避免中途停下。
 
 > component-hub（元器件库管理）是独立项目：https://github.com/ParkerNeol/component-hub
 > 部署后监听本机 5000 端口，`ch_*` 工具会自动连接。不部署时跳过库存查询即可，不影响原理图/PCB 流程。
@@ -162,6 +167,7 @@ python cortexia-ai.py session-import 第三方会话记录/ --extract
 | `.cortexia/wecom.json` | 企业微信网关（bot_id、secret、allowed_users） | 可选 |
 | `.cortexia/mqtt.json` | MQTT broker 连接配置 | 可选 |
 | `.cortexia/eda.json` | 嘉立创EDA 可执行文件路径覆盖 | 可选 |
+| `.cortexia/external_agents.json` | 外部智能体清单（adapter、命令、模型、权限模式、超时） | 可选 |
 
 ### 首次运行目录
 
@@ -221,20 +227,29 @@ python cortexia-ai.py proactive daemon
 
 见上方「硬件设计能力」的前置配置。
 
+**外部智能体（external-agent 插件）**
+
+把任务派给本机 CLI agent（CodeBuddy Code）后台执行，跑完验收后写回链图。配置在 `.cortexia/external_agents.json`，声明 `adapter`（`codebuddy_cli` / `codebuddy_sdk`）、命令、模型、权限模式、超时等。设置页 `/settings/agents` 可改主 agent 字段并「测试连接」；登录态归 CLI 自己管，Cortexia 不碰 token。命令：
+
+```bash
+python cortexia-ai.py external-agent show|save --json '{...}'|test|list|agent-add|agent-update|agent-remove
+```
+
 ---
 
 ## 界面
 
 | 页面 | 作用 |
 |------|------|
-| **会话** | 和 Cortexia 聊天，支持工具调用 + 审批弹窗，可以「结束并提取」 |
-| **日程** | 未来 30 天日程，可确认/完成/取消；条件触发器管理 |
-| **历史** | 三层提取产物回放、聊天日志、第三方会话记录导入 |
-| **记忆** | 事实层按主题浏览、用户画像、随笔分区 |
+| **会话** | 和 Cortexia 聊天，支持工具调用 + 审批弹窗，同一会话多任务并行；可以「结束并提取」 |
+| **锚点** | 日程页签（未来 30 天日程，可确认/完成/取消）+ 巡查页签（条件触发器管理） |
+| **历史** | 三层提取产物回放、聊天日志、第三方会话记录导入、会话导出 |
+| **记忆** | 事实层按主题浏览、用户画像、随笔分区、承诺 |
 | **图谱** | 链图三维可视化（分区、双层、力导向） |
-| **项目** | `workspace/项目/` 工作区项目管理 |
+| **项目** | `workspace/项目/` 工作区项目管理，进入目录树打开文件 |
 | **MQTT** | 连 broker、订阅主题、收发消息 |
-| **设置** | LLM 配置 / 模型操作 / Token 流量 / 插件 / 系统信息 |
+| **教程** | 上手教程：分章节步骤 + 检查点，跟着做一遍就能上手 |
+| **设置** | LLM 配置 / 模型操作 / Token 流量 / 插件 / 外部智能体 / 系统信息 |
 
 ---
 
@@ -254,10 +269,12 @@ Cortexia/
 ├── cortexia_proactive_daemon.py # 主动式守护进程
 ├── cortexia_sch_layout.py      # 原理图布局
 ├── cortexia_pcb_router.py      # PCB 布线器
+├── cortexia_external_agent_spec.py  # 外部智能体配置规范
+├── cortexia_external_agent.py  # 外部智能体调度执行
 ├── cortexia_application/       # 知识应用引擎
 ├── cortexia_localclaw/         # 设备控制层
 ├── plugins/                    # 插件目录
-├── skills/                     # 技能目录
+├── skills/                     # 技能目录（含 hardware-design/jlc 计算器）
 ├── desktop/                    # Next.js 16 + Electron 桌面壳
 ├── 专家知识/电子/               # 硬件设计专家知识
 ├── docs/                       # 设计文档
@@ -279,15 +296,22 @@ python cortexia-ai.py chain add -k "transformer attention" -t "标题" -m "摘�
 python cortexia-ai.py session-extract -t "会话全文..."
 python cortexia-ai.py session-auto
 
-# 健康检查
+# 健康检查 / 技能 / 插件校验
 python cortexia-ai.py health-check
-
-# 技能校验
 python cortexia-ai.py skill check
+python cortexia-ai.py plugin list
 
-# 机器可读工具接口
+# 工具失败经验层
+python cortexia-ai.py experience stats
+python cortexia-ai.py experience gaps
+
+# 外部智能体
+python cortexia-ai.py external-agent list
+
+# 机器可读工具接口（stdout 单个 JSON，供脚本/定时任务用）
 python cortexia-ai.py tool list
 python cortexia-ai.py tool invoke chain_stats
+python cortexia-ai.py tool invoke chain_recall --input '{"query":"transformer","top_k":3}'
 ```
 
 ---
