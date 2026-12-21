@@ -61,6 +61,7 @@ from cortexia_session_extract import (
     cmd_session_list,
     cmd_session_auto,
     cmd_memory_facts,
+    cmd_memory_candidates,
     cmd_memory_maintain,
     cmd_memory_commitments,
 )
@@ -7416,8 +7417,11 @@ def cmd_claude_status(args, vault_dir: Path) -> None:
         from cortexia_session_extract import FACTS_DIR, _read_facts
         if FACTS_DIR.exists():
             files = [p for p in FACTS_DIR.rglob("*.md") if "history" not in p.parts]
-            n = sum(len(_read_facts(p)) for p in files)
-            print(f"  事实:      {n} 条, {len(files)} 个主题")
+            all_facts = [f for p in files for f in _read_facts(p)]
+            n = sum(1 for f in all_facts if not f.get("candidate"))
+            cand = sum(1 for f in all_facts if f.get("candidate"))
+            extra = f"，候选 {cand} 条" if cand else ""
+            print(f"  事实:      {n} 条, {len(files)} 个主题{extra}")
     except Exception:
         pass
 
@@ -8295,6 +8299,15 @@ def main() -> None:
     mf.add_argument("--text", "-t", default=None, help="直接传入会话文本（优先于会话 ID）")
     mf.add_argument("--tier", default="fast", help="LLM 层级 (fast/capable)")
     mf.set_defaults(func=cmd_memory_facts)
+
+    # memory-candidates — 列出 / 确认候选事实
+    mcd = subparsers.add_parser(
+        "memory-candidates",
+        help="列出候选事实（不参与召回）；--confirm ID 或 --all 转正",
+    )
+    mcd.add_argument("--confirm", default=None, help="要转正的候选 ID（逗号分隔）")
+    mcd.add_argument("--all", action="store_true", help="确认全部候选")
+    mcd.set_defaults(func=cmd_memory_candidates)
 
     # memory-maintain — 每日维护：压缩、清理超期 task、统计 overdue
     mm = subparsers.add_parser(

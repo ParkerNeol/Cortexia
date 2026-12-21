@@ -159,6 +159,8 @@ def collect_facts(root: str | Path | None = None) -> list[dict]:
                 continue
             if fact.get("lifecycle") == "task":
                 continue
+            if fact.get("candidate"):
+                continue
             rows.append({
                 "ref": f"{topic}#{fact['id']}",
                 "id": fact["id"],
@@ -263,6 +265,11 @@ def apply_plan(plan: dict, facts: list[dict],
     today = today or datetime.now().strftime("%Y-%m-%d")
     applied: list[dict] = []
     skipped: list[str] = []
+    try:
+        from cortexia_session_extract import _facts_guard
+        guard = _facts_guard()
+    except Exception:
+        guard = None
 
     groups = plan.get("duplicates")
     if not isinstance(groups, list):
@@ -286,6 +293,10 @@ def apply_plan(plan: dict, facts: list[dict],
                 skipped.append(str(drop_value))
                 continue
             path = drop["path"]
+            if guard is not None and guard.is_user_modified(path):
+                # 用户手改过的事实文件不自动删行
+                skipped.append(str(drop_value))
+                continue
             try:
                 lines = path.read_text(encoding="utf-8").splitlines()
             except OSError:
@@ -295,7 +306,10 @@ def apply_plan(plan: dict, facts: list[dict],
             if len(kept_lines) == len(lines):
                 skipped.append(str(drop_value))
                 continue
-            _write_atomic(path, "\n".join(kept_lines) + "\n")
+            new_text = "\n".join(kept_lines) + "\n"
+            _write_atomic(path, new_text)
+            if guard is not None:
+                guard.record_write(path, new_text)
             _append_history(
                 drop["topic"],
                 f"- {drop['text']}（{drop['id']}，{drop['date']}，{drop['confidence']}）"
