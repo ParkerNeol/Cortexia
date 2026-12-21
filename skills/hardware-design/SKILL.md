@@ -52,7 +52,7 @@ enables:
 # 硬件方案设计（eda 插件 + 嘉立创EDA）
 
 工具：`eda_*` 驱动本机嘉立创EDA专业版（lceda-pro CLI），`ch_*` 查元器件库库存。
-产出全部落在 `workspace/项目/<项目名>/`：方案文档、工程目录（.eprj3）、导出文件。
+产出全部落在 `workspace/项目/<项目名>/`：方案文档、数据手册、工程目录（.eprj3）、导出文件。开工先用 `project_create` 建好这个项目目录（新建、续做、旧目录不见了都先建）；所有写盘只写这里，导出目录用绝对路径 `D:/Desktop/Cortexia/workspace/项目/<项目名>/`，**不要写 `workspace/exports/`**。EDA 工程本身落在 `eda_paths` 的 projects 目录，建好后把工程路径写进方案/README。
 
 ## 流程
 
@@ -69,7 +69,7 @@ enables:
    注意 `updateComponents` 的 `Value` 只改原理图显示值，BOM 仍按器件号；真要换料必须用 `sch_replace_components`，否则原理图写 2.2k、BOM 还是 10k。
 7. 原理图排版：先 `sch_read` 看器件和网络标签，再 `sch_layout`（显式传 `groups` 最稳；不给就自动分区）。它会按功能画分区框、区内排开器件、把标签拉到引线末端并错开，装不下时自动升图幅（A4→A3→A2→A1）。落盘后自动跑一次 `sch_audit`，`counts` 全 0 才算过。
 8. PCB：按「PCB 绘制流程」七步走（构思布局 → 摆件 → 布线/必要过孔 → 铺铜 → 补地过孔 → 顶层丝印 → DRC 清零）；`pcb_state` 看现状，`pcb_sync_schematic` 同步网表，细则见下节。
-9. 导出：优先 `pcb_export({dir, formats})` 一次导出 Gerber/BOM/坐标（目录必须绝对路径、用 / 分隔；同名文件不会被覆盖，要重导先删旧文件）。要单独调时用 `sch_ManufactureData.getNetlistFile('x','Protel2')`、`getBomFile('x','csv')`、`pcb_ManufactureData.getGerberFile` 等，配 `sys_FileSystem.saveFileToFileSystem(完整文件路径, file)`；返回 false 说明同名文件已存在或没权限。
+9. 导出：优先 `pcb_export({dir, formats})` 一次导出 Gerber/BOM/坐标（`dir` 传 `D:/Desktop/Cortexia/workspace/项目/<项目名>/`，绝对路径、用 / 分隔；同名文件不会被覆盖，要重导先删旧文件）。`pcb_export` 被客户端外部交互权限挡住时，改走 `sch_ManufactureData.getNetlistFile('x','Protel2')`、`getBomFile('x','csv')`、`pcb_ManufactureData.getGerberFile` 等配 `sys_FileSystem.saveFileToFileSystem(完整文件路径, file)` 逐个导出，文件照样写到同一项目目录，不要改到 `workspace/exports/`；返回 false 说明同名文件已存在或没权限。
 10. 收尾：汇报工程路径、导出文件、DRC 结果、未解决项。`eda_close` 只关自己开的会话。
 
 ## 电路计算与 ERC 预检（jlc/）

@@ -1399,13 +1399,13 @@
     },
     {
       "name": "pcb_export",
-      "description": "导出制造数据（走扩展）：Gerber/BOM/坐标/PDF/网表/STEP 写到绝对目录（用 / 分隔），默认 gerber+bom+pickplace。目录不存在会自动建。",
+      "description": "导出制造数据（走扩展）：Gerber/BOM/坐标/PDF/网表/STEP 写到绝对目录（用 / 分隔），默认 gerber+bom+pickplace。目录不存在会自动建。硬件设计项目导出目录传 D:/Desktop/Cortexia/workspace/项目/<项目名>/，不要写 workspace/exports/。",
       "input_schema": {
         "type": "object",
         "properties": {
           "dir": {
             "type": "string",
-            "description": "绝对目录路径，如 D:/out/board"
+            "description": "绝对目录路径，如 D:/Desktop/Cortexia/workspace/项目/<项目名>/"
           },
           "baseName": {
             "type": "string",
