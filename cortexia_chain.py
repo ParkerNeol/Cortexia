@@ -48,6 +48,8 @@ from typing import Optional
 # ---------------------------------------------------------------------------
 
 from cortexia_workspace import VAULT_DIR
+from cortexia_journal import journal_write, recover as journal_recover
+from cortexia_writeguard import WriteGuard
 
 CHAIN_DIR = VAULT_DIR / ".cortexia" / "chain_graph"
 
@@ -321,6 +323,8 @@ class ChainGraph:
         self._dirty: set[str] = set()
         # 各文件加载时的 mtime，用于外部修改检测（增量导入用）
         self._file_mtime: dict[str, float] = {}
+        # 手改保护：记录每个数据文件由 Cortexia 写入时的哈希基线
+        self._guard = WriteGuard(self.data_dir)
 
         self._load()
 
@@ -329,11 +333,15 @@ class ChainGraph:
     # ═══════════════════════════════════════════════════════════════════════
 
     def _load(self):
-        """从磁盘加载全部数据。"""
+        """从磁盘加载全部数据（先补完未完成的 journal 写入）。"""
+        journal_recover(self.data_dir)
         heads_file = self.data_dir / "heads.json"
         tails_file = self.data_dir / "tails.json"
         edges_file = self.data_dir / "head_to_tail.json"
         cache_file = self.data_dir / "cache.json"
+        if not hasattr(self, "_guard"):
+            self._guard = WriteGuard(self.data_dir)
+        self._guard.ensure([heads_file, tails_file, edges_file, cache_file])
         for name, path in (("heads", heads_file), ("tails", tails_file),
                            ("edges", edges_file), ("cache", cache_file)):
             try:
@@ -407,22 +415,38 @@ class ChainGraph:
         parts = {"heads", "tails", "edges", "cache"} if force else set(self._dirty)
         if not parts:
             return
+        payloads: dict[str, str] = {}
         if "heads" in parts:
-            _atomic_write(self.data_dir / "heads.json",
-                          {k: v.to_dict() for k, v in self.heads.items()})
+            payloads["heads.json"] = json.dumps(
+                {k: v.to_dict() for k, v in self.heads.items()},
+                ensure_ascii=False, separators=(",", ":"))
         if "tails" in parts:
-            _atomic_write(self.data_dir / "tails.json",
-                          {k: v.to_dict() for k, v in self.tails.items()})
+            payloads["tails.json"] = json.dumps(
+                {k: v.to_dict() for k, v in self.tails.items()},
+                ensure_ascii=False, separators=(",", ":"))
         if "edges" in parts:
-            _atomic_write(self.data_dir / "head_to_tail.json",
-                          {k: list(v) for k, v in self.head_to_tail.items()})
+            payloads["head_to_tail.json"] = json.dumps(
+                {k: list(v) for k, v in self.head_to_tail.items()},
+                ensure_ascii=False, separators=(",", ":"))
         if "cache" in parts:
             cache = {
                 "gravity":     {f"{a}|{b}": v for (a, b), v in self.gravity.items()},
                 "pulse_lines": {f"{a}|{b}": v for (a, b), v in self.pulse_lines.items()},
                 "relevance":   {f"{a}|{b}": v for (a, b), v in self.relevance.items()},
             }
-            _atomic_write(self.data_dir / "cache.json", cache)
+            payloads["cache.json"] = json.dumps(
+                cache, ensure_ascii=False, separators=(",", ":"))
+        guard = self._guard
+        # 用户手改过的文件先备份到 .user_edits/ 再接管，改写后清掉手改标记
+        for fname in payloads:
+            path = self.data_dir / fname
+            if guard.is_user_modified(path):
+                guard.backup_user_file(path)
+        # 四个文件作为一个 journal 事务写入，中途崩溃下次 _load 会补完
+        journal_write(self.data_dir,
+                      {Path(fname): text for fname, text in payloads.items()})
+        for fname, text in payloads.items():
+            guard.record_write(self.data_dir / fname, text, user_edited=False)
         # 更新 mtime 记录，避免自己写完后 reload_if_changed 误判
         for name, fname in (("heads", "heads.json"), ("tails", "tails.json"),
                             ("edges", "head_to_tail.json"), ("cache", "cache.json")):
@@ -1754,17 +1778,6 @@ class ChainGraph:
 def _keyed(a: str, b: str) -> tuple[str, str]:
     """返回规范化的键 (a <= b)，确保对称性。"""
     return (a, b) if a <= b else (b, a)
-
-
-def _atomic_write(path: Path, data) -> None:
-    """原子写 JSON：先写临时文件再替换，避免中途崩溃留下半截文件。
-
-    用紧凑格式（无缩进），1500+ 链尾时文件体积和写入时间都显著更小。
-    """
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-    tmp.replace(path)
 
 
 def format_recall_result(result: dict, verbose: bool = False) -> str:

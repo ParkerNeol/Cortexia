@@ -127,6 +127,13 @@ try:
 except ImportError:
     _meter = None
 
+from cortexia_journal import (
+    atomic_write_text,
+    journal_write,
+    recover as journal_recover,
+)
+from cortexia_writeguard import WriteGuard
+
 
 def _set_stage(stage: str) -> None:
     """标记当前提取阶段，LLM 计量行会带上它。"""
@@ -388,7 +395,7 @@ def _fact_similarity(a: str, b: str) -> float:
 
 _FACT_LINE_RE = re.compile(
     r"^- (.+?)（(mem_\w+)，(\d{4}-\d{2}-\d{2})，(stated|inferred)"
-    r"(?:，(turn|task|long))?(?:，到期 (\d{4}-\d{2}-\d{2}))?(，pinned)?）\s*$"
+    r"(?:，(turn|task|long))?(?:，到期 (\d{4}-\d{2}-\d{2}))?(?:，(candidate))?(，pinned)?）\s*$"
 )
 
 # 不记清单的兜底：提示词拦不住的凭据形态，落盘前再扫一遍
@@ -419,7 +426,8 @@ def _read_facts(path: Path) -> list[dict]:
                     "confidence": m.group(4),
                     "lifecycle": m.group(5) or DEFAULT_LIFECYCLE,
                     "expires": m.group(6) or "",
-                    "pinned": bool(m.group(7)),
+                    "candidate": bool(m.group(7)),
+                    "pinned": bool(m.group(8)),
                 })
     except Exception:
         return []
@@ -427,7 +435,10 @@ def _read_facts(path: Path) -> list[dict]:
 
 
 def _format_fact_line(fact: dict, fid: str, today: str) -> str:
-    """一条事实的落盘格式。lifecycle 为 long 且无到期时不写，保持旧格式可读。"""
+    """一条事实的落盘格式。lifecycle 为 long 且无到期时不写，保持旧格式可读。
+
+    candidate 条目带 candidate 标记：落盘但不进召回，等二次出现或用户确认。
+    """
     lc = fact.get("lifecycle") or DEFAULT_LIFECYCLE
     parts = [fid, today, fact["confidence"]]
     if lc != DEFAULT_LIFECYCLE:
@@ -435,6 +446,8 @@ def _format_fact_line(fact: dict, fid: str, today: str) -> str:
     line = f"- {fact['text']}（{'，'.join(parts)}"
     if fact.get("expires"):
         line += f"，到期 {fact['expires']}"
+    if fact.get("candidate"):
+        line += "，candidate"
     if fact.get("pinned"):
         line += "，pinned"
     return line + "）"
@@ -463,6 +476,93 @@ def _next_fact_id(path: Path, date: str = "") -> str:
 def _history_path(topic: str) -> Path:
     p = _facts_path(topic)
     return FACTS_DIR / "history" / p.relative_to(FACTS_DIR)
+
+
+def _facts_guard() -> WriteGuard:
+    """按当前 FACTS_DIR 取写入守卫（测试会重设 FACTS_DIR，不能模块级缓存）。
+
+    首次运行时把现有事实文件登记为基线，避免历史文件被误判成手改；
+    顺带补完上次中断留下的 journal。
+    """
+    base = Path(FACTS_DIR)
+    try:
+        journal_recover(base)
+    except Exception:
+        pass
+    guard = WriteGuard(base)
+    if not guard.state_path.exists():
+        seeds: list[Path] = []
+        if base.exists():
+            seeds = [p for p in base.rglob("*.md") if "history" not in p.parts]
+        cp = base / COMMITMENTS_FILE
+        if cp.exists():
+            seeds.append(cp)
+        guard.ensure(seeds)
+    return guard
+
+
+def _confirm_fact_line(path: Path, fid: str, guard: WriteGuard | None = None) -> bool:
+    """去掉指定事实行的 candidate 标记（转正）。文件不存在或没这行返回 False。"""
+    if not path.exists():
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except Exception:
+        return False
+    changed = False
+    for i, ln in enumerate(lines):
+        if fid in ln and "，candidate" in ln:
+            lines[i] = ln.replace("，candidate", "", 1)
+            changed = True
+            break
+    if not changed:
+        return False
+    new_text = "\n".join(lines) + "\n"
+    atomic_write_text(path, new_text)
+    (guard or _facts_guard()).record_write(path, new_text)
+    return True
+
+
+def list_candidates() -> list[dict]:
+    """列出所有候选事实（未转正，不参与召回）。"""
+    if not Path(FACTS_DIR).exists():
+        return []
+    out: list[dict] = []
+    for path in Path(FACTS_DIR).rglob("*.md"):
+        if "history" in path.parts or _is_essay_path(path):
+            continue
+        topic = path.relative_to(FACTS_DIR).with_suffix("").as_posix()
+        for f in _read_facts(path):
+            if f.get("candidate"):
+                out.append({**f, "topic": topic, "path": path})
+    out.sort(key=lambda f: (f.get("date", ""), f.get("id", "")))
+    return out
+
+
+def confirm_candidates(fids: list[str] | None = None) -> dict:
+    """用户确认候选事实转正。fids 为 None 表示全部确认。
+
+    返回 {"confirmed": n, "missing": [未找到的 id]}。
+    """
+    guard = _facts_guard()
+    cands = list_candidates()
+    if fids is None:
+        targets = [c["id"] for c in cands]
+    else:
+        targets = [fid for fid in fids if fid]
+    by_id = {c["id"]: c for c in cands}
+    done = 0
+    missing: list[str] = []
+    for fid in targets:
+        c = by_id.get(fid)
+        if not c:
+            missing.append(fid)
+            continue
+        if _confirm_fact_line(c["path"], fid, guard):
+            done += 1
+        else:
+            missing.append(fid)
+    return {"confirmed": done, "missing": missing}
 
 
 FACT_CHUNK_CHARS = 8000   # 单次抽取的会话窗口；长会话按 user 边界切块逐块抽
@@ -601,12 +701,18 @@ def write_facts(facts: list[dict], source_ref: str = "chat",
     fact_date: 事实的日期（YYYY-MM-DD）。导入的历史对话用它标原始日期，
     不传则用当天。时间轴视图靠这个日期聚合。
 
-    返回 {"written": n, "merged": n, "superseded": n, "dropped_turn": n, "failed": n}。
+    candidate 态：agent 新抽出的不确定事实（confidence=inferred，或显式
+    candidate=True）先标候选，不参与召回；同主题再次出现（相似度达阈值）
+    或用户确认后转正。stated 事实直接生效。
+
+    返回 {"written", "merged", "promoted", "superseded", "dropped_turn", "failed"}。
     turn 层不落盘——那是中间过程，会话结束即丢。
     """
-    stats = {"written": 0, "merged": 0, "superseded": 0, "dropped_turn": 0, "failed": 0}
+    stats = {"written": 0, "merged": 0, "promoted": 0, "superseded": 0,
+             "dropped_turn": 0, "failed": 0}
     today = fact_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", fact_date or "") \
         else datetime.now().strftime("%Y-%m-%d")
+    guard = _facts_guard()
     for fact in facts:
         try:
             if _looks_like_secret(fact.get("text", "")):
@@ -614,52 +720,84 @@ def write_facts(facts: list[dict], source_ref: str = "chat",
             if fact.get("lifecycle") == "turn":
                 stats["dropped_turn"] += 1
                 continue
+            if not str(fact.get("topic") or "").strip():
+                continue
             path = _facts_path(fact["topic"])
             _ensure_dir(path.parent)
             existing = _read_facts(path)
 
-            # 去重：同主题内相似度超阈值，只更新日期不新增
+            # 去重：同主题内相似度超阈值，不新增。
+            # 已有条目是候选 → 同一事实二次出现，转为正式。
             dup = next((e for e in existing
                         if _fact_similarity(e["text"], fact["text"]) >= FACT_DEDUP_THRESHOLD), None)
             if dup:
-                stats["merged"] += 1
+                if dup.get("candidate") and not guard.is_user_modified(path) \
+                        and _confirm_fact_line(path, dup["id"], guard):
+                    stats["promoted"] += 1
+                else:
+                    stats["merged"] += 1
                 continue
 
+            # candidate 判定：显式 candidate 优先；否则 inferred 先当候选，
+            # stated 直接生效。pinned 一律直接生效。
+            is_candidate = fact.get("candidate")
+            if is_candidate is None:
+                is_candidate = fact.get("confidence") != "stated"
+            if fact.get("pinned"):
+                is_candidate = False
+            is_candidate = bool(is_candidate)
+
             # 冲突：新事实与旧事实相似度落在 [0.5, 阈值)，视为改口。
-            # 这里不做语义判断（代价高），只把"同主题 + 中等相似"的旧条移入 history，
-            # 由用户或后续维护确认；宁可多留一条 history，也别让两条矛盾的都留在正文。
+            # 候选事实不取代正式事实——不确定的新说法不该顶掉已确认的旧说法。
             superseded = []
-            for e in existing:
-                sim = _fact_similarity(e["text"], fact["text"])
-                if 0.5 <= sim < FACT_DEDUP_THRESHOLD:
-                    superseded.append(e)
+            if not is_candidate:
+                for e in existing:
+                    if e.get("candidate"):
+                        continue
+                    sim = _fact_similarity(e["text"], fact["text"])
+                    if 0.5 <= sim < FACT_DEDUP_THRESHOLD:
+                        superseded.append(e)
 
             fid = _next_fact_id(path, today)
-            line = _format_fact_line(fact, fid, today)
+            line_fact = dict(fact)
+            line_fact["candidate"] = is_candidate
+            line = _format_fact_line(line_fact, fid, today)
             lines = []
             if path.exists():
                 lines = path.read_text(encoding="utf-8").splitlines()
             if not lines:
                 lines = [f"# {fact['topic']}", ""]
             lines.append(line)
-            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            user_edited = guard.is_user_modified(path)
+            if user_edited:
+                # 用户手改过的文件只追加，不删用户的行，也不把旧条移入 history
+                superseded = []
+            elif superseded:
+                lines = [ln for ln in lines
+                         if not any(e["id"] in ln for e in superseded)]
+            new_text = "\n".join(lines) + "\n"
+
+            changes: dict[Path, str] = {path: new_text}
+            if superseded:
+                hpath = _history_path(fact["topic"])
+                _ensure_dir(hpath.parent)
+                hlines = hpath.read_text(encoding="utf-8").splitlines() \
+                    if hpath.exists() else [f"# {fact['topic']}（历史）", ""]
+                for e in superseded:
+                    hlines.append(f"- {e['text']}（{e['id']}，{e['date']}，{e['confidence']}）"
+                                  f" → 被 {fid} 取代（{today}）")
+                changes[hpath] = "\n".join(hlines) + "\n"
+            # 正文和历史作为一个 journal 事务写，中途崩溃下次访问补完
+            journal_write(FACTS_DIR, changes)
 
             # 回读校验：新行必须在文件里
             if line not in path.read_text(encoding="utf-8"):
                 stats["failed"] += 1
                 continue
-
+            # 已手改的文件保持 user_edited 标记，后续自动整理仍跳过它
+            guard.record_write(path, new_text, user_edited=True if user_edited else None)
             if superseded:
-                hpath = _history_path(fact["topic"])
-                _ensure_dir(hpath.parent)
-                hlines = hpath.read_text(encoding="utf-8").splitlines() if hpath.exists() else [f"# {fact['topic']}（历史）", ""]
-                for e in superseded:
-                    hlines.append(f"- {e['text']}（{e['id']}，{e['date']}，{e['confidence']}）"
-                                  f" → 被 {fid} 取代（{today}）")
-                    stats["superseded"] += 1
-                hpath.write_text("\n".join(hlines) + "\n", encoding="utf-8")
-                keep = [ln for ln in lines if not any(e["id"] in ln for e in superseded)]
-                path.write_text("\n".join(keep) + "\n", encoding="utf-8")
+                stats["superseded"] += len(superseded)
 
             stats["written"] += 1
         except Exception as e:
@@ -677,14 +815,19 @@ FACT_INDEX_VERSION = 1
 
 def _fact_topic_text(path: Path) -> str:
     rel = path.relative_to(FACTS_DIR).with_suffix("").as_posix()
-    facts = _read_facts(path)[:8]
+    facts = [f for f in _read_facts(path) if not f.get("candidate")][:8]
     body = "\n".join(f["text"] for f in facts)
     return f"{rel}\n{body}"
 
 
+def _fact_index_path() -> Path:
+    """索引文件按当前 FACTS_DIR 动态取（测试会重设 FACTS_DIR）。"""
+    return Path(FACTS_DIR) / ".fact_hub_index.json"
+
+
 def _load_fact_index() -> dict:
     try:
-        data = json.loads(FACT_HUB_INDEX_PATH.read_text(encoding="utf-8"))
+        data = json.loads(_fact_index_path().read_text(encoding="utf-8"))
     except Exception:
         return {}
     if not isinstance(data, dict) or data.get("version") != FACT_INDEX_VERSION:
@@ -695,10 +838,9 @@ def _load_fact_index() -> dict:
 
 def _save_fact_index(topics: dict) -> None:
     try:
-        _ensure_dir(FACT_HUB_INDEX_PATH.parent)
-        FACT_HUB_INDEX_PATH.write_text(json.dumps(
+        atomic_write_text(_fact_index_path(), json.dumps(
             {"version": FACT_INDEX_VERSION, "topics": topics},
-            ensure_ascii=False, indent=2), encoding="utf-8")
+            ensure_ascii=False, indent=2))
     except Exception:
         pass
 
@@ -811,7 +953,8 @@ def build_facts_block(vault_dir: Path, message: str, max_facts: int = 8) -> str:
                 continue
             hits = sum(
                 1 for f in _read_facts(p)
-                if any(len(t) >= 2 and t in f["text"].lower() for t in tokens)
+                if not f.get("candidate")
+                and any(len(t) >= 2 and t in f["text"].lower() for t in tokens)
             )
             if hits:
                 scored.append((hits, p))
@@ -826,7 +969,8 @@ def build_facts_block(vault_dir: Path, message: str, max_facts: int = 8) -> str:
     lines = []
     used = 0
     for p in picked:
-        facts = [f for f in _read_facts(p) if not f.get("pinned")]
+        facts = [f for f in _read_facts(p)
+                 if not f.get("pinned") and not f.get("candidate")]
         if not facts:
             continue
         header = f"【{p.relative_to(FACTS_DIR).with_suffix('').as_posix()}】"
@@ -896,7 +1040,7 @@ def build_l0_block(vault_dir: Path) -> str:
             if "history" in p.parts or _is_essay_path(p):
                 continue
             for f in _read_facts(p):
-                if f.get("pinned"):
+                if f.get("pinned") and not f.get("candidate"):
                     pinned.append(f)
     pinned.sort(key=lambda f: f["date"], reverse=True)
 
@@ -939,7 +1083,13 @@ def load_commitments() -> list[dict]:
 def _save_commitments(items: list[dict]) -> None:
     p = _commitments_path()
     _ensure_dir(p.parent)
-    p.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+    text = json.dumps(items, ensure_ascii=False, indent=2)
+    guard = _facts_guard()
+    if guard.is_user_modified(p):
+        # 用户手改过的承诺文件先备份再接管，避免直接覆盖用户的修改
+        guard.backup_user_file(p)
+    atomic_write_text(p, text)
+    guard.record_write(p, text, user_edited=False)
 
 
 def _next_commitment_id(items: list[dict]) -> str:
@@ -1067,13 +1217,19 @@ def _summarize_facts(facts: list[dict], tier: str = "fast") -> str:
 
 
 def daily_maintenance(now: str | None = None) -> dict:
-    """跑一次维护，返回统计。幂等。"""
+    """跑一次维护，返回统计。幂等。
+
+    用户手改过的文件只计数不整篇改写（压缩/删除会丢用户的修改）。
+    所有写入走原子写并登记哈希。
+    """
     now = now or datetime.now().isoformat(timespec="seconds")
     today = now[:10]
-    stats = {"compressed": 0, "dropped_task": 0, "overdue": 0, "kept_long": 0}
+    stats = {"compressed": 0, "dropped_task": 0, "overdue": 0, "kept_long": 0,
+             "skipped_user_edited": 0}
 
     if not FACTS_DIR.exists():
         return stats
+    guard = _facts_guard()
 
     for path in FACTS_DIR.rglob("*.md"):
         if "history" in path.parts or _is_essay_path(path):
@@ -1085,13 +1241,22 @@ def daily_maintenance(now: str | None = None) -> dict:
         facts = _read_facts(path)
         if not facts:
             continue
+        if guard.is_user_modified(path):
+            stats["skipped_user_edited"] += 1
+            stats["kept_long"] += sum(1 for f in facts if f["lifecycle"] == "long")
+            continue
+
+        def _commit(new_lines: list[str]) -> None:
+            text = "\n".join(new_lines) + "\n"
+            atomic_write_text(path, text)
+            guard.record_write(path, text)
 
         # 1. 超期 task 条目删除（不进 history——那是任务约定，不是被推翻的事实）
         expired = {f["id"] for f in facts
                    if f["lifecycle"] == "task" and f["expires"] and f["expires"] < today}
         if expired:
             kept = [ln for ln in lines if not any(fid in ln for fid in expired)]
-            path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            _commit(kept)
             stats["dropped_task"] += len(expired)
 
         # 2. 同主题近义条目合并：相似度 >= 0.9 的成簇，保留最早一条，其余删掉。
@@ -1112,7 +1277,7 @@ def daily_maintenance(now: str | None = None) -> dict:
         if merged_ids:
             new_lines = [ln for ln in path.read_text(encoding="utf-8").splitlines()
                          if not any(fid in ln for fid in merged_ids)]
-            path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            _commit(new_lines)
 
         # 3. 条数上限：同主题 long 条目超过 FACT_TOPIC_CAP 时，把最旧的几条合并成一条摘要。
         # 这是"压缩"的真正兜底——相似度抓不到的近义条目，靠条数上限逼出来。
@@ -1136,7 +1301,7 @@ def daily_maintenance(now: str | None = None) -> dict:
                 new_lines.insert(2, summary_line)
             else:
                 new_lines.insert(0, summary_line)
-            path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            _commit(new_lines)
             stats["compressed"] += len(overflow)
             alive = [f for f in alive if f["id"] not in drop_ids]
             alive.append({"id": summary_id, "text": summary_text, "lifecycle": "long"})
@@ -2817,8 +2982,9 @@ def cmd_memory_facts(args, vault_dir: Path) -> None:
     if facts:
         stats = write_facts(facts, source_ref=f"chat:{args.session_id or 'current'}",
                             fact_date=fact_date)
-        print(f"  [facts] 新增 {stats['written']}，去重合并 {stats['merged']}，"
-              f"取代 {stats['superseded']}，丢弃 turn {stats['dropped_turn']}，失败 {stats['failed']}"
+        print(f"  [facts] 新增 {stats['written']}，候选转正 {stats.get('promoted', 0)}，"
+              f"合并 {stats['merged']}，取代 {stats['superseded']}，"
+              f"丢弃 turn {stats['dropped_turn']}，失败 {stats['failed']}"
               f"{f'（日期 {fact_date}）' if fact_date else ''}")
         for f in facts:
             if f.get("lifecycle") == "turn":
@@ -2833,6 +2999,34 @@ def cmd_memory_facts(args, vault_dir: Path) -> None:
         print(f"  [commitments] 新增 {cstats['added']}，合并 {cstats['merged']}，失败 {cstats['failed']}")
         for c in commits:
             print(f"    - {c['text']}  (due {c.get('due') or '未定'})")
+
+
+def cmd_memory_candidates(args, vault_dir: Path) -> None:
+    """列出候选事实；--confirm ID 或 --all 转正。"""
+    global FACTS_DIR
+    FACTS_DIR = vault_dir / "memory"
+
+    if getattr(args, "all", False):
+        res = confirm_candidates(None)
+        print(f"  [candidates] 已转正 {res['confirmed']} 条")
+        return
+    confirm_ids = getattr(args, "confirm", None)
+    if confirm_ids:
+        ids = [x.strip() for x in str(confirm_ids).split(",") if x.strip()]
+        res = confirm_candidates(ids)
+        msg = f"  [candidates] 已转正 {res['confirmed']} 条"
+        if res["missing"]:
+            msg += f"，未找到: {', '.join(res['missing'])}"
+        print(msg)
+        return
+
+    cands = list_candidates()
+    if not cands:
+        print("  没有候选事实")
+        return
+    for c in cands:
+        print(f"  [candidate] {c['id']}  [{c['topic']}] {c['text']}"
+              f"  ({c.get('confidence')}, {c.get('date')})")
 
 
 def cmd_memory_maintain(args, vault_dir: Path) -> None:

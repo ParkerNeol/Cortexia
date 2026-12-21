@@ -59,6 +59,8 @@ def search_facts(query: str, limit: int) -> list[dict]:
         topic = path.relative_to(root).with_suffix("").as_posix()
         topic_l = topic.lower()
         for fact in _read_facts(path):
+            if fact.get("candidate"):
+                continue
             text = fact["text"]
             low = text.lower()
             hits = sum(1 for t in toks if t in low)

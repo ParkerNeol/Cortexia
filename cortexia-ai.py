@@ -61,9 +61,11 @@ from cortexia_session_extract import (
     cmd_session_list,
     cmd_session_auto,
     cmd_memory_facts,
+    cmd_memory_candidates,
     cmd_memory_maintain,
     cmd_memory_commitments,
 )
+from cortexia_session_discover import cmd_session_discover
 from cortexia_project_scaffold import cmd_scaffold
 import cortexia_llm_meter as _meter
 from cortexia_llm_content import (
@@ -7583,8 +7585,11 @@ def cmd_claude_status(args, vault_dir: Path) -> None:
         from cortexia_session_extract import FACTS_DIR, _read_facts
         if FACTS_DIR.exists():
             files = [p for p in FACTS_DIR.rglob("*.md") if "history" not in p.parts]
-            n = sum(len(_read_facts(p)) for p in files)
-            print(f"  事实:      {n} 条, {len(files)} 个主题")
+            all_facts = [f for p in files for f in _read_facts(p)]
+            n = sum(1 for f in all_facts if not f.get("candidate"))
+            cand = sum(1 for f in all_facts if f.get("candidate"))
+            extra = f"，候选 {cand} 条" if cand else ""
+            print(f"  事实:      {n} 条, {len(files)} 个主题{extra}")
     except Exception:
         pass
 
@@ -8579,6 +8584,15 @@ def main() -> None:
     mf.add_argument("--tier", default="fast", help="LLM 层级 (fast/capable)")
     mf.set_defaults(func=cmd_memory_facts)
 
+    # memory-candidates — 列出 / 确认候选事实
+    mcd = subparsers.add_parser(
+        "memory-candidates",
+        help="列出候选事实（不参与召回）；--confirm ID 或 --all 转正",
+    )
+    mcd.add_argument("--confirm", default=None, help="要转正的候选 ID（逗号分隔）")
+    mcd.add_argument("--all", action="store_true", help="确认全部候选")
+    mcd.set_defaults(func=cmd_memory_candidates)
+
     # memory-maintain — 每日维护：压缩、清理超期 task、统计 overdue
     mm = subparsers.add_parser(
         "memory-maintain",
@@ -8618,6 +8632,28 @@ def main() -> None:
     si.add_argument("--keep", action="store_true",
                     help="提取后保留原始日志（默认删除）")
     si.set_defaults(func=cmd_session_import)
+
+    # session-discover — 自动扫描本机 agent 会话（Claude Code / CodeBuddy / Codex）
+    sdisc = subparsers.add_parser(
+        "session-discover",
+        help="扫描本机 agent 会话文件，自动收进待处理队列并记录 token/cache 用量",
+    )
+    sdisc.add_argument("--dry-run", action="store_true",
+                       help="只列出可导入的会话，不写待处理日志/状态/用量")
+    sdisc.add_argument("--no-spawn", action="store_true",
+                       help="只导入待处理日志，不后台启动 session-auto 提取")
+    sdisc.add_argument("--tier", default=None, help="提取用模型层级 (fast/capable)")
+    sdisc.add_argument("--days", type=int, default=None,
+                       help="回看天数（按文件最后修改时间，默认取配置 3 天）")
+    sdisc.add_argument("--all", action="store_true",
+                       help="忽略回看天数限制，扫描全部历史会话")
+    sdisc.add_argument("--idle-minutes", type=int, default=None,
+                       help="文件安静多久才算会话已结束（默认取配置 10 分钟）")
+    sdisc.add_argument("--agent", action="append", default=None,
+                       help="只扫描指定 agent（claude-code/codebuddy/workbuddy/codex，可重复）")
+    sdisc.add_argument("--home", default=None,
+                       help="覆盖用户主目录（调试用）")
+    sdisc.set_defaults(func=cmd_session_discover)
 
     # ------------------------------------------------------------------
     # authorize / permission / claw — 脑-手闭环命令 (Phase 3)

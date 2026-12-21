@@ -151,6 +151,23 @@ python cortexia-ai.py session-import 第三方会话记录/ --extract
 
 也可以把文件放到 `第三方会话记录/` 目录，在桌面端「历史」页点「导入并提取」。
 
+### 自动发现本机 agent 会话
+
+`session-discover` 会扫描本机各 agent 的会话记录，自动收进待处理队列并后台做三层提取：
+
+- Claude Code：`~/.claude/projects/<项目>/<会话>.jsonl`
+- CodeBuddy / WorkBuddy：`~/.codebuddy/projects/`、`~/.workbuddy/projects/`
+- Codex：`~/.codex/sessions/**/*.jsonl`
+
+去重靠 `.cortexia/session_discovery.json` 里记录的文件大小/修改时间，只处理安静下来的会话（默认 10 分钟内有写入的跳过），同一文件变化后按修订版重新导入。同时从会话文件里解析真实的 token / cache 字段（含 `cache_read_tokens`、`cache_creation_tokens`）写入 `.cortexia/llm_usage.jsonl`。
+
+主动守护进程会每 30 分钟自动跑一次；也可以手动执行：
+
+```bash
+python cortexia-ai.py session-discover --dry-run   # 先看会导入哪些
+python cortexia-ai.py session-discover --days 7
+```
+
 ---
 
 ## 配置说明
