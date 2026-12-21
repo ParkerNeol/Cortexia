@@ -267,6 +267,59 @@ def test_operation_backend_accepts_content_parts():
     assert captured["user"][1]["type"] == "image_url", captured
 
 
+def test_tool_image_triggers_vision_recognize():
+    """工具返回 image_paths 时要真的调用 vision.recognize（流式可见），结果回给主模型。"""
+    cx = _main()
+    import cortexia_llm_ops as ops
+
+    root = Path(tempfile.mkdtemp())
+    img = _image(root)
+    seen = {"ops": 0, "prompts": []}
+
+    def fake_llm(cfg_, system_prompt, messages, tools, requires_vision=False, **kwargs):
+        return "已看图。", [], ""
+
+    queue = [
+        ("", [{"id": "t1", "name": "pcb_visualize", "input": {}}], ""),
+        ("看完了", [], ""),
+    ]
+
+    def fake_tools(cfg_, system_prompt, messages, tools, requires_vision=False, **kwargs):
+        seen["prompts"].append(messages)
+        return queue.pop(0)
+
+    def fake_execute(name, tool_input):
+        return {"ok": True, "image_paths": [str(img)], "problems": []}
+
+    orig_tools = cx.call_llm_with_tools
+    orig_enabled = ops.enabled
+    orig_cfg = ops.operation_configured
+    orig_call = ops.call_operation
+    cx.call_llm_with_tools = fake_tools
+    ops.enabled = lambda: True
+    ops.operation_configured = lambda key, cfg=None: key == "vision.recognize"
+    ops.call_operation = lambda key, system, user, requires_vision=False: (
+        seen.__setitem__("ops", seen["ops"] + 1) or "识别到 PCB 标注：C2 与 J2 重叠")
+
+    try:
+        text, trace = cx.run_tool_loop(
+            {}, "system", "看一下板图", [{"name": "pcb_visualize"}],
+            fake_execute, max_steps=5,
+        )
+    finally:
+        cx.call_llm_with_tools = orig_tools
+        ops.enabled = orig_enabled
+        ops.operation_configured = orig_cfg
+        ops.call_operation = orig_call
+
+    assert seen["ops"] == 1, seen
+    assert len(seen["prompts"]) >= 2
+    last_msgs = seen["prompts"][1]
+    injected = [m for m in last_msgs if m.get("role") == "user" and "图片识别结果" in str(m.get("content"))]
+    assert injected, last_msgs
+    assert "C2 与 J2 重叠" in str(injected[0]["content"])
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")

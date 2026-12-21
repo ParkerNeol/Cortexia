@@ -1,6 +1,6 @@
 {
   "name": "eda",
-  "version": "0.6.0",
+  "version": "0.6.2",
   "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件、导出 BOM/Gerber/坐标文件",
   "entry": "tools.py",
   "enabled": true,
@@ -342,7 +342,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布信号线：自动扩到 4 层、内层铺 GND/VCC 平面、栅格 A* 布线、45 度拐角、电源焊盘加过孔接平面。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布信号线：自动扩到 4 层、内层铺 GND 平面 + 自动选出的主电源平面（3V3/VDD 等，按板上网络选）、栅格 A* 布线、45 度拐角、电源/地 SMD 焊盘自动打短线+过孔接平面、表层 GND 铺铜（铺铜外沿严格贴板框线，不再内缩留边）并加缝合过孔（过孔避让丝印和焊盘、落在同网铺铜内），结束时把丝印/属性文字方向统一到 0°/90°。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -383,17 +383,13 @@
     },
     {
       "name": "pcb_audit",
-      "description": "按 workspace/notes/PCB-Layout设计规范-提炼.md 的量化条目审计当前 PCB：晶振贴 MCU、去耦贴 VDD、CC 电阻贴 USB-C、复位件贴 NRST、电源线宽、铺地平面、缝合过孔、45 度走线、晶振禁布区、连接器靠边，以及 routing_complete（未布通的网）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值，只读。",
+      "description": "按基本规则审计当前 PCB：丝印不出板框、丝印不压焊盘、丝印之间不重叠（文字/位号之间，不同器件的外框轮廓之间也会查）、过孔不压焊盘、过孔不打在丝印上、电感/磁珠下方禁布区（不铺铜、不走线、不过孔）、铺铜外沿严格贴板框线、同网过孔落在铺铜铜区内、文字方向统一（仅 0°/90°）、routing_complete（未布通的网）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值；失败项带 items：丝印/焊盘的图元 id、锚点 x/y、rotation、bbox，方便用 pcb_move_text 挪位号字或 pcb_normalize_text 统一方向。只读。",
       "input_schema": {
         "type": "object",
         "properties": {
           "session_id": {
             "type": "string",
             "description": "PCB 所在的会话 ID"
-          },
-          "max_distance": {
-            "type": "number",
-            "description": "器件贴近类规则的距离上限 mil，默认 350"
           }
         },
         "required": [
@@ -403,8 +399,25 @@
       "risk": "readonly"
     },
     {
+      "name": "pcb_clear_routing",
+      "description": "只清走线和过孔（保留器件、板框、铺铜），不布线。重新布局或重布之前清空旧走线用这个；不要再翻 eda 文档手拼 clearRouting。要求 PCB 已在目标会话中打开。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
       "name": "pcb_move",
-      "description": "按位号移动/旋转 PCB 器件（一次可挪多个），内部用 pcb_PrimitiveComponent.modify 并回读确认，最后保存。挪完位置要重新 pcb_route，旧走线不会跟着动。",
+      "description": "按位号移动/旋转 PCB 器件（一次可挪多个），内部用 pcb_PrimitiveComponent.modify 并回读确认，最后保存。只挪器件本体，位号字（Designator 属性）留在原地不会跟着走，位号压焊盘/出板框要用 pcb_move_text 另挪。挪完位置要重新 pcb_route，旧走线不会跟着动。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -449,8 +462,84 @@
       "risk": "high"
     },
     {
+      "name": "pcb_move_text",
+      "description": "移动/旋转 PCB 丝印文字和位号字（Designator 等属性文字，一次可挪多个），内部用 pcb_PrimitiveAttribute.modify / pcb_PrimitiveString.modify 并 get() 回读、重取 bbox，最后保存。丝印压焊盘（如 attr:C1×F1.2）、位号出板框、丝印重叠时用它把位号字挪开；器件挪了位号字不会自动跟。锚点 (x,y) 是文字框一角：rot 0 框=[x,x+字号]×[y,y+字号]，rot 90 框=[x-字号,x]×[y,y+字号]（字号一般 45 mil）。不知道锚点就给 cx/cy（想让文字框中心到的位置），或直接给 rotation 改朝向。坐标从 pcb_layout 的 texts 或 pcb_audit 失败项 items 里取。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "items": {
+            "type": "array",
+            "description": "要挪的文字，每项给 designator（按位号找它的 Designator 字，如 C1）、id（文字图元 id）或 text（按文字内容找，重名时改用 id）之一，再给 x/y 或 cx/cy 或 rotation",
+            "items": {
+              "type": "object",
+              "properties": {
+                "designator": {
+                  "type": "string",
+                  "description": "位号，挪该器件的 Designator 属性字"
+                },
+                "id": {
+                  "type": "string",
+                  "description": "文字图元 id（pcb_layout texts[].id / pcb_audit items 里的 id）"
+                },
+                "text": {
+                  "type": "string",
+                  "description": "按文字内容匹配（重名时改用 id）"
+                },
+                "x": {
+                  "type": "number",
+                  "description": "新锚点 X mil（文字框一角，见描述）"
+                },
+                "y": {
+                  "type": "number",
+                  "description": "新锚点 Y mil（文字框一角，见描述）"
+                },
+                "cx": {
+                  "type": "number",
+                  "description": "想让文字框中心到的 X mil（按当前外框中心换算锚点，与 x 互斥优先 x）"
+                },
+                "cy": {
+                  "type": "number",
+                  "description": "想让文字框中心到的 Y mil"
+                },
+                "rotation": {
+                  "type": "number",
+                  "description": "新旋转角（可选，0 或 90 等）"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "session_id",
+          "items"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_normalize_text",
+      "description": "把当前 PCB 的丝印文字和位号/属性文字旋转角统一到 0°（横）和 90°（竖）两个标准方向：180°→0°、270°→90°，旋转后按文字框中心回挪锚点保持位置，最后保存。改完会返回每条实际改动的 from/to/bbox。pcb_route 结束时也会自动执行一次；单独改正旧板时用它。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
       "name": "pcb_layout",
-      "description": "列出板框与所有 PCB 器件的位置和占位（位号、x/y、旋转、外框 minX/minY/maxX/maxY、宽高，单位 mil）。挪器件前用它拿坐标，不要自己读 pad 属性。只读。",
+      "description": "列出板框与所有 PCB 器件的位置和占位（位号、x/y、旋转、外框 minX/minY/maxX/maxY、宽高、焊盘坐标与 bbox，单位 mil），以及 texts：丝印文字/位号字（id、kind=attr|text、text、key、锚点 x/y、rotation、bbox、parent）。挪器件/位号字前用它拿坐标，不要自己读 pad 属性。只读。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -496,7 +585,7 @@
     },
     {
       "name": "pcb_ca_place",
-      "description": "元胞自动机整体重排：固定器件（U1/X1/连接器/晶振电容/CC 电阻）当锚点，其余器件/器件组先在 stride 栅格上全局选址，再按邻域松弛。硬约束（板框/晶振禁区/外框重叠/锚点半径）违反直接丢弃候选，目标函数对齐 audit_board 的几何规则。返回重排前后几何审计对比，apply=false 只给方案。",
+      "description": "PCB 候选布局：基于信号网连线代价优化器件位置；可传 groups（从原理图功能分区整理）和 relations（分区间软相对关系），同区靠近/区间方向只影响评分、不设硬距离。默认不改板（apply=false）；先看 planned、score 与冲突再决定是否 apply=true。fixed 只用于用户明确要求不动的器件；不再默认核心居中、连接器贴边或去耦距离约束。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -504,21 +593,82 @@
             "type": "string",
             "description": "PCB 所在的会话 ID"
           },
+          "groups": {
+            "type": "array",
+            "description": "可选功能分区，每项 name + members（原理图位号数组）；同区靠近是软目标",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "members": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "name",
+                "members"
+              ]
+            }
+          },
+          "relations": {
+            "type": "array",
+            "description": "可选分区相对关系，软目标：near / left_of / right_of / above / below",
+            "items": {
+              "type": "object",
+              "properties": {
+                "a": {
+                  "type": "string",
+                  "description": "分区名"
+                },
+                "b": {
+                  "type": "string",
+                  "description": "分区名"
+                },
+                "relation": {
+                  "type": "string",
+                  "enum": [
+                    "near",
+                    "left_of",
+                    "right_of",
+                    "above",
+                    "below"
+                  ]
+                }
+              },
+              "required": [
+                "a",
+                "b",
+                "relation"
+              ]
+            }
+          },
+          "fixed": {
+            "type": "array",
+            "description": "可选：用户明确要求不移动的位号；不填则所有器件都可移动",
+            "items": {
+              "type": "string"
+            }
+          },
           "grid_step": {
             "type": "number",
-            "description": "松弛元胞边长 mil，默认 25"
+            "description": "局部松弛步长 mil，默认 25"
           },
           "iterations": {
             "type": "number",
-            "description": "最大松弛轮数，默认 12"
+            "description": "局部松弛轮数，默认 12"
           },
           "stride": {
             "type": "number",
-            "description": "全局选址步长 mil，默认 100"
+            "description": "全局搜索步长 mil，默认 100"
           },
           "apply": {
             "type": "boolean",
-            "description": "true 直接挪并保存；false 只给方案不动板，默认 true"
+            "description": "true 才写入并保存；false 只返回候选方案，默认 false"
           }
         },
         "required": [
@@ -1201,28 +1351,22 @@
     },
     {
       "name": "pcb_check_drc",
-      "description": "跑 PCB 详细 DRC（走扩展）：返回展平后的违规条目（规则名、说明、涉及对象），无违规 passed=true。布线后必须跑这个。",
+      "description": "跑 PCB 详细 DRC：返回 {passed, count, items:[{rule, type, group, object, net, layer, message, pos_mil}]}，message 已把对象类型/编号/网络填好（如 Board Outline : e6 to SMD Pad (GND): C2_2 distance is 0mil / SMD Pad (GND): C2_2 is disconnected from other objects of the same network），无违规 passed=true。布线后必须跑这个。",
       "input_schema": {
         "type": "object",
         "properties": {
           "limit": {
             "type": "integer",
-            "description": "最多返回条目，默认 100"
-          },
-          "pcbName": {
-            "type": "string",
-            "description": "PCB 名，缺省工程里的第一个 PCB"
+            "description": "最多返回条目，默认 30"
           },
           "session_id": {
             "type": "string",
-            "description": "EDA 会话 ID；不填自动用可见会话"
-          },
-          "timeout_ms": {
-            "type": "integer",
-            "description": "超时毫秒，默认 180000"
+            "description": "PCB 所在的会话 ID"
           }
         },
-        "required": []
+        "required": [
+          "session_id"
+        ]
       },
       "risk": "readonly"
     },
@@ -1291,7 +1435,7 @@
     },
     {
       "name": "pcb_review",
-      "description": "布局前/中/后检查（只读）：返回几何度量（板框、器件包络、四边余量、利用率、最大连通空白区、连接器间距、去耦电容到核心 IC 电源脚距离）、规范审计失败项，以及链图 expert 维度的布局专家知识条目（标题+摘要+源文件路径）。stage=before 摆放前定分区流向板框；during 摆放后布线前；after 布线后投板前（额外跑详细 DRC）。工具只给数字和规则，判断与调整由模型来做：对照知识条目看数字是否合理，不合理就改布局再查。",
+      "description": "布局前/中/后检查（只读）：返回几何度量（板框、器件包络、四边余量、利用率、最大连通空白区、连接器间距、去耦电容到核心 IC 电源脚距离）和基本规则审计失败项；stage=before 摆放前定分区板框；during 摆放后布线前；after 布线后投板前（额外跑详细 DRC）。只给数字和失败项，判断与调整由模型来做。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1304,10 +1448,6 @@
             ],
             "description": "检查阶段"
           },
-          "query": {
-            "type": "string",
-            "description": "可选：补充背景关键词（比如 24V转5V、DC-DC、最小系统）用于召回相关专家知识"
-          },
           "session_id": {
             "type": "string",
             "description": "PCB 所在的会话 ID"
@@ -1315,6 +1455,31 @@
           "timeout_ms": {
             "type": "integer",
             "description": "超时毫秒"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_visualize",
+      "description": "把当前 PCB 渲染成带标注的 PNG 并返回路径（image_paths）：板框/器件/焊盘/走线/过孔/丝印，审计失败项红框标出、DRC 条目在 pos_mil 画紫叉，右侧列出编号问题清单（problems 里同样有编号+文字）。只读，约 15 秒；返回的图会先交给图片识别模型（vision.recognize，流式输出里可见这次模型调用），再把识别结果和原图一起附到下一轮给主模型看，用来确认问题在板上哪个位置。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "scale": {
+            "type": "number",
+            "description": "可选，渲染缩放（默认自动适配 1600px 宽）"
+          },
+          "out_path": {
+            "type": "string",
+            "description": "可选，PNG 输出路径；默认 workspace/.spill/<session_id>/board_check.png"
           }
         },
         "required": [

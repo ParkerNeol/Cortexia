@@ -859,14 +859,19 @@ def _hedged_call(primary, fallback, hedge_seconds: float,
     try:
         import cortexia_llm_meter as meter
         sink = meter.get_event_sink()
+        # stage 是线程本地的，新线程不会自动带上，需从父线程继承
+        parent_stage = meter.get_stage()
     except Exception:
         meter = None
         sink = None
+        parent_stage = ""
 
     def worker(fn):
-        if sink is not None and meter is not None:
+        if meter is not None:
             try:
-                meter.set_event_sink(sink)
+                if sink is not None:
+                    meter.set_event_sink(sink)
+                meter.set_stage(parent_stage)
             except Exception:
                 pass
         try:

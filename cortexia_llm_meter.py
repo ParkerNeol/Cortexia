@@ -33,6 +33,8 @@ _append_lock = threading.Lock()
 _append_count = 0
 _hint_local = threading.local()
 _event_local = threading.local()
+# 当前提取阶段（Layer 3 / Layer 2 / Layer 1），线程本地：并发调用各自携带，互不覆盖
+_stage_local = threading.local()
 
 
 def set_event_sink(sink) -> None:
@@ -47,8 +49,6 @@ def get_event_sink():
 def clear_event_sink() -> None:
     _event_local.sink = None
 
-# 当前提取阶段（Layer 3 / Layer 2 / Layer 1），由提取流程设置
-_current_stage: str = ""
 # 当前正在尝试的后端（由 failover 设置，底层调用记录时带上）
 _backend_hint: str = ""
 # 本次会话的调用记录（由会话提取流程在开始/结束时收集，用于写提取日志）
@@ -70,13 +70,16 @@ def end_session() -> list:
 
 
 def set_stage(stage: str) -> None:
-    """标记当前处于哪个提取阶段，随后的 LLM 调用都会带上它。"""
-    global _current_stage
-    _current_stage = stage or ""
+    """标记当前线程处于哪个提取阶段，随后的 LLM 调用都会带上它。
+
+    阶段是线程本地的：并发调用（预暖、语义召回、工具循环等）各设各的，
+    不会互相覆盖或清空别人的阶段。
+    """
+    _stage_local.stage = stage or ""
 
 
 def get_stage() -> str:
-    return _current_stage
+    return getattr(_stage_local, "stage", "")
 
 
 def set_backend_hint(hint: str) -> None:
@@ -230,7 +233,7 @@ def record(
         "backend": backend_name,
         "model": model or "",
         "tier": tier or "",
-        "stage": _current_stage,
+        "stage": get_stage(),
         "ok": bool(ok),
         "prompt_tokens": int(pt),
         "completion_tokens": int(ct),
