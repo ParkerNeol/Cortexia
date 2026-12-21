@@ -1045,6 +1045,7 @@ _HW_NOUNS = (
 _HW_ACTIONS = r"(设计|做|画|绘制|布线|布局|走线|打样|生成|导出|出|选型|搭|改|布)"
 _HW_PROGRESS_TOOLS = {
     "eda_open", "eda_invoke", "sch_layout", "sch_audit",
+    "sch_route_nets", "sch_no_connect", "sch_add_net_flags",
     "pcb_route", "pcb_audit", "pcb_place", "pcb_ca_place",
     "pcb_layout", "pcb_move", "pcb_move_text", "pcb_visualize", "pcb_clear_routing",
     "write_file", "apply_patch",

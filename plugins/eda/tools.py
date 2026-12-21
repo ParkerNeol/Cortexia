@@ -360,13 +360,15 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                     {"designator": c.get("designator"), "name": c.get("name"),
                      "x": c.get("x"), "y": c.get("y"), "bbox": c.get("bbox"),
                      "pins": [{"number": p.get("number"), "name": p.get("name"),
-                               "x": p.get("x"), "y": p.get("y")}
+                               "x": p.get("x"), "y": p.get("y"),
+                               "id": p.get("id"), "noConnected": bool(p.get("noConnected"))}
                               for p in (c.get("pins") or [])]}
                     for c in comps
                 ],
                 labels=[{"id": l.get("id"), "net": l.get("net"), "x": l.get("x"), "y": l.get("y")}
                         for l in labels],
-                net_flags=[{"id": f.get("id"), "net": f.get("net"), "x": f.get("x"), "y": f.get("y")}
+                net_flags=[{"id": f.get("id"), "net": f.get("net"), "x": f.get("x"),
+                            "y": f.get("y"), "rotation": f.get("rotation")}
                            for f in flags],
                 texts=[{"id": t.get("id"), "text": t.get("text"), "x": t.get("x"), "y": t.get("y")}
                        for t in (data.get("texts") or [])],
@@ -390,6 +392,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 page_size=args.get("page_size"),
                 clean_orphans=bool(args.get("clean_orphans", True)),
                 verify=bool(args.get("verify", True)),
+                wire_first=bool(args.get("wire_first", True)),
+                auto_nc=bool(args.get("auto_nc", True)),
             )
             return result if isinstance(result, dict) else _fail("布局返回格式异常")
 
@@ -401,6 +405,52 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             import cortexia_sch_layout as sch_layout
             return _ok(**sch_layout.audit_schematic(
                 sid, schematic=args.get("schematic"), page=args.get("page")))
+
+        if tool_name == "sch_no_connect":
+            items = args.get("items") or args.get("pins")
+            if not isinstance(items, list) or not items:
+                return _fail("缺少非空的 items（每项: {designator, pin, noConnect?}）")
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
+            result = sch_layout.set_no_connect(
+                sid, items, schematic=args.get("schematic"), page=args.get("page"),
+                timeout_ms=timeout_ms)
+            return result if isinstance(result, dict) else _fail("设置非连接返回格式异常")
+
+        if tool_name == "sch_add_net_flags":
+            flags = args.get("flags")
+            if not isinstance(flags, list) or not flags:
+                return _fail("缺少非空的 flags（每项: {type, net, x, y}）")
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
+            result = sch_layout.add_net_flags(
+                sid, flags, schematic=args.get("schematic"), page=args.get("page"),
+                timeout_ms=timeout_ms)
+            return result if isinstance(result, dict) else _fail("放置网络符号返回格式异常")
+
+        if tool_name == "sch_route_nets":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 300000), MAX_TIMEOUT_MS))
+            result = sch_layout.route_nets(
+                sid, schematic=args.get("schematic"), page=args.get("page"),
+                apply=bool(args.get("apply", True)),
+                wire_first=bool(args.get("wire_first", True)),
+                auto_nc=bool(args.get("auto_nc", True)),
+                verify=bool(args.get("verify", True)),
+                timeout_ms=timeout_ms)
+            return result if isinstance(result, dict) else _fail("重布线返回格式异常")
 
         if tool_name == "pcb_review":
             sid = str(args.get("session_id") or "").strip()
