@@ -193,6 +193,47 @@ def test_model_type_and_max_tokens_override():
     assert entry["supports_vision"] is True, entry
 
 
+def test_model_variable_resolution():
+    cfg = {
+        "llm_backends": [{"name": "alpha", "enabled": True, "models": [{"id": "m1"}, {"id": "m2"}]}],
+        "llm_operations": {
+            "chat.answer": {"model_variable": "强"},
+            "router.route": {"model_variable": "快", "fallback_model_variable": "备"},
+        },
+        "llm_model_variables": {
+            "强": {"backend": "alpha", "model": "m2"},
+            "快": {"backend": "alpha", "model": "m1"},
+            "备": {"backend": "alpha", "model": "m2"},
+        },
+    }
+    sel = ops.resolve("chat.answer", cfg)
+    assert sel["backend"] == "alpha" and sel["model"] == "m2", sel
+    assert sel["model_variable"] == "强"
+    assert ops.operation_configured("chat.answer", cfg) is True
+
+    fb = ops.resolve("router.route", cfg)
+    assert fb["backend"] == "alpha" and fb["model"] == "m1", fb
+    assert fb["fallback_backend"] == "alpha" and fb["fallback_model"] == "m2", fb
+    assert fb["fallback_model_variable"] == "备"
+
+
+def test_model_variable_explicit_override_and_missing():
+    cfg = {
+        "llm_operations": {
+            "chat.answer": {"model_variable": "强", "backend": "beta", "model": "override"},
+            "router.route": {"model_variable": "不存在"},
+        },
+        "llm_model_variables": {"强": {"backend": "alpha", "model": "m2"}},
+    }
+    sel = ops.resolve("chat.answer", cfg)
+    assert sel["backend"] == "beta" and sel["model"] == "override", sel
+    assert sel["model_variable"] == "强"
+
+    missing = ops.resolve("router.route", cfg)
+    assert missing["backend"] == "" and missing["model"] == "", missing
+    assert ops.operation_configured("router.route", cfg) is False
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")

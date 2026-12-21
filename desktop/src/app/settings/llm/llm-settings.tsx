@@ -23,6 +23,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
+  LlmModelVariable,
   LlmOperation,
   Provider,
   ProviderApi,
@@ -408,6 +409,9 @@ export default function LlmSettingsPage({
   const [ops, setOps] = useState<LlmOperation[]>([]);
   const [opsEnabled, setOpsEnabled] = useState(true);
   const [opsDirty, setOpsDirty] = useState(false);
+  const [modelVariables, setModelVariables] = useState<LlmModelVariable[]>([]);
+  const [newVariableName, setNewVariableName] = useState('');
+  const [newVariableModel, setNewVariableModel] = useState('');
   const [saveError, setSaveError] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageData | null>(null);
@@ -435,7 +439,14 @@ export default function LlmSettingsPage({
 
   const opsGroups = useMemo(() => [...new Set(ops.map((op) => op.group))], [ops]);
   const modelChoices = useMemo(() => modelChoicesFor(providers), [providers]);
-  const customOps = ops.filter((op) => op.backend || op.model).length;
+  const customOps = ops.filter((op) =>
+    op.backend ||
+    op.model ||
+    op.model_variable ||
+    op.fallback_backend ||
+    op.fallback_model ||
+    op.fallback_model_variable
+  ).length;
   const hasChanges = dirty || opsDirty;
   const enabledCount = providers.filter((p) =>
     draft && p.name === selectedName ? draft.enabled : p.enabled
@@ -476,12 +487,16 @@ export default function LlmSettingsPage({
       const opsJson = (await opsRes.json()) as {
         enabled?: boolean;
         operations?: LlmOperation[];
+        modelVariables?: LlmModelVariable[];
         error?: string;
       };
       if (opsRes.ok) {
         setOps(Array.isArray(opsJson.operations) ? normalizeOps(opsJson.operations) : []);
         setOpsEnabled(opsJson.enabled !== false);
         setOpsDirty(false);
+        setModelVariables(
+          Array.isArray(opsJson.modelVariables) ? opsJson.modelVariables : []
+        );
       }
       setProviders(providersJson.providers);
       setPrimary(providersJson.primaryBackend);
@@ -887,6 +902,8 @@ export default function LlmSettingsPage({
             model: string;
             fallback_backend: string;
             fallback_model: string;
+            model_variable: string;
+            fallback_model_variable: string;
           }
         > = {};
         for (const op of opsRef.current) {
@@ -895,16 +912,23 @@ export default function LlmSettingsPage({
             model: op.model.trim(),
             fallback_backend: op.fallback_backend.trim(),
             fallback_model: op.fallback_model.trim(),
+            model_variable: (op.model_variable ?? '').trim(),
+            fallback_model_variable: (op.fallback_model_variable ?? '').trim(),
           };
         }
         const res = await fetch('/api/settings/llm-operations', {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: opsEnabled, operations }),
+          body: JSON.stringify({
+            enabled: opsEnabled,
+            operations,
+            modelVariables,
+          }),
         });
         const json = (await res.json()) as {
           enabled?: boolean;
           operations?: LlmOperation[];
+          modelVariables?: LlmModelVariable[];
           error?: string;
         };
         if (!res.ok) throw new Error(json.error ?? `保存操作模型失败 (${res.status})`);
@@ -913,6 +937,9 @@ export default function LlmSettingsPage({
           if (Array.isArray(json.operations)) {
             opsRef.current = json.operations;
             setOps(normalizeOps(json.operations));
+          }
+          if (Array.isArray(json.modelVariables)) {
+            setModelVariables(json.modelVariables);
           }
           setOpsEnabled(json.enabled !== false);
           setOpsDirty(false);
@@ -1017,42 +1044,54 @@ export default function LlmSettingsPage({
     setMessage(null);
   }
 
-  // 批量选择：把选中的模型批量应用到指定操作（主模型 / 副模型）
-  const [batchModelValue, setBatchModelValue] = useState('');
-  const [batchTarget, setBatchTarget] = useState<'primary' | 'fallback'>('primary');
-  const [batchSelected, setBatchSelected] = useState<Set<string>>(new Set());
-  const batchChoice = modelChoices.find((choice) => choice.value === batchModelValue);
-  const batchEligibleOps = ops.filter((op) => {
-    if (!batchChoice) return true;
-    return choiceSupportsOp(batchChoice, op);
-  });
-  const batchDisabledOps = ops.filter((op) => {
-    if (!batchChoice) return false;
-    return !choiceSupportsOp(batchChoice, op);
-  });
-
-  function toggleBatchOp(key: string) {
-    setBatchSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+  // 模型变量：给一组模型起别名，操作引用变量名，改变量指向时所有引用跟着变
+  function addModelVariable(name: string, choice: ModelChoice | undefined) {
+    const trimmed = name.trim();
+    if (!trimmed || !choice) return;
+    if (modelVariables.some((v) => v.name === trimmed)) {
+      setMessage({ type: 'err', text: `变量名「${trimmed}」已存在` });
+      return;
+    }
+    opsRevRef.current += 1;
+    setModelVariables((prev) => [
+      ...prev,
+      { name: trimmed, backend: choice.backend, model: choice.model },
+    ]);
+    setOpsDirty(true);
+    setSaveError(false);
+    setMessage(null);
   }
 
-  function applyBatch() {
-    if (!batchChoice || batchSelected.size === 0) return;
-    const { backend, model } = splitModelValue(batchChoice.value);
+  function updateModelVariable(name: string, choice: ModelChoice | undefined) {
+    if (!choice) return;
     opsRevRef.current += 1;
+    setModelVariables((prev) =>
+      prev.map((v) => (v.name === name ? { ...v, backend: choice.backend, model: choice.model } : v))
+    );
+    setOpsDirty(true);
+    setSaveError(false);
+    setMessage(null);
+  }
+
+  function removeModelVariable(name: string) {
+    const usage = ops.filter(
+      (op) => op.model_variable === name || op.fallback_model_variable === name
+    ).length;
+    const warn =
+      usage > 0
+        ? `有 ${usage} 个操作引用了「${name}」，删除后这些操作会退回默认模型。`
+        : '';
+    if (!window.confirm(`删除模型变量「${name}」？${warn}`)) return;
+    opsRevRef.current += 1;
+    setModelVariables((prev) => prev.filter((v) => v.name !== name));
+    // 引用它的操作一起清掉变量引用，避免指向不存在的变量
     setOps((prev) =>
-      prev.map((op) => {
-        if (!batchSelected.has(op.key)) return op;
-        if (!choiceSupportsOp(batchChoice, op)) return op;
-        if (batchTarget === 'primary') {
-          return { ...op, backend, model };
-        }
-        return { ...op, fallback_backend: backend, fallback_model: model };
-      })
+      prev.map((op) => ({
+        ...op,
+        model_variable: op.model_variable === name ? '' : op.model_variable,
+        fallback_model_variable:
+          op.fallback_model_variable === name ? '' : op.fallback_model_variable,
+      }))
     );
     setOpsDirty(true);
     setSaveError(false);
@@ -1063,7 +1102,7 @@ export default function LlmSettingsPage({
     <Section
       icon={<FlaskConical className="h-5 w-5" />}
       title="操作模型"
-      description="给每个模型操作指定主模型和副模型，选项来自所有启用的供应商，选中后自动匹配后端；留空就按默认模型调度。标「可慢速」的操作可以分配给天翼这类响应慢的模型，标「响应敏感」的不要用慢模型。带模态要求的操作只能选择符合要求的模型。"
+      description="给每个模型操作指定主模型和副模型，选项来自所有启用的供应商，也可以选「模型变量」——改变量的指向，所有引用它的操作一起跟着变。留空就按默认模型调度。标「可慢速」的操作可以分配给天翼这类响应慢的模型，标「响应敏感」的不要用慢模型。带模态要求的操作只能选择符合要求的模型。"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-muted-foreground">
@@ -1093,18 +1132,94 @@ export default function LlmSettingsPage({
 
       {ops.length > 0 && (
         <div className="mb-5 rounded-lg border border-primary/30 bg-primary/5 p-3">
-          <div className="flex flex-wrap items-end gap-3">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-semibold text-foreground">模型变量</h3>
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                给模型起个名字，操作里选变量名而不是具体模型。改变量的指向，所有引用它的操作一起跟着变。
+              </p>
+            </div>
+            <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[11px] text-primary">
+              {modelVariables.length} 个
+            </span>
+          </div>
+
+          {modelVariables.length > 0 && (
+            <div className="mb-3 space-y-2">
+              {modelVariables.map((variable) => {
+                const target = modelChoices.find(
+                  (choice) =>
+                    choice.backend === variable.backend && choice.model === variable.model
+                );
+                const usage = ops.filter(
+                  (op) =>
+                    op.model_variable === variable.name ||
+                    op.fallback_model_variable === variable.name
+                ).length;
+                return (
+                  <div
+                    key={variable.name}
+                    className="flex flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-background/40 px-3 py-2"
+                  >
+                    <span className="flex h-5 min-w-[4.5rem] items-center rounded bg-primary/15 px-2 font-mono text-xs font-medium text-primary">
+                      {variable.name}
+                    </span>
+                    <select
+                      value={target?.value ?? ''}
+                      onChange={(e) => {
+                        const choice = modelChoices.find((c) => c.value === e.target.value);
+                        updateModelVariable(variable.name, choice);
+                      }}
+                      className="flex-1 rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground focus:border-primary focus:outline-none"
+                    >
+                      {!target && (variable.backend || variable.model) && (
+                        <option value="">
+                          {variable.model || '后端默认'}（{variable.backend}）（当前）
+                        </option>
+                      )}
+                      {modelChoices.map((choice) => (
+                        <option key={choice.value} value={choice.value}>
+                          {choice.label}
+                        </option>
+                      ))}
+                    </select>
+                    {usage > 0 && (
+                      <span className="text-[11px] text-muted-foreground">
+                        {usage} 个操作在用
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => removeModelVariable(variable.name)}
+                      className="rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:border-[#ff4757]/50 hover:text-[#ff4757]"
+                      title="删除这个变量"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="block min-w-[160px] flex-1">
+              <span className="mb-1 block text-xs font-medium text-foreground">变量名</span>
+              <input
+                value={newVariableName}
+                onChange={(e) => setNewVariableName(e.target.value)}
+                placeholder="例如：强模型"
+                className="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground focus:border-primary focus:outline-none"
+              />
+            </label>
             <label className="block min-w-[220px] flex-1">
-              <span className="mb-1 block text-xs font-medium text-foreground">批量选择模型</span>
+              <span className="mb-1 block text-xs font-medium text-foreground">指向模型</span>
               <select
-                value={batchModelValue}
-                onChange={(e) => {
-                  setBatchModelValue(e.target.value);
-                  setBatchSelected(new Set());
-                }}
-                className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
+                value={newVariableModel}
+                onChange={(e) => setNewVariableModel(e.target.value)}
+                className="w-full rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground focus:border-primary focus:outline-none"
               >
-                <option value="">选择要批量应用的模型</option>
+                <option value="">选择模型</option>
                 {modelChoices.map((choice) => (
                   <option key={choice.value} value={choice.value}>
                     {choice.label} · {modalityLabel(choice.modality)}
@@ -1112,83 +1227,26 @@ export default function LlmSettingsPage({
                 ))}
               </select>
             </label>
-            <label className="block">
-              <span className="mb-1 block text-xs font-medium text-foreground">应用到</span>
-              <select
-                value={batchTarget}
-                onChange={(e) => setBatchTarget(e.target.value as 'primary' | 'fallback')}
-                className="rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
-              >
-                <option value="primary">主模型</option>
-                <option value="fallback">副模型</option>
-              </select>
-            </label>
             <button
               type="button"
-              onClick={applyBatch}
-              disabled={!batchChoice || batchSelected.size === 0}
-              className="rounded-lg bg-primary/15 px-4 py-2 text-sm font-medium text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40"
+              onClick={() => {
+                const choice = modelChoices.find((c) => c.value === newVariableModel);
+                addModelVariable(newVariableName, choice);
+                if (choice) {
+                  setNewVariableName('');
+                  setNewVariableModel('');
+                }
+              }}
+              disabled={!newVariableName.trim() || !newVariableModel}
+              className="rounded-lg bg-primary/15 px-4 py-1.5 text-sm font-medium text-primary transition-colors hover:bg-primary hover:text-primary-foreground disabled:cursor-not-allowed disabled:opacity-40"
             >
-              应用到已选 {batchSelected.size} 个操作
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                setBatchSelected(
-                  new Set(batchEligibleOps.map((op) => op.key))
-                )
-              }
-              disabled={!batchChoice || batchEligibleOps.length === 0}
-              className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              全选可用
-            </button>
-            <button
-              type="button"
-              onClick={() => setBatchSelected(new Set())}
-              disabled={batchSelected.size === 0}
-              className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              清空
+              添加变量
             </button>
           </div>
-          {batchChoice && (
-            <div className="mt-3">
-              <p className="mb-2 text-[11px] text-muted-foreground">
-                已选模型：{batchChoice.label} · {modalityLabel(batchChoice.modality)}
-                {batchDisabledOps.length > 0
-                  ? `；有 ${batchDisabledOps.length} 个操作对模态有要求，不可用`
-                  : ''}
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {ops.map((op) => {
-                  const eligible = choiceSupportsOp(batchChoice, op);
-                  const selected = batchSelected.has(op.key);
-                  return (
-                    <button
-                      key={op.key}
-                      type="button"
-                      disabled={!eligible}
-                      onClick={() => toggleBatchOp(op.key)}
-                      title={
-                        eligible
-                          ? op.label
-                          : `${op.label}：${opModalityLabel(op)}，当前模型不符合`
-                      }
-                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors ${
-                        !eligible
-                          ? 'cursor-not-allowed border-border/40 text-muted-foreground/40'
-                          : selected
-                            ? 'border-primary bg-primary/20 text-primary'
-                            : 'border-border text-muted-foreground hover:border-primary/50 hover:text-primary'
-                      }`}
-                    >
-                      {op.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+          {modelChoices.length === 0 && (
+            <p className="mt-2 text-[11px] text-[#ffb347]">
+              没有可用模型，请先到模型页添加模型。
+            </p>
           )}
         </div>
       )}
@@ -1217,32 +1275,68 @@ export default function LlmSettingsPage({
                       choiceSupportsOp(choice, op)
                     );
                     const modalityText = opModalityLabel(op);
-                    const primaryValue = modelValue(op.backend, op.model);
+                    // 变量模式：value 用 var:<名字>，指向的模型由变量展开
+                    const primaryValue = op.model_variable
+                      ? `var:${op.model_variable}`
+                      : modelValue(op.backend, op.model);
+                    const fallbackValue = op.fallback_model_variable
+                      ? `var:${op.fallback_model_variable}`
+                      : modelValue(op.fallback_backend, op.fallback_model);
+                    const primaryVar = op.model_variable
+                      ? modelVariables.find((v) => v.name === op.model_variable)
+                      : undefined;
+                    const fallbackVar = op.fallback_model_variable
+                      ? modelVariables.find((v) => v.name === op.fallback_model_variable)
+                      : undefined;
+                    const primaryVarChoice = primaryVar
+                      ? modelChoices.find(
+                          (c) => c.backend === primaryVar.backend && c.model === primaryVar.model
+                        )
+                      : undefined;
+                    const fallbackVarChoice = fallbackVar
+                      ? modelChoices.find(
+                          (c) => c.backend === fallbackVar.backend && c.model === fallbackVar.model
+                        )
+                      : undefined;
+                    const variableOptions = modelVariables.map((variable) => {
+                      const choice = modelChoices.find(
+                        (c) => c.backend === variable.backend && c.model === variable.model
+                      );
+                      return {
+                        value: `var:${variable.name}`,
+                        label: `${variable.name} → ${
+                          choice ? choice.label : variable.model || '后端默认'
+                        }`,
+                        eligible: choice ? choiceSupportsOp(choice, op) : false,
+                      };
+                    });
                     const primaryOptions = modelOptionsWithCurrent(
                       opChoices,
                       op.backend,
                       op.model
-                    );
-                    const fallbackValue = modelValue(
-                      op.fallback_backend,
-                      op.fallback_model
                     );
                     const fallbackOptions = modelOptionsWithCurrent(
                       opChoices,
                       op.fallback_backend,
                       op.fallback_model
                     );
-                    const invalidPrimary =
-                      Boolean(op.backend || op.model) &&
-                      !opChoices.some((choice) => choice.value === primaryValue);
-                    const invalidFallback =
-                      Boolean(op.fallback_backend || op.fallback_model) &&
-                      !opChoices.some((choice) => choice.value === fallbackValue);
+                    const primaryEligible = op.model_variable
+                      ? Boolean(primaryVarChoice && choiceSupportsOp(primaryVarChoice, op))
+                      : !(op.backend || op.model) ||
+                        opChoices.some((choice) => choice.value === primaryValue);
+                    const fallbackEligible = op.fallback_model_variable
+                      ? Boolean(fallbackVarChoice && choiceSupportsOp(fallbackVarChoice, op))
+                      : !(op.fallback_backend || op.fallback_model) ||
+                        opChoices.some((choice) => choice.value === fallbackValue);
+                    const invalidPrimary = !primaryEligible;
+                    const invalidFallback = !fallbackEligible;
                     const customized = Boolean(
                       op.backend ||
                         op.model ||
+                        op.model_variable ||
                         op.fallback_backend ||
-                        op.fallback_model
+                        op.fallback_model ||
+                        op.fallback_model_variable
                     );
                     return (
                       <div
@@ -1291,8 +1385,10 @@ export default function LlmSettingsPage({
                                   updateOp(op.key, {
                                     backend: '',
                                     model: '',
+                                    model_variable: '',
                                     fallback_backend: '',
                                     fallback_model: '',
+                                    fallback_model_variable: '',
                                   })
                                 }
                                 className="text-[11px] text-muted-foreground underline-offset-2 hover:text-primary hover:underline"
@@ -1334,15 +1430,38 @@ export default function LlmSettingsPage({
                               updateOp(op.key, {
                                 backend: '',
                                 model: '',
+                                model_variable: '',
+                              });
+                              return;
+                            }
+                            if (value.startsWith('var:')) {
+                              updateOp(op.key, {
+                                backend: '',
+                                model: '',
+                                model_variable: value.slice(4),
                               });
                               return;
                             }
                             const { backend, model } = splitModelValue(value);
-                            updateOp(op.key, { backend, model });
+                            updateOp(op.key, { backend, model, model_variable: '' });
                           }}
                           className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
                         >
                           <option value="">默认模型</option>
+                          {op.model_variable && !primaryVar && (
+                            <option value={primaryValue} disabled>
+                              变量 {op.model_variable}（不存在）
+                            </option>
+                          )}
+                          {variableOptions.map((option) => (
+                            <option
+                              key={option.value}
+                              value={option.value}
+                              disabled={!option.eligible}
+                            >
+                              {option.label}
+                            </option>
+                          ))}
                           {primaryOptions.map((choice) => (
                             <option key={choice.value} value={choice.value}>
                               {choice.label}
@@ -1357,6 +1476,15 @@ export default function LlmSettingsPage({
                               updateOp(op.key, {
                                 fallback_backend: '',
                                 fallback_model: '',
+                                fallback_model_variable: '',
+                              });
+                              return;
+                            }
+                            if (value.startsWith('var:')) {
+                              updateOp(op.key, {
+                                fallback_backend: '',
+                                fallback_model: '',
+                                fallback_model_variable: value.slice(4),
                               });
                               return;
                             }
@@ -1364,11 +1492,26 @@ export default function LlmSettingsPage({
                             updateOp(op.key, {
                               fallback_backend: backend,
                               fallback_model: model,
+                              fallback_model_variable: '',
                             });
                           }}
                           className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
                         >
                           <option value="">无（失败后按默认模型兜底）</option>
+                          {op.fallback_model_variable && !fallbackVar && (
+                            <option value={fallbackValue} disabled>
+                              变量 {op.fallback_model_variable}（不存在）
+                            </option>
+                          )}
+                          {variableOptions.map((option) => (
+                            <option
+                              key={option.value}
+                              value={option.value}
+                              disabled={!option.eligible}
+                            >
+                              {option.label}
+                            </option>
+                          ))}
                           {fallbackOptions.map((choice) => (
                             <option key={choice.value} value={choice.value}>
                               {choice.label}

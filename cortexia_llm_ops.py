@@ -589,6 +589,66 @@ def _op(key: str) -> Optional[dict]:
     return _OP_BY_KEY.get(key)
 
 
+# 模型变量：给一组模型起别名，操作里引用变量名而不是写死 backend/model。
+# 换模型时只改变量指向，所有引用它的操作一起跟着变。
+# 存储在 config.json 的 llm_model_variables：
+#     "llm_model_variables": {
+#         "强模型":  {"backend": "至园科技", "model": "deepseek-v4-pro"},
+#         "快模型":  {"backend": "本地 Lumen", "model": "qwen3:8b"}
+#     }
+# 操作条目里用 "model_variable" / "fallback_model_variable" 引用，
+# resolve() 读取时展开成 backend/model；变量被删或指向失效时按空处理（走默认模型）。
+MODEL_VARIABLES_KEY = "llm_model_variables"
+
+
+def _model_variables(cfg: dict) -> dict[str, dict[str, str]]:
+    raw = cfg.get(MODEL_VARIABLES_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for name, item in raw.items():
+        if not isinstance(item, dict):
+            continue
+        out[str(name)] = {
+            "backend": str(item.get("backend") or "").strip(),
+            "model": str(item.get("model") or "").strip(),
+        }
+    return out
+
+
+def get_model_variables() -> dict[str, dict[str, str]]:
+    """给设置页用：当前所有模型变量。"""
+    return _model_variables(_read_config_file())
+
+
+def set_model_variable(name: str, backend: str = "", model: str = "") -> dict:
+    """新增或更新一个模型变量，返回写入后的变量。"""
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("变量名不能为空")
+    cfg = _read_config_file()
+    variables = _model_variables(cfg)
+    variables[name] = {"backend": str(backend or "").strip(), "model": str(model or "").strip()}
+    cfg[MODEL_VARIABLES_KEY] = variables
+    _write_config_file(cfg)
+    return variables[name]
+
+
+def delete_model_variable(name: str) -> bool:
+    """删除模型变量。引用它的操作 resolve 时按空处理，走默认模型。"""
+    name = str(name or "").strip()
+    if not name:
+        return False
+    cfg = _read_config_file()
+    variables = _model_variables(cfg)
+    if name not in variables:
+        return False
+    variables.pop(name)
+    cfg[MODEL_VARIABLES_KEY] = variables
+    _write_config_file(cfg)
+    return True
+
+
 def _selection(key: str, cfg: dict) -> dict:
     """读取某操作的模型选择，缺省返回空（= 用默认模型）。"""
     ops = cfg.get("llm_operations")
@@ -600,15 +660,26 @@ def _selection(key: str, cfg: dict) -> dict:
 
 
 def resolve(key: str, cfg: Optional[dict] = None) -> dict:
-    """返回 {backend, model, fallback_backend, fallback_model} 的最终取值。"""
+    """返回 {backend, model, fallback_backend, fallback_model} 的最终取值。
+
+    条目里写了 model_variable 时，变量的 backend/model 作为基底，
+    条目里显式写的 backend/model 覆盖变量（JSON 手改等场景）。
+    """
     cfg = cfg if cfg is not None else get_config()
     sel = _selection(key, cfg)
+    variables = _model_variables(cfg)
+    var = variables.get(str(sel.get("model_variable") or "").strip(), {})
+    fb_var = variables.get(str(sel.get("fallback_model_variable") or "").strip(), {})
     return {
         "key": key,
-        "backend": str(sel.get("backend") or "").strip(),
-        "model": str(sel.get("model") or "").strip(),
-        "fallback_backend": str(sel.get("fallback_backend") or "").strip(),
-        "fallback_model": str(sel.get("fallback_model") or "").strip(),
+        "backend": str(sel.get("backend") or "").strip() or var.get("backend", ""),
+        "model": str(sel.get("model") or "").strip() or var.get("model", ""),
+        "fallback_backend": str(sel.get("fallback_backend") or "").strip()
+        or fb_var.get("backend", ""),
+        "fallback_model": str(sel.get("fallback_model") or "").strip()
+        or fb_var.get("model", ""),
+        "model_variable": str(sel.get("model_variable") or "").strip(),
+        "fallback_model_variable": str(sel.get("fallback_model_variable") or "").strip(),
     }
 
 
@@ -839,9 +910,17 @@ def _hedged_call(primary, fallback, hedge_seconds: float,
 
 
 def operation_configured(key: str, cfg: Optional[dict] = None) -> bool:
-    """操作是否显式指定了后端或模型。用于判断可选增强要不要启用。"""
+    """操作是否显式指定了有效的后端/模型（或能展开出值的模型变量）。用于判断可选增强要不要启用。"""
+    cfg = cfg if cfg is not None else get_config()
     sel = resolve(key, cfg)
-    return bool(sel.get("backend") or sel.get("model"))
+    if (sel.get("backend") or sel.get("model")
+            or sel.get("fallback_backend") or sel.get("fallback_model")):
+        return True
+    variables = _model_variables(cfg)
+    return bool(
+        str(sel.get("model_variable") or "") in variables
+        or str(sel.get("fallback_model_variable") or "") in variables
+    )
 
 
 def call_operation(key: str, system: str, user,
@@ -1011,13 +1090,16 @@ def list_operations() -> list[dict]:
             "model": str(sel.get("model") or ""),
             "fallback_backend": str(sel.get("fallback_backend") or ""),
             "fallback_model": str(sel.get("fallback_model") or ""),
+            "model_variable": str(sel.get("model_variable") or ""),
+            "fallback_model_variable": str(sel.get("fallback_model_variable") or ""),
             "latency_sensitive": op.get("latency_sensitive", True),
         })
     return out
 
 
 def set_operation(key: str, backend: str = "", model: str = "",
-                  fallback_backend: str = "", fallback_model: str = "") -> dict:
+                  fallback_backend: str = "", fallback_model: str = "",
+                  model_variable: str = "", fallback_model_variable: str = "") -> dict:
     """写入某个操作的模型选择。返回写入后的条目。"""
     if key not in _OP_BY_KEY:
         raise KeyError(f"未知操作: {key}")
@@ -1034,6 +1116,10 @@ def set_operation(key: str, backend: str = "", model: str = "",
         entry["fallback_backend"] = fallback_backend.strip()
     if fallback_model.strip():
         entry["fallback_model"] = fallback_model.strip()
+    if model_variable.strip():
+        entry["model_variable"] = model_variable.strip()
+    if fallback_model_variable.strip():
+        entry["fallback_model_variable"] = fallback_model_variable.strip()
     if entry:
         ops[key] = entry
     else:
@@ -1045,14 +1131,21 @@ def set_operation(key: str, backend: str = "", model: str = "",
 
 
 def set_all(selections: dict[str, dict]) -> None:
-    """批量写入（设置页保存用）。selections: {key: {backend, model, fallback_*}}。"""
+    """批量写入（设置页保存用）。selections: {key: {backend, model, fallback_*, model_variable, ...}}。"""
     cfg = _read_config_file()
     ops = {}
     for key, sel in selections.items():
         if key not in _OP_BY_KEY or not isinstance(sel, dict):
             continue
         entry: dict[str, str] = {}
-        for field in ("backend", "model", "fallback_backend", "fallback_model"):
+        for field in (
+            "backend",
+            "model",
+            "fallback_backend",
+            "fallback_model",
+            "model_variable",
+            "fallback_model_variable",
+        ):
             value = str(sel.get(field) or "").strip()
             if value:
                 entry[field] = value
@@ -1069,8 +1162,11 @@ if __name__ == "__main__":
 
     cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
     if cmd == "list":
-        print(json.dumps({"enabled": enabled(), "operations": list_operations()},
-                         ensure_ascii=False, indent=2))
+        print(json.dumps({
+            "enabled": enabled(),
+            "operations": list_operations(),
+            "model_variables": get_model_variables(),
+        }, ensure_ascii=False, indent=2))
     elif cmd in ("enable", "disable"):
         cfg = _read_config_file()
         cfg["llm_operations_enabled"] = cmd == "enable"

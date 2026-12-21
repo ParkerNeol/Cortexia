@@ -1232,11 +1232,23 @@ export interface LlmOperation {
   latency_sensitive: boolean;
   /** 操作对模型模态的要求：空=任意对话模型，vision=图像理解，chat=对话/推理 */
   modality?: string;
+  /** 引用的模型变量名，非空时 backend/model 由变量展开得到 */
+  model_variable?: string;
+  /** 引用的副模型变量名 */
+  fallback_model_variable?: string;
+}
+
+/** 模型变量：给一组模型起别名，操作引用变量名，改变量指向时所有引用跟着变 */
+export interface LlmModelVariable {
+  name: string;
+  backend: string;
+  model: string;
 }
 
 export interface LlmOperationsData {
   enabled: boolean;
   operations: LlmOperation[];
+  modelVariables: LlmModelVariable[];
 }
 
 function backupConfig(): void {
@@ -1261,10 +1273,24 @@ export async function getLlmOperations(): Promise<LlmOperationsData> {
   const parsed = JSON.parse(output.slice(start, end + 1)) as {
     enabled?: boolean;
     operations?: LlmOperation[];
+    model_variables?: Record<string, { backend?: string; model?: string }>;
   };
+  const modelVariables: LlmModelVariable[] = [];
+  const rawVariables = parsed.model_variables;
+  if (rawVariables && typeof rawVariables === 'object') {
+    for (const [name, target] of Object.entries(rawVariables)) {
+      if (!target || typeof target !== 'object') continue;
+      modelVariables.push({
+        name,
+        backend: typeof target.backend === 'string' ? target.backend.trim() : '',
+        model: typeof target.model === 'string' ? target.model.trim() : '',
+      });
+    }
+  }
   return {
     enabled: parsed.enabled !== false,
     operations: Array.isArray(parsed.operations) ? parsed.operations : [],
+    modelVariables,
   };
 }
 
@@ -1277,8 +1303,11 @@ export function saveLlmOperations(input: {
       model?: string;
       fallback_backend?: string;
       fallback_model?: string;
+      model_variable?: string;
+      fallback_model_variable?: string;
     }
   >;
+  modelVariables?: LlmModelVariable[];
 }): LlmOperationsData {
   const cfg = readJson<Record<string, unknown>>(CONFIG_FILE, {});
   const ops: Record<
@@ -1288,6 +1317,8 @@ export function saveLlmOperations(input: {
       model?: string;
       fallback_backend?: string;
       fallback_model?: string;
+      model_variable?: string;
+      fallback_model_variable?: string;
     }
   > = {};
   for (const [key, sel] of Object.entries(input.operations ?? {})) {
@@ -1297,26 +1328,38 @@ export function saveLlmOperations(input: {
       model?: string;
       fallback_backend?: string;
       fallback_model?: string;
+      model_variable?: string;
+      fallback_model_variable?: string;
     } = {};
     for (const field of [
       'backend',
       'model',
       'fallback_backend',
       'fallback_model',
+      'model_variable',
+      'fallback_model_variable',
     ] as const) {
       const value = typeof sel?.[field] === 'string' ? (sel[field] as string).trim() : '';
       if (value) entry[field] = value;
     }
     if (Object.keys(entry).length > 0) ops[key] = entry;
   }
+  // 模型变量：整体替换，保持 {名字: {backend, model}} 的形状
+  const variables: Record<string, { backend: string; model: string }> = {};
+  for (const variable of input.modelVariables ?? []) {
+    const name = variable.name.trim();
+    if (!name) continue;
+    variables[name] = { backend: variable.backend.trim(), model: variable.model.trim() };
+  }
   const next = {
     ...cfg,
     llm_operations: ops,
     llm_operations_enabled: input.enabled,
+    llm_model_variables: variables,
   };
   backupConfig();
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2), 'utf8');
-  return { enabled: input.enabled, operations: [] };
+  return { enabled: input.enabled, operations: [], modelVariables: [] };
 }
 
 export async function testProvider(provider: Provider): Promise<ProviderTestResult> {

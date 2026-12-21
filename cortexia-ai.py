@@ -7106,12 +7106,22 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
         data = {
             "enabled": ops.enabled(),
             "operations": ops.list_operations(),
+            "model_variables": ops.get_model_variables(),
         }
         if getattr(args, "json", False):
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return
         print(f"LLM 操作：{'已启用' if data['enabled'] else '已关闭'}")
         print()
+        variables = data["model_variables"]
+        if variables:
+            print("模型变量：")
+            for name, item in variables.items():
+                target = item.get("backend") or "默认"
+                if item.get("model"):
+                    target += f" / {item['model']}"
+                print(f"  {name} → {target}")
+            print()
         current_group = ""
         for op in data["operations"]:
             if op["group"] != current_group:
@@ -7120,6 +7130,8 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
             target = op["backend"] or "默认"
             if op["model"]:
                 target += f" / {op['model']}"
+            if op.get("model_variable"):
+                target = f"变量 {op['model_variable']}（→ {target}）"
             print(f"  {op['key']:<22} {op['label']:<12} → {target}")
             if op.get("fallback_backend") or op.get("fallback_model"):
                 fb = op.get("fallback_backend") or "默认"
@@ -7135,6 +7147,8 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
                 model=args.model or "",
                 fallback_backend=getattr(args, "fallback_backend", "") or "",
                 fallback_model=getattr(args, "fallback_model", "") or "",
+                model_variable=getattr(args, "model_variable", "") or "",
+                fallback_model_variable=getattr(args, "fallback_model_variable", "") or "",
             )
         except KeyError as e:
             print(f"错误：{e}")
@@ -7142,6 +7156,8 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
         target = result["backend"] or "默认"
         if result["model"]:
             target += f" / {result['model']}"
+        if result.get("model_variable"):
+            target = f"变量 {result['model_variable']}（→ {target}）"
         print(f"{result['key']} → {target}")
         if result.get("fallback_backend") or result.get("fallback_model"):
             fb = result.get("fallback_backend") or "默认"
@@ -8007,6 +8023,8 @@ def main() -> None:
     lo_set.add_argument("--model", "-m", default="", help="模型名，留空=后端默认模型")
     lo_set.add_argument("--fallback-backend", default="", help="副模型后端名，留空=不启用")
     lo_set.add_argument("--fallback-model", default="", help="副模型名，留空=副后端默认模型")
+    lo_set.add_argument("--model-variable", default="", help="引用的模型变量名（改变量指向时操作一起跟着变）")
+    lo_set.add_argument("--fallback-model-variable", default="", help="引用的副模型变量名")
     lo_set.set_defaults(func=cmd_llm_ops)
     lo_en = lo_sub.add_parser("enable", help="启用 LLM 操作")
     lo_en.set_defaults(func=cmd_llm_ops)
