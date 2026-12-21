@@ -469,7 +469,10 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
-            return _ok(**pcb.move_components(sid, args.get("moves") or []))
+            opts = {}
+            if args.get("post_text") is not None:
+                opts["post_text"] = bool(args["post_text"])
+            return _ok(**pcb.move_components(sid, args.get("moves") or [], **opts))
 
         if tool_name == "pcb_move_text":
             sid = str(args.get("session_id") or "").strip()
@@ -495,6 +498,44 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
             return _ok(**pcb.normalize_text(sid))
+
+        if tool_name in ("pcb_add_texts", "pcb_label_pins", "pcb_place_designators",
+                         "pcb_add_cutout", "pcb_add_holes"):
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            if tool_name == "pcb_add_texts":
+                texts = args.get("texts")
+                if not isinstance(texts, list) or not texts:
+                    return _fail("缺少非空的 texts")
+            if tool_name == "pcb_add_holes":
+                holes = args.get("holes")
+                if not isinstance(holes, list) or not holes:
+                    return _fail("缺少非空的 holes")
+            if tool_name == "pcb_add_cutout" and not args.get("rect") and not args.get("outline"):
+                return _fail("缺少 rect 或 outline")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            if tool_name == "pcb_add_texts":
+                return _ok(**pcb.add_texts(sid, args.get("texts") or []))
+            if tool_name == "pcb_label_pins":
+                apply = args.get("apply")
+                return _ok(**pcb.label_connector_pins(
+                    sid, apply=True if apply is None else bool(apply)))
+            if tool_name == "pcb_place_designators":
+                apply = args.get("apply")
+                return _ok(**pcb.place_designators(
+                    sid, apply=True if apply is None else bool(apply)))
+            if tool_name == "pcb_add_cutout":
+                opts = {}
+                if args.get("width") is not None:
+                    opts["width"] = float(args["width"])
+                return _ok(**pcb.add_cutout(sid, rect=args.get("rect"),
+                                            outline=args.get("outline"), **opts))
+            return _ok(**pcb.add_holes(sid, args.get("holes") or []))
 
         if tool_name == "pcb_visualize":
             sid = str(args.get("session_id") or "").strip()
@@ -543,7 +584,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
-            keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance", "clear_existing", "chunk")
+            keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance",
+                    "clear_existing", "chunk", "layers")
             opts = {k: args[k] for k in keys if args.get(k) is not None}
             return _ok(**pcb.route_board(sid, **opts))
 

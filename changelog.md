@@ -1,6 +1,7 @@
 # 变更日志（系统记忆）
 
 > AI 每次重大操作追加一行。下次据此判断什么是新的。
+- 2026-12-21 | eda | PCB 绘制修复五类问题：默认两层优先（两层布不通才自动升四层，`pcb_route` 新增 `layers` 参数）；电源网（3V3/VDD 等）改在顶层 20~40mil 宽线直连、A* 给过孔/底层加重代价，不再无故打过孔绕底层破坏地平面；`_net_islands` 纳入电源/地网、底层/内层走线与铺铜、过孔全层连通，悬空过孔会真实报岛；`pcb_move` 位号字跟随平移并整理，新增 `pcb_place_designators`（位号 ≤60mil 贴器件旁）与 `designator_near_component` 审计，`silkscreen_overlap` 不再豁免位号压自身外框；新增 `pcb_add_texts` / `pcb_label_pins` / `connector_pin_labels`（连接器焊盘旁自动标网络名丝印）；新增 `pcb_add_cutout`（板框层内闭合轮廓挖槽）/ `pcb_add_holes`（安装孔）及挖槽/孔下方禁布避让；SKILL 需求阶段增加挖槽/安装孔/固定方式确认。
 - 2026-11-18 22:50 | health-check | 知识库体检完成，发现 5291 个问题
 - 2026-11-19 11:20 | health-check | 知识库体检完成，发现 5288 个问题
 - 2026-11-23 01:28 | ingest | 处理 34 个文件 (0 错误) | AHE_Paper_Chinese.md

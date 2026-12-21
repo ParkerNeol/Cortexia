@@ -66,6 +66,9 @@ def _base_data():
         "silk": [
             _silk("s1", "text", 3, {"minX": 420, "minY": 360, "maxX": 460, "maxY": 375}, "U1"),
             _silk("s2", "line", 3, {"minX": 600, "minY": 150, "maxX": 640, "maxY": 160}),
+            # 连接器焊盘网络名丝印（J1.1=TXD / J2.1=GND）
+            _silk("lb1", "text", 3, {"minX": 55, "minY": 95, "maxX": 85, "maxY": 105}, "TXD"),
+            _silk("lb2", "text", 3, {"minX": 915, "minY": 95, "maxX": 960, "maxY": 105}, "GND"),
         ],
         "layers": [],
     }
@@ -94,14 +97,15 @@ def test_audit_clean_passes():
         return pcb.audit_board("sid")
     res = _with_stubs(run)
     bad = [r for r in res["rules"] if not r["ok"]]
-    assert res["passed"] == res["total"] == 12, (res["passed"], res["total"], bad)
+    assert res["passed"] == res["total"] == 14, (res["passed"], res["total"], bad)
     rules = _rules(res)
     assert set(rules) == {
         "silkscreen_outside_board", "silkscreen_on_pad", "silkscreen_overlap",
+        "designator_near_component", "connector_pin_labels",
         "text_orientation_uniform", "via_on_pad", "via_on_silkscreen",
         "inductor_keepout", "pour_board_outline", "via_in_pour",
         "routing_complete", "pad_short", "component_overlap"}, set(rules)
-    print("  [OK] 干净板 12 条基本规则全过")
+    print("  [OK] 干净板 14 条基本规则全过")
 
 
 def test_audit_silkscreen_rules():
@@ -194,10 +198,10 @@ def test_review_stages():
     before = _with_stubs(lambda: run("before"))
     assert before["stage"] == "before" and "drc" not in before, before.keys()
     assert "metrics" in before and "audit" in before and "knowledge" not in before
-    assert before["audit"]["total"] == 7, before["audit"]
+    assert before["audit"]["total"] == 8, before["audit"]
     after = _with_stubs(lambda: run("after"))
     assert "drc" in after and after["drc"]["passed"] is True, after
-    assert after["audit"]["total"] == 12, after["audit"]
+    assert after["audit"]["total"] == 14, after["audit"]
     print("  [OK] 三阶段检查材料")
 
 
@@ -396,6 +400,60 @@ def test_audit_new_rules():
     rules5 = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d5))
     assert not rules5["via_in_pour"]["ok"], rules5["via_in_pour"]
     print("  [OK] 新规则：丝印轮廓重叠 / 过孔压丝印 / 文字方向 / 铺铜贴板框 / 过孔在铺铜内")
+
+
+def test_audit_designator_far_and_pin_labels():
+    # 位号字离所属器件太远 -> designator_near_component 失败
+    d = _base_data()
+    d["components"][0]["id"] = "comp-u1"
+    d["silk"].append({"id": "a9", "kind": "attr", "layer": 3, "text": "U1", "key": "Designator",
+                      "parent": "comp-u1", "x": 900, "y": 420, "rotation": 0,
+                      "bbox": {"minX": 900, "minY": 420, "maxX": 940, "maxY": 440}})
+    rules = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d))
+    assert not rules["designator_near_component"]["ok"], rules["designator_near_component"]
+    assert rules["designator_near_component"]["items"][0]["designator"] == "U1"
+    # 位号压在自身外框线（J2 位号压 J2 边框）也要报 silkscreen_overlap
+    d = _base_data()
+    d["components"][3]["id"] = "comp-j2"
+    d["silk"].append({"id": "a10", "kind": "attr", "layer": 3, "text": "J2", "key": "Designator",
+                      "parent": "comp-j2", "x": 880, "y": 80, "rotation": 0,
+                      "bbox": {"minX": 880, "minY": 80, "maxX": 920, "maxY": 100}})
+    d["silk"].append({"id": "o3", "kind": "line", "layer": 3, "parent": "comp-j2",
+                      "bbox": {"minX": 800, "minY": 70, "maxX": 1000, "maxY": 74}})
+    rules = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d))
+    assert not rules["silkscreen_overlap"]["ok"], rules["silkscreen_overlap"]
+    # 连接器焊盘缺网络名丝印 -> connector_pin_labels 失败
+    d = _base_data()
+    d["silk"] = [s for s in d["silk"] if s["id"] != "lb1"]
+    rules = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d))
+    assert not rules["connector_pin_labels"]["ok"], rules["connector_pin_labels"]
+    miss = rules["connector_pin_labels"]["items"]
+    assert miss and miss[0]["designator"] == "J1" and miss[0]["net"] == "TXD", miss
+    print("  [OK] 位号离器件过远 / 位号压自身边框 / 连接器缺网络名丝印")
+
+
+def test_net_islands_cover_power_and_bottom_layers():
+    # 3V3 两个焊盘只在底层各打一个过孔、无连线 -> 必须报 2 个岛（不能整网跳过）
+    d = {
+        "components": [
+            _comp("U1", 200, 200, 100, 100, _comp_pads([("1", "VCC3V3", 180, 200)])),
+            _comp("C1", 600, 200, 100, 100, _comp_pads([("1", "VCC3V3", 620, 200)])),
+        ],
+        "lines": [], "vias": [], "pours": [], "silk": [], "regions": [],
+        "vias": [{"id": "v1", "net": "VCC3V3", "x": 180, "y": 220, "dia": 24},
+                 {"id": "v2", "net": "VCC3V3", "x": 620, "y": 220, "dia": 24}],
+    }
+    islands = _with_stubs(lambda: pcb._net_islands(d), d)
+    assert islands.get("VCC3V3") == 2, islands
+    # 顶层直连一条线即可连通
+    d["lines"] = [_line("VCC3V3", (180, 200), (620, 200), w=40.0)]
+    islands2 = _with_stubs(lambda: pcb._net_islands(d), d)
+    assert "VCC3V3" not in islands2, islands2
+    # 过孔+底层走线也能连通
+    d["lines"] = [_line("VCC3V3", (180, 220), (620, 220), layer=2, w=40.0)]
+    islands3 = _with_stubs(lambda: pcb._net_islands(d), d)
+    assert "VCC3V3" not in islands3, islands3
+    print("  [OK] 连通性统计覆盖电源网与底层，过孔悬空会报岛")
 
 
 def test_normalize_text_wiring():
