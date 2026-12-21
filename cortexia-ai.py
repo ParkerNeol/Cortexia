@@ -1024,6 +1024,18 @@ DELIVERY_EXTRA_CALLS = 6
 DELIVERY_NUDGE_LIMIT = 2
 WRITE_TOOLS = {"write_file", "apply_patch"}
 
+# 空响应急救：模型（尤其长上下文下的推理/thinking 模型）可能返回 0 个 token、
+# 空文本且无工具调用。这不是“做完了”，循环不能把它当最终回答直接返回。
+EMPTY_RESPONSE_RETRIES = 2
+_EMPTY_RESPONSE_NUDGE = (
+    "上一轮没有返回任何内容。基于上面的对话和工具结果继续："
+    "需要调工具就直接调；否则直接给出简洁的最终回答（说清完成了什么/还差什么）。"
+)
+_EMPTY_RESPONSE_FALLBACK = (
+    "模型没有返回最终回答（连续空响应）。工具调用已执行 {calls} 次，"
+    "最后一步状态见上方处理过程；请再发一次「继续」或缩小任务范围重试。"
+)
+
 # 硬件设计是长流程：一旦开始，同一轮内做完，不要每走一步停下来问“要不要继续”
 HW_FLOW_NUDGE_LIMIT = 4
 _HW_NOUNS = (
@@ -1034,7 +1046,8 @@ _HW_ACTIONS = r"(设计|做|画|绘制|布线|布局|走线|打样|生成|导出
 _HW_PROGRESS_TOOLS = {
     "eda_open", "eda_invoke", "sch_layout", "sch_audit",
     "pcb_route", "pcb_audit", "pcb_place", "pcb_ca_place",
-    "pcb_layout", "pcb_move", "write_file", "apply_patch",
+    "pcb_layout", "pcb_move", "pcb_move_text", "pcb_visualize", "pcb_clear_routing",
+    "write_file", "apply_patch",
 }
 
 _DELIVERY_VERBS = r"(改|修|写|落盘|编辑|创建|删除|实现|重构|补|替换|更新)"
@@ -1449,10 +1462,12 @@ def _select_call_backends(cfg: dict, requires_vision: bool = False,
 
     所有启用供应商的对话模型按优先级排；给了 backend_name/model（来自设置页
     「工具循环」操作）时，把选中的（供应商, 模型）条目插到最前面，其余仍作为
-    失败兜底；带图请求只留视觉后端。
+    失败兜底；带图请求只留视觉后端。带图时如果选中的后端自己支持视觉，仍然
+    置顶（否则模型看了图就被换到优先级靠前的另一个后端）；不支持视觉的自然被
+    过滤掉，退回按优先级的视觉后端。
     """
     backends = get_backends_for_tier(cfg)
-    if (backend_name or model) and not requires_vision:
+    if backend_name or model:
         chosen = None
         for b in backends:
             if backend_name and b.get("name") != backend_name:
@@ -1527,6 +1542,10 @@ def call_llm_with_tools(
                 text, calls, error = _call_anthropic_tools(
                     backend, system_prompt, tool_messages, tools
                 )
+            # 空响应（无文本、无工具调用）不算成功：换下一个后端兜底，
+            # 别把空字符串当最终回答返回给循环。
+            if not error and not (text or "").strip() and not calls:
+                error = "模型返回空内容（没有文本也没有工具调用）"
             _meter.record(
                 backend=backend.get("name", "?"),
                 model=model_name,
@@ -1620,6 +1639,7 @@ def run_tool_loop(
         max_steps = max(max_steps, int(loop_cfg.get("hardware_max_steps")
                                        or HW_DEFAULT_STEPS))
     hw_nudges = 0
+    empty_retries = 0
     write_done = False
     read_after_write = False
     verify_nudged = False
@@ -1652,7 +1672,7 @@ def run_tool_loop(
         try:
             import cortexia_abort
             if cortexia_abort.is_aborted(task_id or None):
-                return "操作已中止。", trace
+                return cortexia_abort.abort_message(task_id or None), trace
         except Exception:
             pass
         messages = _clear_old_tool_results(messages)
@@ -1678,6 +1698,18 @@ def run_tool_loop(
         if error:
             return f"ERROR: {error}", trace
         if not calls:
+            # 空响应（文本为空、也没调工具）：模型没给出任何可用输出，
+            # 直接当最终回答会让整轮以空消息结束（前几轮空转就是这么来的）。
+            if not (text or "").strip():
+                if empty_retries < EMPTY_RESPONSE_RETRIES:
+                    empty_retries += 1
+                    _emit({"type": "phase", "phase": "retry",
+                           "detail": f"模型返回空响应，重试 {empty_retries}/{EMPTY_RESPONSE_RETRIES}"})
+                    # 不追加空 assistant 消息（Anthropic 会跳过空内容导致连续 user）
+                    messages.append({"role": "user", "content": _EMPTY_RESPONSE_NUDGE})
+                    continue
+                return _EMPTY_RESPONSE_FALLBACK.format(calls=total_calls), trace
+            empty_retries = 0
             # 硬件设计长流程中途停下 → 拉回继续做，别把进度汇报当最终回答
             if (hardware_flow and hw_nudges < HW_FLOW_NUDGE_LIMIT
                     and _stalled_hardware(text)):
@@ -1703,6 +1735,7 @@ def run_tool_loop(
                           "确认改动真的落盘，再继续。]")
             return (text or "") + notice, trace
         messages.append({"role": "assistant", "content": text, "tool_calls": calls})
+        empty_retries = 0
 
         for call in calls:
             if total_calls >= max_calls:
@@ -1716,7 +1749,7 @@ def run_tool_loop(
             try:
                 import cortexia_abort
                 if cortexia_abort.is_aborted(task_id or None):
-                    return "操作已中止。", trace
+                    return cortexia_abort.abort_message(task_id or None), trace
             except Exception:
                 pass
             executed = False
@@ -1760,18 +1793,29 @@ def run_tool_loop(
                 "preview": _event_preview(result),
             })
             if result.get("aborted"):
-                return "操作已中止。", trace
+                return cortexia_abort.abort_message(task_id or None), trace
             messages.append({
                 "role": "tool",
                 "tool_call_id": call["id"],
                 "content": _tool_result_text(result, session_id=session_id, tool_name=name),
             })
 
-            # 工具返回截图路径时，如果主模型能看图就把图附上。
-            if isinstance(result, dict) and vision_capable:
+            # 工具返回截图路径时：配置了图片识别模型就先走 vision.recognize（流式里能看到
+            # 这次模型调用），识别结果作为文字回给主模型；主模型本身能看图时再把原图附上。
+            if isinstance(result, dict):
                 image_paths = result.get("image_paths") or result.get("_images") or []
-                if image_paths:
-                    parts: list = [{"type": "text", "text": "这是刚截取的屏幕，请结合图像判断。"}]
+                vision_ready = False
+                try:
+                    import cortexia_llm_ops as _vops
+                    vision_ready = bool(
+                        _vops.enabled()
+                        and (_vops.operation_configured("vision.recognize", cfg) or vision_capable)
+                    )
+                except Exception:
+                    _vops = None
+                    vision_ready = False
+                if image_paths and (vision_capable or vision_ready):
+                    parts: list = []
                     for raw_path in image_paths[:2]:
                         try:
                             from cortexia_files import _encode_image_part
@@ -1781,9 +1825,32 @@ def run_tool_loop(
                             part = None
                         if part:
                             parts.append(part)
-                    if len(parts) > 1:
-                        messages.append({"role": "user", "content": parts})
-                        requires_vision = True
+                    if parts:
+                        vision_text = ""
+                        if vision_ready and _vops is not None:
+                            try:
+                                vision_text = _vops.call_operation(
+                                    "vision.recognize",
+                                    "你是图像理解助手。只描述图中能确认的内容，不要猜测。",
+                                    [{"type": "text", "text": (
+                                        f"工具 {name} 返回了一张图片。请识别可见文字、标注、"
+                                        "界面元素、表格/图表和布局，供主模型继续判断。")}, *parts],
+                                    requires_vision=True,
+                                ) or ""
+                                if str(vision_text).startswith("ERROR:"):
+                                    vision_text = ""
+                            except Exception:
+                                vision_text = ""
+                        hint = "这是刚截取的屏幕，请结合图像判断。"
+                        if vision_text.strip():
+                            hint = (f"工具 {name} 返回的图片识别结果：\n{vision_text.strip()}\n\n"
+                                    + hint)
+                        if vision_capable:
+                            messages.append({"role": "user", "content": [
+                                {"type": "text", "text": hint}, *parts]})
+                            requires_vision = True
+                        else:
+                            messages.append({"role": "user", "content": hint})
 
             if reminder:
                 messages.append({"role": "user", "content": reminder})
@@ -1859,7 +1926,9 @@ def run_tool_loop(
         backend_name=loop_backend, model=loop_model)
     if error:
         return f"ERROR: {error}", trace
-    text = text or ""
+    text = (text or "").strip()
+    if not text:
+        return _EMPTY_RESPONSE_FALLBACK.format(calls=total_calls), trace
     if requires_delivery and not write_done and not hardware_flow:
         text += ("\n\n[未完成实际修改：本轮没有调用写入工具，"
                  "以上只是说明，不是已落盘的改动。]")
