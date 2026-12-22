@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """cortexia_desktop_entry — 桌面版 Python 后端的统一入口（PyInstaller 打包目标）
 
-打包成 cortexia-backend.exe 后，Electron 主进程用两种方式调用：
+打包成 cortexia-backend.exe 后，Electron 主进程用三种方式调用：
     cortexia-backend.exe api --port 8765      # 常驻 API 服务
     cortexia-backend.exe cli chain stats      # 一次性 CLI（BFF 写操作用）
+    cortexia-backend.exe daemon               # 主动守护进程（含空闲后台工作者）
 
 与源码运行的区别只有两处：
 1. 代码在 exe 内部（sys._MEIPASS），数据根由 CORTEXIA_HOME 指定
@@ -44,10 +45,15 @@ def _run_cli(argv: list[str]) -> None:
     runpy.run_path(str(CODE_DIR / "cortexia-ai.py"), run_name="__main__")
 
 
+def _run_daemon(argv: list[str]) -> None:
+    sys.argv = ["cortexia_proactive_daemon.py", *argv]
+    runpy.run_path(str(CODE_DIR / "cortexia_proactive_daemon.py"), run_name="__main__")
+
+
 def main() -> None:
     argv = sys.argv[1:]
     if not argv:
-        print("用法: cortexia-backend api [--port N] | cli <子命令> ...")
+        print("用法: cortexia-backend api [--port N] | cli <子命令> ... | daemon")
         sys.exit(2)
 
     mode, rest = argv[0], argv[1:]
@@ -55,6 +61,8 @@ def main() -> None:
         _run_api(rest)
     elif mode == "cli":
         _run_cli(rest)
+    elif mode == "daemon":
+        _run_daemon(rest)
     else:
         print(f"未知模式: {mode}")
         sys.exit(2)

@@ -1876,6 +1876,74 @@ export interface ExternalAgentTestResult {
   error?: string;
 }
 
+export interface WorkerConfig {
+  enabled: boolean;
+  idle_minutes: number;
+  desktop_idle_minutes: number;
+  respect_quiet_hours: boolean;
+  max_battery_percent: number;
+  max_cpu_percent: number;
+  api_url: string;
+  poll_seconds: number;
+  window_minutes: number;
+  max_tasks_per_window: number;
+  max_minutes_per_window: number;
+  max_steps: number;
+  max_tool_calls: number;
+  task_timeout_seconds: number;
+  max_searches: number;
+  max_pages: number;
+  max_page_chars: number;
+  daily_token_budget: number;
+  push_results: boolean;
+  auto_confirm: boolean;
+  auto_confirm_min_sources: number;
+  max_generated_per_scan: number;
+  max_queue: number;
+  generate_interval_minutes: number;
+  inject_recent_hours: number;
+  inject_max: number;
+  allow_web: boolean;
+  allow_local: boolean;
+  max_attempts: number;
+  idea_task_days: number;
+}
+
+export interface WorkerTaskView {
+  id: string;
+  title: string;
+  kind?: string;
+  source?: string;
+  priority?: number;
+  status?: string;
+  created_at?: string;
+  finished_at?: string;
+  summary?: string;
+  note_path?: string;
+  confidence?: string;
+  attempts?: number;
+  feedback?: { score?: number; accepted?: boolean; note?: string };
+}
+
+export interface WorkerStatus {
+  ok: boolean;
+  enabled: boolean;
+  paused: boolean;
+  config: WorkerConfig;
+  counts: Record<string, number>;
+  queued: WorkerTaskView[];
+  recent: WorkerTaskView[];
+  state: {
+    paused: boolean;
+    last_tick: string;
+    last_task: Record<string, unknown>;
+    last_generate_at: string;
+    source_scores: Record<string, number>;
+    daily_usage: Record<string, number>;
+  };
+  days_usage: number;
+}
+
 function parseCliJson(output: string): unknown {
   const text = output.trim();
   // 只取最后一行 JSON（CLI 可能在前面的日志里混入花括号）
@@ -1896,6 +1964,42 @@ function parseCliJson(output: string): unknown {
 export async function getExternalAgentSettings(): Promise<ExternalAgentSettings> {
   const output = await runCli(['external-agent', 'show'], 30_000);
   return parseCliJson(output) as ExternalAgentSettings;
+}
+
+export async function getWorkerStatus(): Promise<WorkerStatus> {
+  const output = await runCli(['worker', 'status', '--json'], 30_000);
+  const parsed = parseCliJson(output) as WorkerStatus & { error?: string };
+  if (parsed.ok === false) throw new Error(parsed.error || '读取后台工作者状态失败');
+  return parsed;
+}
+
+export async function saveWorkerConfig(
+  patch: Record<string, unknown>
+): Promise<WorkerStatus> {
+  const output = await runCli(
+    ['worker', 'config', '--json', JSON.stringify(patch ?? {})],
+    30_000
+  );
+  const parsed = parseCliJson(output) as { ok?: boolean; error?: string };
+  if (parsed.ok === false) throw new Error(parsed.error || '保存后台工作者配置失败');
+  return getWorkerStatus();
+}
+
+export async function workerAction(
+  action: 'accept' | 'dismiss' | 'pause' | 'resume' | 'feedback',
+  taskId?: string,
+  vote?: 'up' | 'down'
+): Promise<WorkerStatus> {
+  if (action === 'pause' || action === 'resume') {
+    await runCli(['worker', action], 30_000);
+    return getWorkerStatus();
+  }
+  const args = ['worker', action, String(taskId || '')];
+  if (action === 'feedback') args.push(vote === 'down' ? 'down' : 'up');
+  const output = await runCli(args, 60_000);
+  const parsed = parseCliJson(output) as { ok?: boolean; error?: string };
+  if (parsed.ok === false) throw new Error(parsed.error || '后台任务操作失败');
+  return getWorkerStatus();
 }
 
 export async function saveExternalAgentSettings(

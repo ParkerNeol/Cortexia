@@ -33,7 +33,7 @@ CST = timezone(timedelta(hours=8))
 DEFAULT_CONFIG = {
     "enabled": True,
     "quiet_hours": ["23:00", "07:30"],
-    "daily_caps": {"reminder": 6, "weather": 8, "digest": 1, "brief": 1, "idea": 1},
+    "daily_caps": {"reminder": 6, "weather": 8, "digest": 1, "brief": 1, "idea": 1, "research": 2},
     "channels": {"wecom": True, "desktop": True},
     "weather": {
         "provider": "open-meteo",
@@ -435,7 +435,7 @@ def _channels_for(cfg: dict, explicit: list[str] | None = None) -> list[str]:
 # 入队
 # ---------------------------------------------------------------------------
 
-_DEFAULT_EXPIRY_HOURS = {"reminder": 24, "weather": 24, "digest": 24, "brief": 12}
+_DEFAULT_EXPIRY_HOURS = {"reminder": 24, "weather": 24, "digest": 24, "brief": 12, "research": 48}
 
 
 def _new_item_id(now: datetime) -> str:

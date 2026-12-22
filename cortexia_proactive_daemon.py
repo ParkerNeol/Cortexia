@@ -209,6 +209,14 @@ def run_forever(interval: int = 60, root: str | Path | None = None,
     try:
         with outbox.file_lock(lock, timeout=0.2):
             _log("守护进程已启动", root)
+            # 空闲后台工作者：独立线程按空闲门控跑研究/整理任务
+            try:
+                import cortexia_worker
+
+                cortexia_worker.start_worker_thread(root, dry_run=dry_run)
+                _log("后台工作者线程已启动", root)
+            except Exception as exc:  # noqa: BLE001
+                _log(f"后台工作者启动失败: {exc}", root)
             while True:
                 now = outbox.now_cst()
                 try:
@@ -245,6 +253,18 @@ def status(root: str | Path | None = None, now: datetime | None = None) -> dict:
     base["component_hub"] = {
         "low_stock": len(component_hub.low_stock(root)),
     }
+    try:
+        import cortexia_worker
+
+        wstate = cortexia_worker.load_state(root)
+        base["worker"] = {
+            "enabled": bool(cortexia_worker.load_worker_config(root).get("enabled", True)),
+            "paused": bool(wstate.get("paused")),
+            "tasks": cortexia_worker.task_counts(root),
+            "last_tick": wstate.get("last_tick") or "",
+        }
+    except Exception:
+        pass
     return base
 
 
