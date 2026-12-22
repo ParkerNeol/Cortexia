@@ -26,6 +26,7 @@ enables:
   - sch_audit
   - pcb_route
   - pcb_clear_routing
+  - pcb_recreate
   - pcb_audit
   - pcb_state
   - pcb_sync_schematic
@@ -51,7 +52,7 @@ enables:
 # 硬件方案设计（eda 插件 + 嘉立创EDA）
 
 工具：`eda_*` 驱动本机嘉立创EDA专业版（lceda-pro CLI），`ch_*` 查元器件库库存。
-产出全部落在 `workspace/项目/<项目名>/`：方案文档、工程目录（.eprj3）、导出文件。
+产出全部落在 `workspace/项目/<项目名>/`：方案文档、数据手册、工程目录（.eprj3）、导出文件。开工先用 `project_create` 建好这个项目目录（新建、续做、旧目录不见了都先建）；所有写盘只写这里，导出目录用绝对路径 `D:/Desktop/Cortexia/workspace/项目/<项目名>/`，**不要写 `workspace/exports/`**。EDA 工程本身落在 `eda_paths` 的 projects 目录，建好后把工程路径写进方案/README。
 
 ## 流程
 
@@ -68,7 +69,7 @@ enables:
    注意 `updateComponents` 的 `Value` 只改原理图显示值，BOM 仍按器件号；真要换料必须用 `sch_replace_components`，否则原理图写 2.2k、BOM 还是 10k。
 7. 原理图排版：先 `sch_read` 看器件和网络标签，再 `sch_layout`（显式传 `groups` 最稳；不给就自动分区）。它会按功能画分区框、区内排开器件、把标签拉到引线末端并错开，装不下时自动升图幅（A4→A3→A2→A1）。落盘后自动跑一次 `sch_audit`，`counts` 全 0 才算过。
 8. PCB：按「PCB 绘制流程」七步走（构思布局 → 摆件 → 布线/必要过孔 → 铺铜 → 补地过孔 → 顶层丝印 → DRC 清零）；`pcb_state` 看现状，`pcb_sync_schematic` 同步网表，细则见下节。
-9. 导出：优先 `pcb_export({dir, formats})` 一次导出 Gerber/BOM/坐标（目录必须绝对路径、用 / 分隔；同名文件不会被覆盖，要重导先删旧文件）。要单独调时用 `sch_ManufactureData.getNetlistFile('x','Protel2')`、`getBomFile('x','csv')`、`pcb_ManufactureData.getGerberFile` 等，配 `sys_FileSystem.saveFileToFileSystem(完整文件路径, file)`；返回 false 说明同名文件已存在或没权限。
+9. 导出：优先 `pcb_export({dir, formats})` 一次导出 Gerber/BOM/坐标（`dir` 传 `D:/Desktop/Cortexia/workspace/项目/<项目名>/`，绝对路径、用 / 分隔；同名文件不会被覆盖，要重导先删旧文件）。`pcb_export` 被客户端外部交互权限挡住时，改走 `sch_ManufactureData.getNetlistFile('x','Protel2')`、`getBomFile('x','csv')`、`pcb_ManufactureData.getGerberFile` 等配 `sys_FileSystem.saveFileToFileSystem(完整文件路径, file)` 逐个导出，文件照样写到同一项目目录，不要改到 `workspace/exports/`；返回 false 说明同名文件已存在或没权限。
 10. 收尾：汇报工程路径、导出文件、DRC 结果、未解决项。`eda_close` 只关自己开的会话。
 
 ## 电路计算与 ERC 预检（jlc/）
@@ -113,7 +114,7 @@ enables:
 - 一个工程可能同时有两个 alive 会话（一个 `path:null` 的空壳）。只对 path 指向工程目录的那个动手；`eda_sessions` 只列 alive，别把空壳当环境异常。
 - 别每轮重新确认环境。工具定义用一次 `tool_search` 的 `select:` 批量取（列出要用的 eda_/sch_/pcb_ 名），不要一个工具搜一次；API 签名本文和模板已给，别反复 `eda_doc_api`（一次设计 3~5 次以内，签名不确定才查）。建工程、放置、打标、DRC 各一个 invoke，脚本内部循环；`eda_invoke` 只用于本文没封装的一次性操作，别拿它逐个试 API。
 - 旧会话放的器件可能缺 device/footprint 绑定，DRC 报 `MISSDEVICE` / `MISSFOOTPRINT`；用 `sch_SourcePrimitiveComponent.replace` 传 `primitiveId + 工程三件套 + libraryUuid + name` 重绑，位号和 Unique ID 保留。
-- `createBoard(schUuid, pcbUuid)` 返回的名字可能与工程树不一致；用 `schematic.uuid === schUuid` 去 `info.data` 找 board。写 Source 后 `waitForPersistReady({projectId, timeoutMs:60000})` 再 `save()`；DRC/网表前 `waitForAllDocsConsistent()`。
+- `createBoard(schUuid, pcbUuid)` 返回的名字可能与工程树不一致；用 `schematic.uuid === schUuid` 去 `info.data` 找 board。写 Source 后 `waitForPersistReady({projectId, timeoutMs:60000})` 再 `save()`；DRC/网表前 `waitForAllDocsConsistent()`。删掉板子里的 PCB 重新画（或板子没有 PCB 要补一块）用 `pcb_recreate`，不要手试参数：EDA 没有「给已有 Board 直接挂新 PCB」的 API（`createPcb({boardName})` 无效）；实测序列是删旧 PCB → `createPcb()` 建游离 PCB → `createBoard(原理图实体 UUID, PCB UUID)`（返回名带后缀）→ `modifyBoardName` 改回原板名，每步后 `waitForReady()` 回读；重建后是空板，接着 `pcb_sync_schematic` 导入器件再布局布线。
 - PCB 坐标单位是 **mil**。板框必须用 `pcb_MathPolygon.createPolygon` + `pcb_PrimitivePolyline.create('', 11, polygon, 10, false)`（层 11 = BOARD_OUTLINE）；`pcb_PrimitiveLine` 不支持板框层。PCB 规范：只查「PCB 绘制流程」第 7 步的硬项，`pcb_audit` 逐条返回 ok/测量值，失败项直接说原因：`silkscreen_outside_board` / `silkscreen_on_pad` / `silkscreen_overlap`（丝印）、`text_orientation_uniform`（文字方向 0°/90°）、`via_on_pad`（过孔压焊盘）、`via_on_silkscreen`（过孔压丝印）、`inductor_keepout`（电感/磁珠下方走线/过孔/缺禁布区）、`pour_board_outline`（铺铜没贴板框线）、`via_in_pour`（同网过孔落在铺铜外）、`routing_complete`（还没布通的网）、`pad_short`（异网焊盘重叠，真短路）、`component_overlap`（器件外框重叠）。后两条和丝印类是摆放问题，直接 `pcb_place` 自动消解或 `pcb_move` 调；要手工微调才用 `pcb_layout` 拿坐标配 `pcb_move`。`pcb_ca_place` 用网络连线代价做基础目标，可传 `groups`（从原理图功能分区整理）与 `relations`（分区间 near/left_of/right_of/above/below 软关系），只提供偏好，不设固定距离；不传时不套核心居中/连接器贴边/去耦锚点模板。默认 `apply=false` 只看方案和 score，认可后再 `apply=true`；只有用户明确要求锁定器件才传 `fixed`（锁定件不参与可行性判定，自身越界/重叠只在 `fixed_violations` 提示；apply 被拦时看 `apply_blocked.violations` 里的位号+原因）。不要用走线去迁就，也别自己读 pad 属性（`c.pads` 是空属性，坐标全是 0）。手写 JS 时签名是 `await eda.pcb_PrimitiveComponent.modify(primitiveId, {x, y, rotation})`，改完必须 `get(primitiveId)` 回读才看得到新值；`doc api` 查文档用大写类名 `PCB_PrimitiveComponent`，运行时的类名是小写。位号字/丝印文字用 `pcb_move_text`（底层 `pcb_PrimitiveAttribute.modify(id, {x, y, rotation})` / `pcb_PrimitiveString.modify`）：锚点 (x,y) 是文字框一角，字号 45 时 rot 0 框=[x,x+45]×[y,y+45]，rot 90 框=[x-45,x]×[y,y+45]，不知道锚点就传 cx/cy 让工具按外框中心换算；`pcb_layout` 的 `texts` 和 `pcb_audit` 失败项 `items` 里都有图元 id、锚点、rotation、bbox。
 - `pcb_route` 直接在会话里下线段和过孔，没有作业模型；铺铜严格贴板框中心线，过孔选位避让丝印与焊盘，结束时自动统一文字方向；整体重布先 `clear_existing=true`，否则旧走线会被当成障碍。只清走线/过孔（保留器件、板框、铺铜）用 `pcb_clear_routing`，不要翻 `eda_doc_api` 手拼 `clearRouting`。内层 GND 平面 + 自动选出的主电源平面（3V3/VDD 这类，按板上网络选），电源/地 SMD 焊盘自动打短线+过孔接平面。编辑器自带的自动布线效果差，不用。空工程直接调 `pcb_ManufactureData.getBomFile` 会挂住，先导入器件再导出。
 - `pcb_check_drc` 的 `items[].message` 已填好对象类型/编号/网络（`pos_mil` 是位置），按它修：`Board Outline : eN to SMD Pad (...): Cx_y distance is 0mil` 表示器件挂出板框，`pcb_move` 挪回板内或 `pcb_set_outline` 扩板框后重布；`SMD Pad (GND): U1_1 is disconnected` / `Via (GND): eN is disconnected` 是焊盘/过孔没接到同网铜（焊盘出板框铺铜盖不到、stub 过孔不在平面铜里或平面被切开），先把器件挪回板内，再用 `pcb_route(clear_existing=true)` 整体重布并 `pcb_check_drc` 复核；别手删 Teardrop/Region 图元，删泪滴只会把一条 DRC 换成另一条。器件出板框、丝印压焊盘（`pcb_audit` 的 `silkscreen_on_pad`，如 `attr:C1×F1.2` 是 C1 位号字压到 F1 焊盘，用 `pcb_move_text` 挪 C1 位号字）要在 `pcb_review(stage=during)` 阶段就修，别带着这类失败项去布线。`saveFileToFileSystem` 不覆盖已有文件，子目录先 `createDirectoryInFileSystem`；下单 API 只返回 URL，不要自动打开，先问用户。
@@ -148,4 +149,4 @@ await eda.sch_SourceDocument.waitForPersistReady({ projectId: ctx.projectId, tim
 
 - lceda-pro CLI 不支持 SPICE 仿真、电磁/热仿真、3D 光追导出；需要这些要明说。AI 生成的原理图必须用网表/DRC 验证，不能只看 `ok:true`；`sch_Drc.check(false,false,true)` 取详细条目，写脚本前用 `eda_doc_api` 确认签名。jlc 脚本的 44 条 PCB 审计规则不纳入验收，只做计算与 ERC。
 
-最后校验: 2026-12-21
+最后校验: 2026-12-22
