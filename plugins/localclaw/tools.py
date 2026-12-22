@@ -105,12 +105,28 @@ def _verify_after(args: dict, window: str = "") -> dict:
     }
 
 
+# 会驱动桌面（移动鼠标/键盘/切窗口/跑脚本或 mission）的工具。执行期间标记为
+# 桌面自动化，让 Esc 不受"前台必须是 Cortexia 窗口"的限制。
+_AUTOMATION_TOOLS = {
+    "claw_mission", "claw_mission_resume", "claw_script",
+    "claw_browser_navigate", "claw_uia_action", "claw_click", "claw_double_click",
+    "claw_type", "claw_press", "claw_scroll", "claw_hotkey", "claw_drag",
+    "claw_paste", "claw_click_element", "claw_activate_window", "claw_launch",
+}
+
+
 def execute(tool_name: str, args: dict, ctx) -> dict:
     from cortexia_localclaw.window_guard import WindowBlocked
 
     args = args or {}
     try:
-        result = _execute(tool_name, args, ctx)
+        if tool_name in _AUTOMATION_TOOLS:
+            import cortexia_abort
+
+            with cortexia_abort.automation():
+                result = _execute(tool_name, args, ctx)
+        else:
+            result = _execute(tool_name, args, ctx)
     except WindowBlocked as exc:
         return _fail(str(exc))
     if isinstance(result, dict) and result.get("ok") and args.get("expect"):

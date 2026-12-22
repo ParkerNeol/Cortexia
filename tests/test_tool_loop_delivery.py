@@ -216,6 +216,49 @@ def test_repeated_tool_failure_forces_strategy_change():
     print("  [OK] 同一工具连续失败会被强制换策略并暂停")
 
 
+def test_empty_response_is_retried_then_falls_back():
+    # 模型返回空文本 + 无工具调用时不能当最终回答直接结束
+    responses = [("", [], "")] * 8
+    text, trace, calls = _run("用户消息：把 PCB 重新布局", responses)
+    assert not calls
+    assert text.strip(), "空回答必须有兜底文案"
+    assert "没有返回最终回答" in text, text
+    print("  [OK] 连续空响应有兜底文案")
+
+    # 空一次后重试能恢复
+    responses = [("", [], ""), ("布局已调整完。", [], "")]
+    text, trace, calls = _run("用户消息：把 PCB 重新布局", responses)
+    assert text == "布局已调整完。", text
+    print("  [OK] 空响应后重试可恢复")
+
+
+def test_call_llm_with_tools_fails_over_on_empty():
+    backends = [{"name": "a", "type": "anthropic", "model": "m1"},
+                {"name": "b", "type": "anthropic", "model": "m2"}]
+    replies = iter([("", [], ""), ("好的", [{"id": "1", "name": "x", "input": {}}], "")])
+    seen = []
+
+    class FakeMeter:
+        def set_backend_hint(self, *a, **k):
+            pass
+
+        def record(self, **k):
+            seen.append((k.get("backend"), k.get("ok"), k.get("error")))
+
+    orig = (cx._select_call_backends, cx._call_anthropic_tools, cx._meter)
+    cx._select_call_backends = lambda *a, **k: backends
+    cx._call_anthropic_tools = lambda backend, system_prompt, msgs, tools: next(replies)
+    cx._meter = FakeMeter()
+    try:
+        text, calls, error = cx.call_llm_with_tools({}, "sys", [], [{"name": "x"}])
+    finally:
+        cx._select_call_backends, cx._call_anthropic_tools, cx._meter = orig
+    assert error == "" and text == "好的" and calls, (text, calls, error)
+    assert seen[0][0] == "a" and seen[0][1] is False, seen
+    assert seen[1][0] == "b" and seen[1][1] is True, seen
+    print("  [OK] 空响应视为失败并切换后端")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0

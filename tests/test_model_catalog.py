@@ -114,6 +114,10 @@ def test_select_call_backends_prefers_configured_op():
                                       backend_name="beta", model="beta-capable")
     assert vision and all(e.get("supports_vision") for e in vision), vision
     assert "beta-capable" not in [e["model"] for e in vision], vision
+    # 选中的后端自己能看图时，带图请求仍然优先用它，不被优先级更靠前的视觉后端顶掉
+    vision_pref = cx._select_call_backends(cfg, requires_vision=True,
+                                           backend_name="alpha", model="alpha-capable")
+    assert [e["model"] for e in vision_pref] == ["alpha-capable"], vision_pref
 
 
 def test_tier_fallback_to_all_models():

@@ -128,6 +128,8 @@ hiddenimports += ["xlrd"]
 hiddenimports += ["fitz", "pptx", "bs4"]
 hiddenimports += collect_submodules("pptx")
 hiddenimports += collect_submodules("bs4")
+# PCB 板图渲染（cortexia_pcb_render）依赖 Pillow
+hiddenimports += collect_submodules("PIL")
 try:
     datas += collect_data_files("docx")
 except Exception:

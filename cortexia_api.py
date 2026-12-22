@@ -754,15 +754,16 @@ TOOL_SEARCH_SCHEMA = {
             "query": {
                 "type": "string",
                 "description": (
-                    "查询。三种写法：select:名字1,名字2 精确取；"
-                    "关键词 按名字和描述匹配；+必须词 其余词 要求名字含必须词。"
+                    "查询。三种写法：select:名字1,名字2 精确取（一次列出全部要用的，"
+                    "不按 max_results 截断）；关键词 按名字和描述匹配；"
+                    "+必须词 其余词 要求名字含必须词。"
                 ),
             },
             "max_results": {
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 10,
-                "description": "最多返回几个，默认 5",
+                "description": "关键词搜索最多返回几个，默认 5；select: 不受此限",
             },
         },
         "required": ["query"],
@@ -788,7 +789,15 @@ def _search_deferred_tools(query: str, registry: dict, max_results: int = 5) -> 
         return []
     if q.startswith("select:"):
         names = [n.strip() for n in q[len("select:"):].split(",") if n.strip()]
-        return [registry[n] for n in names if n in registry][:max_results]
+        # select 是精确点名：全部返回，不受 max_results（默认 5）截断。
+        # 截断会让模型以为没加载到，反复 tool_search 同一批工具。
+        picked: list = []
+        seen: set[str] = set()
+        for n in names:
+            if n in registry and n not in seen:
+                seen.add(n)
+                picked.append(registry[n])
+        return picked
 
     required: list[str] = []
     terms: list[str] = []
@@ -1532,6 +1541,14 @@ def _tool_system_prompt(bundle: CapabilityBundle, skills: dict | None = None,
         "预计超过 1-2 分钟且结果可验收（能靠文件/测试/构建/明确答案判断）；"
         "不外派：需要链图/记忆/画像/日程的问题、几分钟内能答完的问答、"
         "有副作用且需要审批的操作（发消息、删文件、控制本机界面）。"
+        "硬规则（优先于上面所有判断）：凡是 PDF 或 PPT/PPTX 必须走 ext_dispatch 交给外部 agent 解析，"
+        "无论页数多少、无论能不能自己读、无论 token 花多少——用户明确说过 token 成本不是问题，"
+        "要的是精确信息；这一条覆盖「几分钟内能答完的问答不外派」和「小文件自己读」的惯例。"
+        "适用范围不限于用户上传的附件：硬件设计/选型时拿到的元器件数据手册（datasheet）、"
+        "以及任何工具下载或生成到工作区的 PDF/PPT，同样一律派给外部 agent 解析。"
+        "派发时任务描述要写明允许它自行安装并运行 pdftotext、python-pptx、pymupdf 或 OCR，"
+        "要求输出结构化全文加精确抽取（引脚定义、电气参数、极限值、表号图号页码），不做摘要压缩；"
+        "验收看输出的文本文件是否覆盖全篇。回来后只在结论层面做判断与入库，不复述原文。"
         "派发时任务描述必须自包含（路径、目标、验收方式），背景放 context；"
         "先回复用户「已派给 WorkBuddy，进度看顶部工作台」，再调 ext_dispatch；"
         "同一平台并发不超过 2 个。派发后用 ext_status 查进度，"
@@ -1553,6 +1570,8 @@ def _tool_system_prompt(bundle: CapabilityBundle, skills: dict | None = None,
         "\n\n附件：用户上传过的文件会复制到 附件/。用户问「之前那个文件/截图」时，"
         "先查会话日志里的 [附件] 行（原文件 → 附件/路径），或用 glob_files/list_dir "
         "在 附件/ 按文件名/日期找，找到后直接用 read_file 读取。"
+        "但附件若是 PDF 或 PPT/PPTX，不要自己 read_file 解析，按上面的外派硬规则"
+        "直接派给外部 agent，只有其他格式才自己读。"
     )
     if plan_mode:
         prompt += (
@@ -1971,15 +1990,35 @@ def _process_chat_inner(message: str, history: list | None = None,
                     limit = 5
                 hits = _search_deferred_tools(query, deferred_registry, limit)
                 loaded = []
+                already = []
                 for schema in hits:
                     sname = str(schema.get("name") or "")
                     if not sname:
                         continue
                     if all(item.get("name") != sname for item in loop_tools):
                         loop_tools.append(schema)
-                    loaded.append(sname)
+                        loaded.append(sname)
+                    else:
+                        already.append(sname)
+                q_sel = query.strip()
+                missing = []
+                if q_sel.startswith("select:"):
+                    active_names = {item.get("name") for item in loop_tools}
+                    missing = [n.strip() for n in q_sel[len("select:"):].split(",")
+                               if n.strip() and n.strip() not in deferred_registry
+                               and n.strip() not in active_names]
                 if hits:
                     result = {"loaded": loaded, "tools": hits, "ok": True}
+                    if already:
+                        result["already_loaded"] = already
+                        result["hint"] = "这些工具已经在上下文里，直接调用即可，不用再 tool_search"
+                    if missing:
+                        result["missing"] = missing
+                elif missing:
+                    result = {
+                        "loaded": [], "tools": [], "missing": missing, "ok": False,
+                        "hint": "这些名字不在延迟工具表里：检查拼写，或改用关键词搜索；常驻工具本来就直接可用",
+                    }
                 else:
                     # 内置工具（write_file/apply_patch/execute_command）不在插件注册表里，
                     # 模型搜不到会误判“没有写入能力”。这里显式说明是被模式挡了。
@@ -2653,22 +2692,45 @@ async def chat_stream(req: ChatRequest):
         queue: asyncio.Queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
 
-        def on_event(event: dict) -> None:
-            # 从工作线程投递到事件循环
-            loop.call_soon_threadsafe(queue.put_nowait, event)
+        def push(event: dict) -> None:
+            # 从工作线程投递到事件循环；客户端断开后循环可能已关闭，收尾不能因此中断
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, event)
+            except RuntimeError:
+                pass
 
-        def run() -> tuple[str, dict, dict]:
+        def on_event(event: dict) -> None:
+            push(event)
+
+        def run() -> None:
             _mark_session_job(session_id, 1)
             try:
-                return _process_chat(
-                    req.message, history, req.allow_tools, mode,
-                    permission, session_id, files=req.files, on_event=on_event,
-                    task_id=req.question_id or "",
-                )
-            except Exception as exc:
-                traceback.print_exc()
-                PERMISSION_BROKER.reject_scope(session_id)
-                return f"处理出错: {exc}", {}, {}
+                try:
+                    response, intent, cloud_result = _process_chat(
+                        req.message, history, req.allow_tools, mode,
+                        permission, session_id, files=req.files, on_event=on_event,
+                        task_id=req.question_id or "",
+                    )
+                except Exception as exc:
+                    traceback.print_exc()
+                    PERMISSION_BROKER.reject_scope(session_id)
+                    response, intent, cloud_result = f"处理出错: {exc}", {}, {}
+                # 收尾在工作线程里做：SSE 客户端中途断开时生成器会被取消，
+                # 放在生成器里的 _finalize_chat 就不会执行，这一轮既不写会话历史
+                # 也不落 _sessions 日志，看起来像任务凭空消失。
+                try:
+                    final = _finalize_chat(session_id, req, response, intent, cloud_result)
+                    payload = {
+                        "type": "response",
+                        "response": final.response,
+                        "session_id": final.session_id,
+                        "question_id": final.question_id,
+                        "intent": final.intent,
+                    }
+                except Exception as exc:
+                    traceback.print_exc()
+                    payload = {"type": "error", "error": str(exc)}
+                push(payload)
             finally:
                 _mark_session_job(session_id, -1)
                 if req.question_id:
@@ -2680,10 +2742,10 @@ async def chat_stream(req: ChatRequest):
 
         sem = _session_sem(session_id)
 
-        def run_release() -> tuple[str, dict, dict]:
+        def run_release() -> None:
             sem.acquire()
             try:
-                return run()
+                run()
             finally:
                 sem.release()
 
@@ -2697,29 +2759,17 @@ async def chat_stream(req: ChatRequest):
             if getter in done:
                 event = getter.result()
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if event.get("type") in ("response", "error"):
+                    return
                 continue
             getter.cancel()
             # task 已完成，把队列里剩余事件排空
             while not queue.empty():
                 event = queue.get_nowait()
                 yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if event.get("type") in ("response", "error"):
+                    return
             break
-
-        try:
-            response, intent, cloud_result = task.result()
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)}, ensure_ascii=False)}\n\n"
-            return
-
-        final = _finalize_chat(session_id, req, response, intent, cloud_result)
-        payload = {
-            "type": "response",
-            "response": final.response,
-            "session_id": final.session_id,
-            "question_id": final.question_id,
-            "intent": final.intent,
-        }
-        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -2739,9 +2789,9 @@ async def abort_current_operation(task_id: Optional[str] = None):
     import cortexia_abort
 
     if task_id:
-        cortexia_abort.abort_task(task_id)
+        cortexia_abort.abort_task(task_id, source="任务取消")
         return {"status": "aborted", "task_id": task_id}
-    cortexia_abort.abort()
+    cortexia_abort.abort(source="远程急停 /abort")
     return {"status": "aborted"}
 
 

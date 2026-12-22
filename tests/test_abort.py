@@ -76,6 +76,61 @@ def test_readonly_mode_blocks_action():
     assert result.get("denied") is True, result
 
 
+def test_abort_source_tracked():
+    ab.reset()
+    ab.abort(source="远程急停 /abort")
+    try:
+        assert ab.abort_source() == "远程急停 /abort"
+        assert "远程急停" in ab.abort_message()
+        try:
+            ab.check()
+            assert False, "应该抛 Aborted"
+        except ab.Aborted as exc:
+            assert "远程急停" in str(exc)
+    finally:
+        ab.reset()
+    assert ab.abort_source() == ""
+
+
+def test_abort_task_source_isolated():
+    ab.reset()
+    ab.abort_task("q1", source="任务取消")
+    try:
+        assert ab.is_aborted("q1") and not ab.is_aborted("q2")
+        assert "任务取消" in ab.abort_message("q1")
+        assert ab.abort_source() == ""
+    finally:
+        ab.clear_task("q1")
+
+
+def test_automation_context():
+    ab.reset()
+    assert not ab.automation_active()
+    with ab.automation():
+        assert ab.automation_active()
+        with ab.automation():
+            assert ab.automation_active()
+        assert ab.automation_active()
+    assert not ab.automation_active()
+
+
+def test_foreground_scope_ignores_other_windows():
+    """Esc 只在 Cortexia 前台或桌面自动化中生效：普通窗口不算。"""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return
+    buf = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, buf, 512)
+    if "cortexia" in buf.value.lower():
+        return  # 当前正好是 Cortexia 前台，跳过
+    assert ab._foreground_is_cortexia() is False
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

@@ -614,7 +614,8 @@ def run(goal: str, success_criteria: str = "", window: str = "",
         allow_irreversible=bool(allow_irreversible),
     )
     _save(state)
-    return _run(state)
+    with cortexia_abort.automation():
+        return _run(state)
 
 
 def resume(mission_id: str, extra_steps: int = 6,
@@ -631,4 +632,5 @@ def resume(mission_id: str, extra_steps: int = 6,
     state.reason = ""
     # 续跑重新给一轮宏观预算
     state.macro_ticks = 0
-    return _run(state)
+    with cortexia_abort.automation():
+        return _run(state)
