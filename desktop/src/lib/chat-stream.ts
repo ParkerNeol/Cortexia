@@ -34,6 +34,8 @@ export interface TaskSnapshot {
   finalResponse: string | null;
   finalIntent: IntentInfo | null;
   error: string | null;
+  /** 是否被用户主动取消 */
+  cancelled?: boolean;
   /** 回复是否已经投递进会话消息列表 */
   delivered: boolean;
 }
@@ -51,6 +53,7 @@ export interface TaskSnapshot {
 type Listener = (taskId: string, snap: TaskSnapshot) => void;
 
 const tasks = new Map<string, TaskSnapshot>();
+const controllers = new Map<string, AbortController>();
 const listeners = new Set<Listener>();
 const MAX_TASKS = 60;
 
@@ -141,6 +144,26 @@ export function markTaskDelivered(taskId: string): void {
   persistSnapshot(snap);
 }
 
+/** 用户主动取消任务：断开前端流，并立即给一个明确的“已中断”结果。 */
+export function cancelStream(taskId: string): void {
+  const ctrl = controllers.get(taskId);
+  if (ctrl) {
+    try {
+      ctrl.abort();
+    } catch {
+      // 已结束的 controller 忽略
+    }
+    controllers.delete(taskId);
+  }
+  const snap = tasks.get(taskId);
+  if (!snap || !snap.active) return;
+  snap.active = false;
+  snap.cancelled = true;
+  if (snap.finalResponse == null) snap.finalResponse = '已中断当前操作。';
+  snap.error = null;
+  notify(taskId);
+}
+
 /** 丢弃某个会话已结束的任务状态（会话列表历史清理时用） */
 export function clearSessionTasks(sessionId: string): void {
   for (const [id, snap] of tasks) {
@@ -201,10 +224,13 @@ async function runStream(opts: StartOptions): Promise<void> {
   const { taskId } = opts;
   const st = tasks.get(taskId);
   if (!st) return;
+  const ctrl = new AbortController();
+  controllers.set(taskId, ctrl);
   try {
     const res = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: ctrl.signal,
       body: JSON.stringify({
         message: opts.message,
         sessionId: opts.sessionId,
@@ -263,8 +289,15 @@ async function runStream(opts: StartOptions): Promise<void> {
     st.active = false;
   } catch (err) {
     st.active = false;
-    st.error = err instanceof Error ? err.message : String(err);
+    if (ctrl.signal.aborted || st.cancelled) {
+      st.cancelled = true;
+      if (st.finalResponse == null) st.finalResponse = '已中断当前操作。';
+      st.error = null;
+    } else {
+      st.error = err instanceof Error ? err.message : String(err);
+    }
   } finally {
+    if (controllers.get(taskId) === ctrl) controllers.delete(taskId);
     notify(taskId);
   }
 }

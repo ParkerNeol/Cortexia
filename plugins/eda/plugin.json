@@ -509,7 +509,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；板内挖槽/安装孔下方自动避让。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）每个焊盘加网络名丝印、把位号字挪到所属器件旁。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认自动小幅调整牵涉失败网络的器件位置（可传 layout_fixed 锁定器件、auto_adjust_layout=false 关闭）后重试，再决定是否升四层。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）每个焊盘加网络名丝印、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -544,6 +544,25 @@
           "clear_existing": {
             "type": "boolean",
             "description": "布线前清掉已有走线和过孔，默认 false；重跑自己的布线时传 true"
+          },
+          "auto_adjust_layout": {
+            "type": "boolean",
+            "description": "布不通时自动小幅调整相关器件位置后重试，默认 true"
+          },
+          "layout_rounds": {
+            "type": "integer",
+            "description": "自动调整布局并重试的轮数上限，默认 2"
+          },
+          "layout_step": {
+            "type": "number",
+            "description": "自动调整布局的平移步长 mil，默认 25"
+          },
+          "layout_fixed": {
+            "type": "array",
+            "description": "自动调整布局时不允许移动的位号（连接器、电感/晶振本来就不移动）",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
@@ -814,7 +833,7 @@
     },
     {
       "name": "pcb_place_designators",
-      "description": "整理位号文字（Designator 属性）位置：把离所属器件超过 60mil、压焊盘/丝印线/别的文字/出板框、或方向不规范的位号字挪到所属器件外框旁最近的无冲突空位（优先 rot=0，放不下试 rot=90），保持不压焊盘/丝印线/其他文字/其他器件外框且不出板框。已经干净且贴在本器件旁的保持不动。默认 apply=true 直接改并保存。",
+      "description": "整理位号文字（Designator 属性）位置和字号：把离所属器件超过 60mil、压焊盘/丝印线/别的文字/出板框、或方向不规范的位号字挪到所属器件外框旁最近的无冲突空位（优先 rot=0，放不下试 rot=90）；原字号放不下时自动逐级缩小字号（保留能放下的最大字号），保持不压焊盘/丝印线/其他文字/其他器件外框且不出板框。已经干净且贴在本器件旁的保持不动。默认 apply=true 直接改并保存。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -982,7 +1001,7 @@
     },
     {
       "name": "pcb_ca_place",
-      "description": "PCB 候选布局：基于信号网连线代价优化器件位置；可传 groups（从原理图功能分区整理）和 relations（分区间软相对关系），同区靠近/区间方向只影响评分、不设硬距离。默认不改板（apply=false）；先看 planned、score 与冲突再决定是否 apply=true。fixed 只用于用户明确要求不动的器件；不再默认核心居中、连接器贴边或去耦距离约束。",
+      "description": "PCB 候选布局：基于信号网连线代价优化器件位置；可传 groups（从原理图功能分区整理）和 relations（分区间软相对关系），同区靠近/区间方向只影响评分、不设硬距离。连接器（J/CN/P/USB 等）自动约束贴到板边外沿，并按焊盘重心推断插口朝外（Type-C 等接口开口朝板外）。默认不改板（apply=false）；先看 planned、score 与冲突再决定是否 apply=true。fixed 只用于用户明确要求不动的器件；不再默认核心居中或去耦距离约束。",
       "input_schema": {
         "type": "object",
         "properties": {

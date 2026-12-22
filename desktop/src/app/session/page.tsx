@@ -19,6 +19,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PendingPermission, ToolMode } from '@/lib/python-backend';
 import {
+  cancelStream,
   listSessionTasks,
   markTaskDelivered,
   startStream,
@@ -885,6 +886,8 @@ export default function SessionPage() {
   }
 
   async function cancelTask(taskId: string) {
+    // 先断开前端流并立即显示“已中断”，再通知后端按 task_id 中止工具执行
+    cancelStream(taskId);
     try {
       await fetch('/api/abort', {
         method: 'POST',

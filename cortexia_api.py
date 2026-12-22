@@ -2813,26 +2813,43 @@ async def chat_stream(req: ChatRequest):
                 sem.release()
 
         task = loop.run_in_executor(None, run_release)
-
-        while True:
-            getter = asyncio.ensure_future(queue.get())
-            done, _ = await asyncio.wait(
-                {getter, task}, return_when=asyncio.FIRST_COMPLETED
-            )
-            if getter in done:
-                event = getter.result()
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                if event.get("type") in ("response", "error"):
-                    return
-                continue
-            getter.cancel()
-            # task 已完成，把队列里剩余事件排空
-            while not queue.empty():
-                event = queue.get_nowait()
-                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
-                if event.get("type") in ("response", "error"):
-                    return
-            break
+        finished = False
+        try:
+            while True:
+                getter = asyncio.ensure_future(queue.get())
+                done, _ = await asyncio.wait(
+                    {getter, task}, timeout=10.0, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    # 长时间无事件（例如在布线）时发 SSE 注释心跳，避免客户端 body timeout
+                    getter.cancel()
+                    yield ": keepalive\n\n"
+                    continue
+                if getter in done:
+                    event = getter.result()
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    if event.get("type") in ("response", "error"):
+                        finished = True
+                        return
+                    continue
+                getter.cancel()
+                # task 已完成，把队列里剩余事件排空
+                while not queue.empty():
+                    event = queue.get_nowait()
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    if event.get("type") in ("response", "error"):
+                        finished = True
+                        return
+                finished = True
+                break
+        finally:
+            # 客户端中途断开（刷新/取消/网络错误）：让仍在后台执行的任务真正中止
+            if not finished and req.question_id:
+                try:
+                    import cortexia_abort
+                    cortexia_abort.abort_task(req.question_id, source="客户端连接断开")
+                except Exception:
+                    pass
 
     return StreamingResponse(
         event_stream(),

@@ -103,6 +103,19 @@ def test_abort_task_source_isolated():
         ab.clear_task("q1")
 
 
+def test_plugin_tool_respects_task_abort():
+    ab.reset()
+    ab.clear_task("q-plugin")
+    ab.abort_task("q-plugin", source="任务取消")
+    try:
+        ctx = WorkspaceToolContext(VAULT_DIR, ToolPermission("trust"), task_id="q-plugin")
+        result = ctx._execute_plugin_tool("eda_status", {})
+        assert result.get("aborted") is True, result
+        assert "任务取消" in str(result.get("error")), result
+    finally:
+        ab.clear_task("q-plugin")
+
+
 def test_automation_context():
     ab.reset()
     assert not ab.automation_active()

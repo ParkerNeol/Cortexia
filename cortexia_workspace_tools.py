@@ -1271,7 +1271,7 @@ class WorkspaceToolContext:
 
         import cortexia_abort
         try:
-            cortexia_abort.check()
+            cortexia_abort.check(self.task_id or None)
         except cortexia_abort.Aborted as exc:
             return {"error": str(exc), "aborted": True}
 

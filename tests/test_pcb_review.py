@@ -551,6 +551,165 @@ def test_move_text_wiring():
     print("  [OK] pcb_move_text 只挪指定文字并回读，空列表报错")
 
 
+def test_route_board_adjusts_layout_on_failed_net():
+    data = {
+        "components": [
+            _comp("U1", 150, 150, 40, 40, _comp_pads([("1", "SIG", 150, 150)])),
+            _comp("U2", 750, 150, 40, 40, _comp_pads([("1", "SIG", 750, 150)])),
+        ],
+        "silk": [], "cutouts": [], "holes": [],
+    }
+    box = {"minX": 0, "minY": 0, "maxX": 1000, "maxY": 500}
+    names = ("board_box", "snapshot", "set_drc_clearance", "ensure_keepout_regions",
+             "ensure_copper_layers", "_build_router", "_power_stubs", "_emit",
+             "ensure_surface_pours", "_stitch_vias", "_rebuild", "normalize_text",
+             "label_connector_pins", "place_designators", "move_components")
+    saved = {n: getattr(pcb, n) for n in names}
+    build_calls = []
+    moved_seen = []
+
+    def fake_build(cur_data, opts):
+        failed = len(build_calls) == 0
+        build_calls.append(failed)
+        stats = {"SIG": {"pads": 2, "edges": 0 if failed else 1, "ok": not failed}}
+        return [], [], stats, [], box
+
+    try:
+        pcb.board_box = lambda sid: box
+        pcb.snapshot = lambda sid: copy.deepcopy(data)
+        pcb.set_drc_clearance = lambda *a, **k: None
+        pcb.ensure_keepout_regions = lambda *a, **k: None
+        pcb.ensure_copper_layers = lambda *a, **k: False
+        pcb._build_router = fake_build
+        pcb._power_stubs = lambda pads, opts, avoid_segs=(), avoid_vias=(): ([], [])
+        pcb._emit = lambda *a, **k: {"created": 0, "failed": 0, "errors": []}
+        pcb.ensure_surface_pours = lambda *a, **k: {}
+        pcb._stitch_vias = lambda *a, **k: []
+        pcb._rebuild = lambda sid: True
+        pcb.normalize_text = lambda *a, **k: {"count": 0}
+        pcb.label_connector_pins = lambda *a, **k: {"created": 0, "existing": 0, "planned": []}
+        pcb.place_designators = lambda *a, **k: {"count": 0, "skipped": 0, "unresolved": []}
+        pcb.move_components = lambda sid, moves, post_text=True: (
+            moved_seen.extend(moves) or {"moved": [dict(m, ok=True) for m in moves], "failed": []})
+        res = pcb.route_board("sid", layers=2, auto_adjust_layout=True, layout_rounds=1)
+    finally:
+        for n, v in saved.items():
+            setattr(pcb, n, v)
+    assert len(build_calls) == 2, build_calls
+    assert moved_seen, "应该尝试移动失败网络的器件"
+    adj = res["layout_adjustment"]
+    assert adj["enabled"] and adj["rounds"] and adj["rounds"][0]["kept"], adj
+    assert res["failed_nets"] == [], res
+    print("  [OK] 布线失败自动调整器件位置并重试")
+
+
+def test_router_aborts_by_task_id():
+    import cortexia_abort as ab
+    ab.reset()
+    ab.clear_task("rt-task")
+    ab.abort_task("rt-task", source="任务取消")
+    try:
+        with pcb._task_scope("rt-task"):
+            try:
+                pcb._build_router(DATA, {"box": BOX})
+                assert False, "已取消的任务应该中止布线"
+            except ab.Aborted as exc:
+                assert "任务取消" in str(exc)
+    finally:
+        ab.clear_task("rt-task")
+    print("  [OK] 布线器按 task_id 响应中止")
+
+
+def test_router_avoids_netless_pad():
+    nc_pad = {"number": "1", "net": "", "x": 200, "y": 100, "layer": 1,
+              "bb": {"minX": 180, "minY": 80, "maxX": 220, "maxY": 120}}
+    data = {
+        "components": [
+            _comp("U1", 100, 100, 20, 20, _comp_pads([("1", "SIG", 100, 100)])),
+            _comp("NC1", 200, 100, 40, 40, [nc_pad]),
+            _comp("U2", 300, 100, 20, 20, _comp_pads([("1", "SIG", 300, 100)])),
+        ],
+        "lines": [], "vias": [], "silk": [],
+    }
+    box = {"minX": 0, "minY": 0, "maxX": 400, "maxY": 200}
+    segs, vias, stats, pads, _ = pcb._build_router(
+        data, {"box": box, "clearance": 4.0, "skip_nets": []})
+    assert stats["SIG"]["ok"], stats
+    assert any(p.get("_obstacle_only") for p in pads), pads
+    pad_rect = {"minX": 180, "minY": 80, "maxX": 220, "maxY": 120}
+    tol = 8.0 / 2 + 4.0
+    bad = [s for s in segs if pcb._seg_hits_rect(s["a"], s["b"], pad_rect, tol=tol)]
+    assert not bad, bad
+    print("  [OK] 无网络焊盘作为障碍参与避让")
+
+
+def test_designator_font_shrinks_to_fit():
+    d = {
+        "components": [_comp("U1", 100, 100, 100, 100, [])],
+        "silk": [{
+            "id": "a1", "kind": "attr", "layer": 3, "text": "U1", "key": "Designator",
+            "parent": "u1", "x": 200, "y": 20, "rotation": 0, "font_size": 45.0, "line_width": 6.3,
+            "bbox": {"minX": 200, "minY": 20, "maxX": 245, "maxY": 65},
+        }],
+        "lines": [], "vias": [],
+    }
+    d["components"][0]["id"] = "u1"
+    box = {"minX": 0, "minY": 0, "maxX": 200, "maxY": 200}
+    res = _with_stubs(lambda: pcb.place_designators("sid", apply=False), d, box=box)
+    assert res["planned"], res
+    item = res["planned"][0]
+    assert item["font_size"] < 45.0 and item["font_size"] >= pcb.DESIGNATOR_MIN_FONT, item
+    assert item["line_width"] < 6.3, item
+    js = pcb._PLACE_TEXT_JS % '[]'
+    assert "fontSize" in js and "cur % 360" in js and "%%" not in js, js[:200]
+    print("  [OK] 位号空间不足时自动缩小字号")
+
+
+def test_ca_connector_snaps_to_edge_and_faces_out():
+    d = {
+        "components": [
+            _comp("U1", 200, 250, 100, 100, _comp_pads([("1", "SIG", 200, 250)])),
+            _comp("J1", 700, 250, 100, 60, _comp_pads([("1", "SIG", 680, 250)])),
+        ],
+        "lines": [], "vias": [], "silk": [],
+    }
+    res = _with_stubs(lambda: pcb.ca_place(
+        "sid", grid_step=50, stride=100, iterations=0), d)
+    planned = {m["designator"]: m for m in res["planned"]}
+    assert "J1" in planned, res["planned"]
+    moved = pcb._ca_shift_comp(d["components"][1], planned["J1"]["x"] - 700, planned["J1"]["y"] - 250)
+    assert pcb._ca_connector_edge_ok(moved, BOX), moved
+    assert abs(moved["bbox"]["maxX"] - BOX["maxX"]) <= 1.0, moved
+    interior = pcb._ca_shift_comp(d["components"][1], 0.0, 0.0)
+    violations = pcb._ca_layout_violations({"J1": interior}, BOX)
+    assert violations and violations[0]["reason"] == "connector_not_at_edge", violations
+    print("  [OK] 连接器自动贴板边且插口朝外")
+
+
+def test_nudge_layout_for_failed_net_moves_closer():
+    d = {
+        "components": [
+            _comp("U1", 150, 150, 40, 40, _comp_pads([("1", "SIG", 150, 150)])),
+            _comp("U2", 750, 150, 40, 40, _comp_pads([("1", "SIG", 750, 150)])),
+        ],
+        "lines": [], "vias": [], "silk": [],
+    }
+    moves_seen = []
+    orig_move, orig_snap = pcb.move_components, pcb.snapshot
+    pcb.move_components = lambda sid, moves, post_text=True: (
+        moves_seen.extend(moves) or {"moved": [dict(m, ok=True) for m in moves], "failed": []})
+    pcb.snapshot = lambda sid: d
+    try:
+        moves, new_data = pcb._nudge_layout_for_routing("sid", d, BOX, ["SIG"], grid_step=25.0)
+    finally:
+        pcb.move_components, pcb.snapshot = orig_move, orig_snap
+    assert moves and moves_seen == moves, moves
+    by_des = {m["designator"]: m for m in moves}
+    assert "U1" in by_des and by_des["U1"]["x"] > 150, moves
+    assert "U2" in by_des and by_des["U2"]["x"] < 750, moves
+    print("  [OK] 布线失败时自动小幅调整相关器件位置")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0

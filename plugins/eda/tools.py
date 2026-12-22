@@ -307,6 +307,9 @@ def _pcb_render(root: Path):
 
 def execute(tool_name: str, args: dict, ctx) -> dict:
     root = _root(ctx)
+    tid = str(getattr(ctx, "task_id", "") or "")
+    import cortexia_abort
+    cortexia_abort.check(tid or None)
     try:
         if tool_name == "eda_status":
             doctor = _run(root, ["doctor"])
@@ -590,6 +593,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
             opts = {k: args[k] for k in ("grid_step", "iterations", "stride", "apply", "groups", "relations", "fixed") if args.get(k) is not None}
+            if tid:
+                opts["task_id"] = tid
             return _ok(**pcb.ca_place(sid, **opts))
 
         if tool_name == "pcb_layout":
@@ -615,6 +620,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             opts = {}
             if args.get("post_text") is not None:
                 opts["post_text"] = bool(args["post_text"])
+            if tid:
+                opts["task_id"] = tid
             return _ok(**pcb.move_components(sid, args.get("moves") or [], **opts))
 
         if tool_name == "pcb_move_text":
@@ -670,8 +677,10 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                     sid, apply=True if apply is None else bool(apply)))
             if tool_name == "pcb_place_designators":
                 apply = args.get("apply")
-                return _ok(**pcb.place_designators(
-                    sid, apply=True if apply is None else bool(apply)))
+                opts = {"apply": True if apply is None else bool(apply)}
+                if tid:
+                    opts["task_id"] = tid
+                return _ok(**pcb.place_designators(sid, **opts))
             if tool_name == "pcb_add_cutout":
                 opts = {}
                 if args.get("width") is not None:
@@ -716,6 +725,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
+            if tid:
+                return _ok(**pcb.clear_routing(sid, task_id=tid))
             return _ok(**pcb.clear_routing(sid))
 
         if tool_name == "pcb_recreate":
@@ -745,8 +756,11 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
             keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance",
-                    "clear_existing", "chunk", "layers")
+                    "clear_existing", "chunk", "layers", "auto_adjust_layout",
+                    "layout_rounds", "layout_step", "layout_fixed")
             opts = {k: args[k] for k in keys if args.get(k) is not None}
+            if tid:
+                opts["task_id"] = tid
             return _ok(**pcb.route_board(sid, **opts))
 
         if tool_name == "eda_search":
@@ -955,4 +969,6 @@ return { uuid: target, tabId: tabId, ready: !!ready };
 
         return _fail(f"未知工具: {tool_name}")
     except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, cortexia_abort.Aborted):
+            raise
         return _fail(f"{type(exc).__name__}: {exc}")

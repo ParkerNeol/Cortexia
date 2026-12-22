@@ -11,10 +11,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import math
+import os
 import re
 import subprocess
+import tempfile
+import time
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -33,12 +38,15 @@ INDUCTOR_PREFIXES = ("L", "FB")
 SILK_TOP, SILK_BOTTOM = 3, 4
 # 位号文字离所属器件外框的最大允许间距（mil）
 DESIGNATOR_MAX_GAP = 60.0
+# 位号丝印字号自适应：放不下时逐级缩小，最小字号（mil）
+DESIGNATOR_MIN_FONT = 12.0
+DESIGNATOR_FONT_SCALES = (1.0, 0.85, 0.72, 0.6, 0.5, 0.42, 0.35, 0.3)
 # 需要加脚位网络名丝印的连接器位号前缀
 PIN_LABEL_PREFIXES = ("J", "CN", "P", "USB", "CON", "HDR", "XH")
 PIN_LABEL_MAX_DIST = 80.0
 PIN_LABEL_FONT = 25.0
 # 路由模块版本号：插件热重载时靠它判断后端进程里缓存的旧模块要不要 reload
-_ROUTER_REV = 4
+_ROUTER_REV = 5
 try:
     _LOADED_MTIME = Path(__file__).stat().st_mtime
 except OSError:
@@ -89,17 +97,78 @@ try {
 """
 
 
+_TASK_ID: contextvars.ContextVar[str] = contextvars.ContextVar("pcb_router_task_id", default="")
+
+
+@contextlib.contextmanager
+def _task_scope(task_id: str | None):
+    token = _TASK_ID.set(str(task_id or ""))
+    try:
+        yield
+    finally:
+        _TASK_ID.reset(token)
+
+
+def _abort_check(task_id: str | None = None) -> None:
+    """当前任务被取消/Esc 中止时抛 cortexia_abort.Aborted。"""
+    try:
+        import cortexia_abort
+    except Exception:
+        return
+    tid = task_id if task_id is not None else _TASK_ID.get()
+    cortexia_abort.check(tid or None)
+
+
 def _invoke(session_id: str, code: str, timeout_ms: int = 60000) -> dict:
+    _abort_check()
     code = _ACTIVATE_PRELUDE + "\n" + code
     exe = _exe()
     if not Path(exe).is_file():
         raise RuntimeError(f"找不到 lceda-pro: {exe}")
-    proc = subprocess.run(
-        [exe, "invoke", "--session", session_id, "--code-file", "-", "--timeout", str(timeout_ms)],
-        input=code.encode("utf-8"), capture_output=True,
-        timeout=timeout_ms / 1000.0 + 30,
-    )
-    raw = proc.stdout.decode("utf-8", "replace").strip()
+    fd, tmp_path = tempfile.mkstemp(suffix=".js", prefix="cortexia_eda_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(code)
+        proc = subprocess.Popen(
+            [exe, "invoke", "--session", session_id, "--code-file", tmp_path,
+             "--timeout", str(timeout_ms)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        deadline = time.time() + timeout_ms / 1000.0 + 30.0
+        while True:
+            try:
+                out, err = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                try:
+                    _abort_check()
+                except BaseException:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    raise
+                if time.time() > deadline:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"lceda-pro 调用超时（{timeout_ms} ms）")
+        raw = out.decode("utf-8", "replace").strip()
+        stderr = err.decode("utf-8", "replace").strip()
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
     envelope = None
     for line in reversed(raw.splitlines()):
         line = line.strip()
@@ -110,8 +179,7 @@ def _invoke(session_id: str, code: str, timeout_ms: int = 60000) -> dict:
             except ValueError:
                 continue
     if envelope is None:
-        err = proc.stderr.decode("utf-8", "replace").strip()
-        raise RuntimeError(f"lceda-pro 返回非 JSON: {(raw or err)[:400]}")
+        raise RuntimeError(f"lceda-pro 返回非 JSON: {(raw or stderr)[:400]}")
     if not envelope.get("ok"):
         error = envelope.get("error") or {}
         raise RuntimeError(f"{error.get('code')}: {error.get('message')}")
@@ -228,9 +296,11 @@ async function pushSilk(layer, kind, item, text, extra) {
   if (!bb || bb.minX === undefined) return;
   const rec = { id: sid, kind, layer, text: text || "",
     bbox: { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY } };
-  // 文字/位号属性：记下锚点 (x, y) 和旋转，挪位号字时要用（bbox 随 rotation 变化）
+  // 文字/位号属性：记下锚点 (x, y)、旋转和字号，挪位号字/自适应缩字号时要用（bbox 随 rotation/字号变化）
   if (kind === "attr" || kind === "text") {
     try { rec.x = item.getState_X(); rec.y = item.getState_Y(); rec.rotation = item.getState_Rotation(); } catch (e) {}
+    try { const v = Number(item.getState_FontSize()); if (Number.isFinite(v) && v > 0) rec.font_size = v; } catch (e) {}
+    try { const v = Number(item.getState_LineWidth()); if (Number.isFinite(v) && v > 0) rec.line_width = v; } catch (e) {}
   }
   if (extra) Object.assign(rec, extra);
   out.silk.push(rec);
@@ -433,14 +503,20 @@ def _build_router(data, opts):
     skip = set(opts.get("skip_nets", ("GND",)))
 
     pads = []
+    obstacle_seq = 0
     for comp in data["components"]:
-        for p in comp["pads"]:
+        for raw_p in comp["pads"]:
+            w, h = _shape_wh(raw_p)
+            p = dict(raw_p)
             if not p.get("net"):
-                continue
-            w, h = _shape_wh(p)
-            p = dict(p)
+                # 无网络/机械焊盘同样是实体铜皮：必须作为障碍参与避让，否则走线会直接压过引脚
+                obstacle_seq += 1
+                p["net"] = f"__NC_{comp['designator']}_{p.get('number') or p.get('id') or obstacle_seq}"
+                p["_obstacle_only"] = True
             p.update({"w": w, "h": h, "th": p.get("layer") == 12,
-                      "designator": comp["designator"]})
+                      "designator": comp["designator"],
+                      "_rect": {"minX": p["x"] - w / 2.0, "minY": p["y"] - h / 2.0,
+                                "maxX": p["x"] + w / 2.0, "maxY": p["y"] + h / 2.0}})
             pads.append(p)
 
     box = opts.get("box")
@@ -462,11 +538,16 @@ def _build_router(data, opts):
                 via_block.add((ii, jj))
     nets = defaultdict(list)
     for p in pads:
+        if p.get("_obstacle_only"):
+            continue
         nets[p["net"]].append(p)
 
     exact = [{}, {}]
     block = [{}, {}]
     occ = [{}, {}]
+    # 过孔禁放区：vocc[li] 记录「该格放异网过孔会间距不足」的格（按过孔铜半径算，
+    # 不能用走线半宽算，否则走线会贴着异网过孔过 DRC）
+    vocc = [{}, {}]
 
     def mark(li, i, j, net):
         if g.inside(i, j):
@@ -474,20 +555,29 @@ def _build_router(data, opts):
             if cur is None or cur == net:
                 occ[li][(i, j)] = net
 
+    def mark_via(li, i, j, net):
+        if g.inside(i, j):
+            cur = vocc[li].get((i, j))
+            if cur is None or cur == net:
+                vocc[li][(i, j)] = net
+
+    # 栅格离散化误差余量：5mil 栅格上最近格心可能偏半个格，预留 0.75 格避免 DRC 擦边
+    grid_margin = step * 0.75
     for p in pads:
         net = p["net"]
         hw, hh = p["w"] / 2.0, p["h"] / 2.0
         li_list = [0, 1] if p["th"] else [p["layer"] - LAYER_TOP]
         li_list = [x for x in li_list if x in (0, 1)]
         i0, j0 = g.ci(p["x"]), g.cj(p["y"])
+        blk_x, blk_y = hw + clear + TRACK / 2 + grid_margin, hh + clear + TRACK / 2 + grid_margin
         for li in li_list:
             for di in range(-int(math.ceil(hw / step)), int(math.ceil(hw / step)) + 1):
                 for dj in range(-int(math.ceil(hh / step)), int(math.ceil(hh / step)) + 1):
                     if abs(di) * step <= hw + 0.01 and abs(dj) * step <= hh + 0.01:
                         exact[li][(i0 + di, j0 + dj)] = net
-            for di in range(-int(math.ceil((hw + clear + TRACK / 2) / step)), int(math.ceil((hw + clear + TRACK / 2) / step)) + 1):
-                for dj in range(-int(math.ceil((hh + clear + TRACK / 2) / step)), int(math.ceil((hh + clear + TRACK / 2) / step)) + 1):
-                    if abs(di) * step > hw + clear + TRACK / 2 + 0.01 or abs(dj) * step > hh + clear + TRACK / 2 + 0.01:
+            for di in range(-int(math.ceil(blk_x / step)), int(math.ceil(blk_x / step)) + 1):
+                for dj in range(-int(math.ceil(blk_y / step)), int(math.ceil(blk_y / step)) + 1):
+                    if abs(di) * step > blk_x + 0.01 or abs(dj) * step > blk_y + 0.01:
                         continue
                     cell = (i0 + di, j0 + dj)
                     cur = block[li].get(cell)
@@ -495,6 +585,12 @@ def _build_router(data, opts):
                         block[li][cell] = net
                     elif cur != net:
                         block[li][cell] = "__MIX__"
+            vhw, vhh = hw + 12.0 + clear + grid_margin, hh + 12.0 + clear + grid_margin
+            for di in range(-int(math.ceil(vhw / step)), int(math.ceil(vhw / step)) + 1):
+                for dj in range(-int(math.ceil(vhh / step)), int(math.ceil(vhh / step)) + 1):
+                    if abs(di) * step > vhw + 0.01 or abs(dj) * step > vhh + 0.01:
+                        continue
+                    mark_via(li, i0 + di, j0 + dj, net)
 
     # 板边禁布
     edge = opts.get("edge_clearance", 30.0)
@@ -537,6 +633,24 @@ def _build_router(data, opts):
             return True
         return False
 
+    def via_ok(net, i, j):
+        """(i, j) 处能否打异网间距合格的过孔：两层都要离异网铜（焊盘/走线/过孔）足够远，
+        且不压在自己的焊盘上、不落禁布区/丝印区。"""
+        if (i, j) in via_block or (i, j) in keepout_all:
+            return False
+        if net not in ("GND", "OSC_IN", "OSC_OUT") and (i, j) in keepout:
+            return False
+        for li2 in (0, 1):
+            b = block[li2].get((i, j))
+            if b is not None and b != net:
+                return False
+            t = vocc[li2].get((i, j))
+            if t is not None and t != net:
+                return False
+            if exact[li2].get((i, j)) == net:
+                return False
+        return True
+
     def neighbors(i, j):
         for di, dj, c in ((1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1),
                           (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142)):
@@ -562,7 +676,11 @@ def _build_router(data, opts):
             heapq.heappush(pq, (0.0, st))
         goals = {(gi, gj, li) for li in goal_layers}
         best = None
+        pops = 0
         while pq:
+            pops += 1
+            if (pops & 255) == 0:
+                _abort_check()
             d, st = heapq.heappop(pq)
             if d > dist.get(st, INF) + 1e-9:
                 continue
@@ -571,7 +689,7 @@ def _build_router(data, opts):
                 break
             i, j, li = st
             other = 1 - li
-            if (i, j) not in via_block and not is_blocked(other, i, j, net, width):
+            if via_ok(net, i, j) and not is_blocked(other, i, j, net, width):
                 nst = (i, j, other)
                 nd = d + via_cost
                 if nd < dist.get(nst, INF):
@@ -616,6 +734,7 @@ def _build_router(data, opts):
         routes = []
         fail = 0
         while remaining:
+            _abort_check()
             best = None
             bestd = None
             for a in connected:
@@ -635,17 +754,27 @@ def _build_router(data, opts):
                 remaining.remove(b)
                 continue
             routes.append((a, b, path))
-            rad = width / 2 + clr + TRACK / 2
+            rad = width / 2 + clr + TRACK / 2 + grid_margin
             k0 = int(math.ceil(rad / step))
+            # 过孔禁放区要按「本网络实际线宽」算，宽电源线（20~40mil）贴异网过孔
+            # 时 DRC 距离不够（用 TRACK/2 会漏掉 (width-TRACK)/2）
+            rad_v = 12.0 + clr + width / 2 + grid_margin
+            kv = int(math.ceil(rad_v / step))
+            rad_vv = 12.0 + clr + 12.0 + grid_margin
+            kvv = int(math.ceil(rad_vv / step))
             for k in range(1, len(path)):
                 i1, j1, l1 = path[k - 1]
                 i2, j2, l2 = path[k]
                 if l1 != l2:
                     for li2 in (l1, l2):
-                        for di in range(-k0, k0 + 1):
-                            for dj in range(-k0, k0 + 1):
-                                if di * di + dj * dj <= k0 * k0 + 0.25:
+                        for di in range(-kv, kv + 1):
+                            for dj in range(-kv, kv + 1):
+                                if di * di + dj * dj <= kv * kv + 0.25:
                                     mark(li2, i2 + di, j2 + dj, name)
+                        for di in range(-kvv, kvv + 1):
+                            for dj in range(-kvv, kvv + 1):
+                                if di * di + dj * dj <= kvv * kvv + 0.25:
+                                    mark_via(li2, i2 + di, j2 + dj, name)
                     continue
                 x0, y0 = g.x(i1), g.y(j1)
                 x1, y1 = g.x(i2), g.y(j2)
@@ -660,6 +789,15 @@ def _build_router(data, opts):
                             t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
                         if math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)) <= rad:
                             mark(l1, ci, cj, name)
+                for ci in range(min(i1, i2) - kv, max(i1, i2) + kv + 1):
+                    for cj in range(min(j1, j2) - kv, max(j1, j2) + kv + 1):
+                        px, py = g.x(ci), g.y(cj)
+                        if L2 <= 1e-9:
+                            t = 0.0
+                        else:
+                            t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
+                        if math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)) <= rad_v:
+                            mark_via(l1, ci, cj, name)
             connected.append(b)
             remaining.remove(b)
         return fail == 0, routes
@@ -717,6 +855,27 @@ def _build_router(data, opts):
         out.append(pts[-1])
         return out
 
+    def chamfer_safe(pts, name, width, clr, li):
+        """切角后的斜线不能切进异网焊盘/禁布区；不安全就退回直角折线。"""
+        tol = width / 2.0 + clr + 0.3
+        for p in pads:
+            if p["net"] == name:
+                continue
+            if not p["th"] and p["layer"] != LAYER_TOP + li:
+                continue
+            for k in range(1, len(pts)):
+                if _seg_hits_rect(pts[k - 1], pts[k], p["_rect"], tol=tol):
+                    return False
+        for ko in opts.get("keepouts") or []:
+            if not ko.get("all_nets") and name in ("GND", "OSC_IN", "OSC_OUT"):
+                continue
+            x0, y0, x1, y1 = ko["box"]
+            r = {"minX": x0, "minY": y0, "maxX": x1, "maxY": y1}
+            for k in range(1, len(pts)):
+                if _seg_hits_rect(pts[k - 1], pts[k], r, tol=width / 2.0 + 0.1):
+                    return False
+        return True
+
     notes = []
     # 电源网先布（两层模式下优先顶层宽线直连），信号网随后
     order = sorted((n for n in nets if n not in skip),
@@ -724,12 +883,14 @@ def _build_router(data, opts):
     route_map = {}
     stats = {}
     for name in order:
+        _abort_check()
         ok, routes = route_net(name)
         stats[name] = {"pads": len(nets[name]), "edges": len(routes), "ok": ok}
         route_map[name] = routes
 
     # 二次布线：失败网络用更小间距和线宽再挤一次（电源网不低于 20mil）
     for name in [n for n in order if not stats[n]["ok"]]:
+        _abort_check()
         wide = net_width.get(name) or _net_width(name, opts)
         if _is_power_net(name) and not _is_ground_net(name):
             w2 = max(20.0, wide * 0.6)
@@ -745,6 +906,7 @@ def _build_router(data, opts):
     vias = []
     for name in order:
         width = net_width.get(name) or _net_width(name, opts)
+        seg_clr = sens_clear if name in SENSITIVE else clear
         for a, b, path in route_map[name]:
             runs = []
             cur_layer = path[0][2]
@@ -760,8 +922,13 @@ def _build_router(data, opts):
                     cur.append([g.x(i), g.y(j)])
             cur.append([b["x"], b["y"]])
             runs.append((cur_layer, cur))
-            for li, pts in runs:
-                pts = chamfer(_simplify_pts(pts))
+            for li, raw_pts in runs:
+                base = _simplify_pts(raw_pts)
+                pts = chamfer(base)
+                if not chamfer_safe(pts, name, width, seg_clr, li):
+                    pts = chamfer(base, c=10.0)
+                    if not chamfer_safe(pts, name, width, seg_clr, li):
+                        pts = base
                 for k in range(1, len(pts)):
                     x1, y1 = pts[k - 1]
                     x2, y2 = pts[k]
@@ -1107,12 +1274,17 @@ def normalize_text(session_id: str, data: dict | None = None) -> dict:
     return {"count": len(changed), "changed": changed}
 
 
-def move_components(session_id: str, moves: list[dict], post_text: bool = True) -> dict:
+def move_components(session_id: str, moves: list[dict], post_text: bool = True,
+                    task_id: str | None = None) -> dict:
     """按位号移动/旋转器件。moves: [{designator, x?, y?, rotation?}]。
 
     modify 之后必须 get() 才能读到画布上的新值，这里已经带上了。
     挪完位置要重新布线，旧走线不会跟着动。
     """
+    if task_id is not None:
+        with _task_scope(task_id):
+            return move_components(session_id, moves, post_text=post_text, task_id=None)
+    _abort_check()
     cleaned = []
     for m in moves or []:
         if not isinstance(m, dict) or not str(m.get("designator") or "").strip():
@@ -1137,11 +1309,15 @@ def move_components(session_id: str, moves: list[dict], post_text: bool = True) 
             "designators": text_fix}
 
 
-def clear_routing(session_id: str) -> dict:
+def clear_routing(session_id: str, task_id: str | None = None) -> dict:
     """只清走线和过孔（保留器件、板框、铺铜），不布线。
 
     重新布局 / 重布前清空旧走线用这个，不要再翻 eda 文档手拼 clearRouting。
     """
+    if task_id is not None:
+        with _task_scope(task_id):
+            return clear_routing(session_id, task_id=None)
+    _abort_check()
     res = _invoke(session_id, _CLEAR, 600000) or {}
     return {
         "cleared": True,
@@ -1154,6 +1330,7 @@ def _emit(session_id, segs, vias, chunk=1200):
     total = {"created": 0, "failed": 0, "errors": []}
     items = [("s", s) for s in segs] + [("v", v) for v in vias]
     for start in range(0, len(items), chunk):
+        _abort_check()
         part = items[start:start + chunk]
         payload = {
             "segs": [x for k, x in part if k == "s"],
@@ -1559,14 +1736,16 @@ for (const it of items) {
   const rec = all.get(it.id);
   if (!rec) { out.push({ id: it.id, ok: false, error: '找不到文字' }); continue; }
   try {
+    const prop = {};
     if (it.rotation !== undefined && it.rotation !== null) {
       const cur = Number(rec.o.getState_Rotation() || 0);
-      const curN = ((cur % 360) + 360) % 360;
-      const wantN = ((it.rotation % 360) + 360) % 360;
-      if (Math.abs(curN - wantN) > 0.5) {
-        await modifyObj(rec, it.id, { rotation: it.rotation });
-      }
+      const curN = ((cur %% 360) + 360) %% 360;
+      const wantN = ((it.rotation %% 360) + 360) %% 360;
+      if (Math.abs(curN - wantN) > 0.5) prop.rotation = it.rotation;
     }
+    if (it.font_size !== undefined && it.font_size !== null) prop.fontSize = it.font_size;
+    if (it.line_width !== undefined && it.line_width !== null) prop.lineWidth = it.line_width;
+    if (Object.keys(prop).length) await modifyObj(rec, it.id, prop);
     let r = await getObj(rec, it.id);
     let bb = null;
     try { bb = await eda.pcb_Primitive.getPrimitivesBBox([it.id]); } catch (e) {}
@@ -1579,7 +1758,10 @@ for (const it of items) {
         try { bb = await eda.pcb_Primitive.getPrimitivesBBox([it.id]); } catch (e) {}
       }
     }
+    let outFs = null;
+    try { outFs = r.getState_FontSize ? Number(r.getState_FontSize()) : null; } catch (e) {}
     out.push({ id: it.id, ok: true, designator: it.designator || null,
+               font_size: outFs,
                x: r.getState_X(), y: r.getState_Y(), rotation: r.getState_Rotation(),
                bbox: bb ? { minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY } : null });
   } catch (e) {
@@ -1885,12 +2067,17 @@ def _designator_cands(comp: dict, w: float, h: float):
     return out
 
 
-def place_designators(session_id: str, data: dict | None = None, apply: bool = True) -> dict:
+def place_designators(session_id: str, data: dict | None = None, apply: bool = True,
+                      task_id: str | None = None) -> dict:
     """把位号文字摆到所属器件外框旁边（不压焊盘/丝印线/别的文字、不出板框、距离 ≤ 上限）。
 
     只处理 Designator 属性字；已经干净且贴在本器件旁的保持不动。挪动时优先 rot=0，
-    放不下再试 rot=90；返回 moved / unresolved。
+    放不下再试 rot=90；空间放不下时自动逐级缩小字号（较大字号优先），返回 moved / unresolved。
     """
+    if task_id is not None:
+        with _task_scope(task_id):
+            return place_designators(session_id, data=data, apply=apply, task_id=None)
+    _abort_check()
     data = data or snapshot(session_id)
     if not isinstance(data, dict) or not data.get("components"):
         return {"count": 0, "moved": [], "planned": [], "skipped": 0, "unresolved": []}
@@ -1932,6 +2119,7 @@ def place_designators(session_id: str, data: dict | None = None, apply: bool = T
     # 逐条处理；已移动/保留的文字外框实时更新到占用表
     cur_text_rects = {s.get("id"): dict(s["bbox"]) for s in text_items if s.get("id")}
     for owner, s in des_items:
+        _abort_check()
         comp = comp_by_des[owner]
         sid_ = s.get("id")
         bb = dict(s["bbox"])
@@ -1971,33 +2159,58 @@ def place_designators(session_id: str, data: dict | None = None, apply: bool = T
                     for o in text_items if o.get("id") != sid_ and (cur_text_rects.get(o.get("id")) or o.get("bbox"))]
         obs_comp = [_grow(c["bbox"], 2.0) for c in comps
                     if c.get("designator") != owner and c.get("bbox")]
+        try:
+            cur_fs = float(s.get("font_size") or 45.0)
+        except (TypeError, ValueError):
+            cur_fs = 45.0
+        if not math.isfinite(cur_fs) or cur_fs <= 0:
+            cur_fs = 45.0
+        try:
+            cur_lw = float(s.get("line_width") or max(3.0, cur_fs * 0.14))
+        except (TypeError, ValueError):
+            cur_lw = max(3.0, cur_fs * 0.14)
+        if not math.isfinite(cur_lw) or cur_lw <= 0:
+            cur_lw = max(3.0, cur_fs * 0.14)
         best = None
-        for rtry, (w, h) in ((0.0, (tw, th)), (90.0, (th, tw))):
-            for cx, cy, gap in _designator_cands(comp, w, h):
-                rect = _rect_at(cx, cy, w, h)
-                if not _inside_box(rect, box, 6.0):
-                    continue
-                if _hits_any(rect, obs_pads) or _hits_any(rect, obs_lines) \
-                        or _hits_any(rect, obs_text) or _hits_any(rect, obs_comp) \
-                        or _hits_any(rect, fixed_rects):
-                    continue
-                if _rect_gap(rect, comp["bbox"]) > DESIGNATOR_MAX_GAP:
-                    continue
-                ccx = (comp["bbox"]["minX"] + comp["bbox"]["maxX"]) / 2.0
-                ccy = (comp["bbox"]["minY"] + comp["bbox"]["maxY"]) / 2.0
-                score = math.hypot(cx - ccx, cy - ccy) + gap * 1.2 + (60.0 if rtry else 0.0)
-                if best is None or score < best[0]:
-                    best = (score, cx, cy, rtry, rect)
+        chosen_fs = cur_fs
+        # 字号从当前值逐级缩小，取能放下的最大字号（大字号优先可读性）
+        for scale_idx, scale in enumerate(DESIGNATOR_FONT_SCALES):
+            fs = cur_fs * scale
+            if scale_idx > 0 and fs < DESIGNATOR_MIN_FONT - 1e-6:
+                continue
+            w0, h0 = tw * scale, th * scale
+            for rtry, (w, h) in ((0.0, (w0, h0)), (90.0, (h0, w0))):
+                for cx, cy, gap in _designator_cands(comp, w, h):
+                    rect = _rect_at(cx, cy, w, h)
+                    if not _inside_box(rect, box, 6.0):
+                        continue
+                    if _hits_any(rect, obs_pads) or _hits_any(rect, obs_lines) \
+                            or _hits_any(rect, obs_text) or _hits_any(rect, obs_comp) \
+                            or _hits_any(rect, fixed_rects):
+                        continue
+                    if _rect_gap(rect, comp["bbox"]) > DESIGNATOR_MAX_GAP:
+                        continue
+                    ccx = (comp["bbox"]["minX"] + comp["bbox"]["maxX"]) / 2.0
+                    ccy = (comp["bbox"]["minY"] + comp["bbox"]["maxY"]) / 2.0
+                    score = math.hypot(cx - ccx, cy - ccy) + gap * 1.2 + (60.0 if rtry else 0.0)
+                    if best is None or score < best[0]:
+                        best = (score, cx, cy, rtry, rect)
+            if best is not None:
+                chosen_fs = fs
+                break
         if best is None:
             unresolved.append({"designator": owner, "id": sid_,
                                "gap_mil": round(gap_own, 1)})
             continue
         _, cx, cy, rtry, rect = best
         cur_text_rects[sid_] = rect
+        lw = max(2.0, cur_lw * chosen_fs / cur_fs)
         moved.append({"designator": owner, "id": sid_, "rotation": rtry,
+                      "font_size": round(chosen_fs, 1), "line_width": round(lw, 2),
                       "cx": round(cx, 2), "cy": round(cy, 2), "bbox": _bbox_out(rect)})
         payload.append({"id": sid_, "designator": owner, "cx": round(cx, 2),
-                        "cy": round(cy, 2), "rotation": rtry})
+                        "cy": round(cy, 2), "rotation": rtry,
+                        "font_size": round(chosen_fs, 2), "line_width": round(lw, 2)})
     applied = []
     if payload and apply:
         res = _invoke(session_id, _PLACE_TEXT_JS % json.dumps(payload, ensure_ascii=False), 240000) or []
@@ -2073,14 +2286,19 @@ def add_holes(session_id: str, holes: list[dict]) -> dict:
     return {"created": created, "failed": failed, "count": len(created)}
 
 
-def route_board(session_id: str, **opts) -> dict:
+def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     """给当前 PCB 布线：默认两层优先，只有布不通（或显式 layers=4）才升四层。
 
     两层模式：地网靠表层 GND 铺铜 + 地过孔连通；VCC3V3/VDD 等电源网在表层用
     20~40mil 线宽直接连线（不打过孔绕底层/内层，避免破坏地平面），不打孔走平面。
     四层模式（两层布不通时回退）：内层铺 GND 平面 + 主电源平面，电源/地 SMD 焊盘
     打短线+过孔接平面。收尾统一文字方向、给连接器焊盘加网络名丝印、把位号贴到器件旁。
+    布不通时默认自动小幅调整相关器件位置（auto_adjust_layout=false 可关）；支持任务中止。
     """
+    if task_id is not None:
+        with _task_scope(task_id):
+            return route_board(session_id, task_id=None, **opts)
+    _abort_check()
     cleared = None
     if opts.get("clear_existing"):
         cleared = _invoke(session_id, _CLEAR, 600000)
@@ -2091,27 +2309,31 @@ def route_board(session_id: str, **opts) -> dict:
         set_drc_clearance(session_id, float(opts.get("clearance", CLEAR)))
     opts.setdefault("box", board)
     data = snapshot(session_id)
-    # 晶振下方禁布：按 X1 的包围盒外扩
-    keepouts = []
-    for comp in data["components"]:
-        if opts.get("crystal_designator", "X1") == comp["designator"]:
-            bb = comp["bbox"]
-            keepouts.append({"box": [bb["minX"] - 40, bb["minY"] - 40, bb["maxX"] + 40, bb["maxY"] + 40]})
-    # 电感/磁珠下方禁止区域：不走线、不过孔、铺铜避开
-    keepout_boxes = []
-    for comp in data["components"]:
-        if _is_inductor(comp["designator"]):
-            body = _inductor_body_rect(comp)
-            ko_box = [body["minX"], body["minY"], body["maxX"], body["maxY"]]
-            keepouts.append({"box": ko_box, "all_nets": True})
-            keepout_boxes.append({"name": "KEEPOUT_" + comp["designator"], "box": ko_box})
-    # 板内挖槽和安装孔/通孔下方同样禁止走线过孔
-    for fe in (data.get("cutouts") or []) + (data.get("holes") or []):
-        bb = fe.get("bbox")
-        if not bb:
-            continue
-        ko_box = [bb["minX"], bb["minY"], bb["maxX"], bb["maxY"]]
-        keepouts.append({"box": ko_box, "all_nets": True})
+
+    def _collect_keepouts(cur_data):
+        kos = []
+        kboxes = []
+        # 晶振下方禁布：按 X1 的包围盒外扩
+        for comp in cur_data["components"]:
+            if opts.get("crystal_designator", "X1") == comp["designator"]:
+                bb = comp["bbox"]
+                kos.append({"box": [bb["minX"] - 40, bb["minY"] - 40, bb["maxX"] + 40, bb["maxY"] + 40]})
+        # 电感/磁珠下方禁止区域：不走线、不过孔、铺铜避开
+        for comp in cur_data["components"]:
+            if _is_inductor(comp["designator"]):
+                body = _inductor_body_rect(comp)
+                ko_box = [body["minX"], body["minY"], body["maxX"], body["maxY"]]
+                kos.append({"box": ko_box, "all_nets": True})
+                kboxes.append({"name": "KEEPOUT_" + comp["designator"], "box": ko_box})
+        # 板内挖槽和安装孔/通孔下方同样禁止走线过孔
+        for fe in (cur_data.get("cutouts") or []) + (cur_data.get("holes") or []):
+            bb = fe.get("bbox")
+            if not bb:
+                continue
+            kos.append({"box": [bb["minX"], bb["minY"], bb["maxX"], bb["maxY"]], "all_nets": True})
+        return kos, kboxes
+
+    keepouts, keepout_boxes = _collect_keepouts(data)
     ensure_keepout_regions(session_id, keepout_boxes)
     opts = dict(opts)
     opts.setdefault("keepouts", keepouts)
@@ -2144,13 +2366,68 @@ def route_board(session_id: str, **opts) -> dict:
     _configure(use_4)
     segs, vias, stats, pads, box = _build_router(data, opts)
     failed_nets = [n for n, s in stats.items() if not s["ok"]]
+    layout_rounds = []
+    max_layout_rounds = 0 if opts.get("auto_adjust_layout", True) is False else int(opts.get("layout_rounds", 2))
+    layout_fixed = set(opts.get("layout_fixed") or [])
+    crystal_des = opts.get("crystal_designator", "X1")
+
+    def _try_layout_adjust(round_no: int) -> bool:
+        nonlocal data, segs, vias, stats, pads, box, failed_nets
+        _abort_check()
+        before = list(failed_nets)
+        old_by_des = {c["designator"]: (float(c["x"]), float(c["y"])) for c in data["components"]}
+        moves, new_data = _nudge_layout_for_routing(
+            session_id, data, board, before, grid_step=float(opts.get("layout_step", 25.0)),
+            protected={crystal_des} | layout_fixed)
+        if not moves:
+            return False
+        data = new_data
+        opts["keepouts"], _ = _collect_keepouts(data)
+        opts["silk_boxes"] = [s["bbox"] for s in (data.get("silk") or []) if s.get("bbox")]
+        csegs, cvias, cstats, cpads, cbox = _build_router(data, opts)
+        new_failed = [n for n, s in cstats.items() if not s["ok"]]
+        entry = {"round": round_no, "moved": [m["designator"] for m in moves],
+                 "failed_before": before, "failed_after": new_failed, "kept": False}
+        if len(new_failed) < len(before):
+            segs, vias, stats, pads, box = csegs, cvias, cstats, cpads, cbox
+            failed_nets = new_failed
+            entry["kept"] = True
+            layout_rounds.append(entry)
+            return True
+        # 没改善就退回原位，避免把布局改坏
+        revert = []
+        for m in moves:
+            d = m["designator"]
+            if d in old_by_des:
+                revert.append({"designator": d, "x": old_by_des[d][0], "y": old_by_des[d][1]})
+        if revert:
+            try:
+                move_components(session_id, revert, post_text=False)
+            except Exception:  # noqa: BLE001
+                pass
+        data = snapshot(session_id)
+        opts["keepouts"], _ = _collect_keepouts(data)
+        opts["silk_boxes"] = [s["bbox"] for s in (data.get("silk") or []) if s.get("bbox")]
+        layout_rounds.append(entry)
+        return False
+
+    rounds_done = 0
+    while failed_nets and rounds_done < max_layout_rounds:
+        rounds_done += 1
+        if not _try_layout_adjust(rounds_done):
+            break
     # 两层优先：只有两层布不通（且没有显式要求 layers=2）才升四层走内层平面
     if failed_nets and not use_4 and want_layers != 2:
         use_4 = True
         upgraded = True
+        _abort_check()
         _configure(True)
         segs, vias, stats, pads, box = _build_router(data, opts)
         failed_nets = [n for n, s in stats.items() if not s["ok"]]
+        while failed_nets and rounds_done < max_layout_rounds:
+            rounds_done += 1
+            if not _try_layout_adjust(rounds_done):
+                break
 
     stubs, pvias = _power_stubs(pads, opts, avoid_segs=segs, avoid_vias=vias)
     segs.extend(stubs)
@@ -2190,6 +2467,11 @@ def route_board(session_id: str, **opts) -> dict:
             "drc_clearance_mil": opts.get("clearance", CLEAR),
             "normalized_texts": text_norm.get("count", 0),
             "pin_labels": pin_labels, "placed_designators": designators,
+            "layout_adjustment": {
+                "enabled": max_layout_rounds > 0,
+                "rounds": layout_rounds,
+                "moved": sorted({d for r in layout_rounds if r.get("kept") for d in r.get("moved") or []}),
+            },
             "cleared": cleared}
 
 
@@ -2660,6 +2942,95 @@ def _ca_edge_dist(comp: dict, box: dict) -> float:
                bb["minY"] - box["minY"], box["maxY"] - bb["maxY"])
 
 
+def _ca_is_connector(designator: str) -> bool:
+    return _designator_prefix(str(designator or "")) in CONNECTOR_PREFIXES
+
+
+def _ca_connector_open_dir(comp: dict) -> tuple[float, float] | None:
+    """连接器插口朝向：焊盘一般在尾部，插口朝向「焊盘重心 -> 外框中心」方向。"""
+    pads = [p for p in comp.get("pads", []) if p.get("x") is not None and p.get("y") is not None]
+    if not pads:
+        return None
+    bb = comp["bbox"]
+    cx, cy = (bb["minX"] + bb["maxX"]) / 2.0, (bb["minY"] + bb["maxY"]) / 2.0
+    px = sum(float(p["x"]) for p in pads) / len(pads)
+    py = sum(float(p["y"]) for p in pads) / len(pads)
+    dx, dy = cx - px, cy - py
+    if max(abs(dx), abs(dy)) < 1.0:
+        return None
+    if abs(dx) >= abs(dy):
+        return (1.0 if dx > 0 else -1.0, 0.0)
+    return (0.0, 1.0 if dy > 0 else -1.0)
+
+
+def _ca_connector_edge_ok(comp: dict, box: dict, tol: float = 1.0) -> bool:
+    """连接器必须在外框内且贴板边（按插口朝外的边判定）。"""
+    if not _ca_inside(comp, box, 0.0):
+        return False
+    bb = comp["bbox"]
+    dists = {"left": bb["minX"] - box["minX"], "right": box["maxX"] - bb["maxX"],
+             "top": bb["minY"] - box["minY"], "bottom": box["maxY"] - bb["maxY"]}
+    d = _ca_connector_open_dir(comp)
+    if d is None:
+        return min(dists.values()) <= tol + 1e-6
+    if d[0] > 0:
+        edge = "right"
+    elif d[0] < 0:
+        edge = "left"
+    elif d[1] > 0:
+        edge = "bottom"
+    else:
+        edge = "top"
+    return dists[edge] <= tol + 1e-6
+
+
+def _ca_connector_translations(comp: dict, box: dict, step: float) -> list[tuple[float, float]]:
+    """连接器候选平移：只能贴板边滑动，插口方向决定可贴哪条边。"""
+    bb = comp["bbox"]
+    x_lo = box["minX"] - bb["minX"]
+    x_hi = box["maxX"] - bb["maxX"]
+    y_lo = box["minY"] - bb["minY"]
+    y_hi = box["maxY"] - bb["maxY"]
+    out: list[tuple[float, float]] = []
+    seen = set()
+
+    def add(dx: float, dy: float) -> None:
+        key = (round(dx, 3), round(dy, 3))
+        if key not in seen:
+            seen.add(key)
+            out.append((dx, dy))
+
+    if _ca_connector_edge_ok(comp, box):
+        add(0.0, 0.0)
+    d = _ca_connector_open_dir(comp)
+    if d is None:
+        edges = ["right", "left", "bottom", "top"]
+    elif d[0] > 0:
+        edges = ["right"]
+    elif d[0] < 0:
+        edges = ["left"]
+    elif d[1] > 0:
+        edges = ["bottom"]
+    else:
+        edges = ["top"]
+    for edge in edges:
+        if edge in ("left", "right"):
+            dx = x_lo if edge == "left" else x_hi
+            if y_hi >= y_lo - 1e-6:
+                for dy in _ca_lattice(y_lo, y_hi, step):
+                    add(dx, dy)
+            else:
+                add(dx, (y_lo + y_hi) / 2.0)
+        else:
+            dy = y_lo if edge == "top" else y_hi
+            if x_hi >= x_lo - 1e-6:
+                for dx in _ca_lattice(x_lo, x_hi, step):
+                    add(dx, dy)
+            else:
+                add((x_lo + x_hi) / 2.0, dy)
+    return out
+
+
 def _ca_is_decouple(comp: dict) -> bool:
     """去耦电容：C 位号、两脚、一端接电源网（非地）、一端接地。不写死网络名。"""
     if _designator_prefix(comp["designator"]) != "C":
@@ -2699,7 +3070,10 @@ def _ca_wire_cost(members: list[dict], other_points: dict) -> float:
 def _ca_feasible(members: list[dict], states: dict, exclude: set[str],
                  box: dict) -> bool:
     for m in members:
-        if not _ca_inside(m, box, CA_EDGE):
+        is_conn = _ca_is_connector(m["designator"])
+        if not _ca_inside(m, box, 0.0 if is_conn else CA_EDGE):
+            return False
+        if is_conn and not _ca_connector_edge_ok(m, box):
             return False
         for d, other in states.items():
             if d in exclude:
@@ -2817,6 +3191,9 @@ def _ca_lattice(lo: float, hi: float, step: float) -> list[float]:
 
 def _ca_translations(unit: dict, comps: dict, box: dict, step: float) -> list[tuple[float, float]]:
     members = [comps[d] for d in unit["members"]]
+    connectors = [m for m in members if _ca_is_connector(m["designator"])]
+    if connectors:
+        return _ca_connector_translations(connectors[0], box, step)
     cx, cy = _ca_center(members[0])
     x_lo, x_hi = box["minX"] + CA_EDGE, box["maxX"] - CA_EDGE
     y_lo, y_hi = box["minY"] + CA_EDGE, box["maxY"] - CA_EDGE
@@ -2855,14 +3232,22 @@ def _ca_layout_violations(states: dict, box: dict, fixed: set[str] | None = None
     for comp in comps:
         if comp["designator"] in fixed:
             continue
-        if not _ca_inside(comp, box, CA_EDGE):
+        is_conn = _ca_is_connector(comp["designator"])
+        margin = 0.0 if is_conn else CA_EDGE
+        if not _ca_inside(comp, box, margin):
             bb = comp["bbox"]
             out.append({
                 "designator": comp["designator"],
                 "reason": "outside_board",
-                "detail": (f"越出板框安全边距 {CA_EDGE:g}：bbox "
+                "detail": (f"越出板框安全边距 {margin:g}：bbox "
                            f"({bb['minX']:.1f},{bb['minY']:.1f})-({bb['maxX']:.1f},{bb['maxY']:.1f})，"
                            f"板框 ({box['minX']:.1f},{box['minY']:.1f})-({box['maxX']:.1f},{box['maxY']:.1f})"),
+            })
+        elif is_conn and not _ca_connector_edge_ok(comp, box):
+            out.append({
+                "designator": comp["designator"],
+                "reason": "connector_not_at_edge",
+                "detail": "连接器没有贴到板边外沿，或插口朝向没有朝板外",
             })
     for i, comp in enumerate(comps):
         for other in comps[i + 1:]:
@@ -2887,12 +3272,19 @@ def _ca_states_feasible(states: dict, box: dict, fixed: set[str] | None = None) 
 def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_ITERS,
              stride: float = CA_STRIDE, apply: bool = False,
              groups: list[dict] | None = None, relations: list[dict] | None = None,
-             fixed: list[str] | None = None) -> dict:
+             fixed: list[str] | None = None, task_id: str | None = None) -> dict:
     """Optimize component positions using net length and optional soft zone preferences.
 
     Hard constraints are board bounds and component clearance. Groups and zone relations
     affect the score only; omitted components are optimized without a fixed role template.
+    Connectors are constrained to board edges and oriented with their opening outward.
     """
+    if task_id is not None:
+        with _task_scope(task_id):
+            return ca_place(session_id, grid_step=grid_step, iterations=iterations,
+                            stride=stride, apply=apply, groups=groups, relations=relations,
+                            fixed=fixed, task_id=None)
+    _abort_check()
     data = snapshot(session_id)
     box = board_box(session_id)
     if not box:
@@ -2912,8 +3304,10 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
 
     placements = []
     for pass_idx in range(CA_PASSES):
+        _abort_check()
         step = stride if pass_idx == 0 else grid_step
         for unit in units:
+            _abort_check()
             ds = set(unit["members"])
             current = [states[d] for d in ds]
             other_points = _ca_other_points(states, ds)
@@ -2941,8 +3335,10 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
 
     history = []
     for it in range(iterations):
+        _abort_check()
         moved = 0
         for unit in units:
+            _abort_check()
             ds = set(unit["members"])
             current = [states[d] for d in ds]
             if not _ca_feasible(current, states, ds, box):
@@ -3022,6 +3418,131 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
     return result
 
 
+def _nudge_layout_for_routing(session_id: str, data: dict, box: dict, failed_nets: list[str],
+                              grid_step: float = 25.0,
+                              protected: set[str] | None = None) -> tuple[list[dict], dict]:
+    """布线失败后的局部布局调整：只小幅平移牵涉失败网络的非连接器器件，
+
+    让失败网络的预计走线变短；不改善由调用方决定保留或回退。返回 (moves, 新快照)。
+    """
+    protected = set(protected or [])
+    failed = set(failed_nets or [])
+    comps = {c["designator"]: c for c in (data.get("components") or []) if c.get("designator")}
+    if not failed or not comps:
+        return [], data
+    involved = set()
+    for d, c in comps.items():
+        for p in c.get("pads", []):
+            if p.get("net") in failed:
+                involved.add(d)
+                break
+    movable = sorted(d for d in involved
+                     if d not in protected and not _ca_is_connector(d) and not _is_inductor(d))
+    if not movable:
+        return [], data
+    states = {d: _ca_shift_comp(c, 0.0, 0.0) for d, c in comps.items()}
+
+    def _route_energy(st: dict) -> float:
+        by_net = defaultdict(list)
+        for c in st.values():
+            for p in c.get("pads", []):
+                net = p.get("net")
+                if net:
+                    by_net[net].append((p["x"], p["y"]))
+        total = 0.0
+        for net, pts in by_net.items():
+            if len(pts) < 2:
+                continue
+            base_w = _ca_net_weight(net)
+            if base_w > 0:
+                w = base_w * (4.0 if net in failed else 1.0)
+            else:
+                w = 4.0 if net in failed else 0.0
+            if w > 0:
+                total += w * _ca_span(pts)
+        return total
+
+    def _feasible(st: dict, d: str, cand: dict) -> bool:
+        if not _ca_inside(cand, box, CA_EDGE):
+            return False
+        for od, oc in st.items():
+            if od == d:
+                continue
+            if _ca_overlap(cand, oc, CA_GAP) > 0:
+                return False
+        return True
+
+    dirs = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+    for _ in range(3):
+        changed = False
+        for d in movable:
+            _abort_check()
+            base = states[d]
+            cur_e = _route_energy(states)
+            comp = comps[d]
+            off_x = base["x"] - comp["x"]
+            off_y = base["y"] - comp["y"]
+            vx = vy = 0.0
+            cnt = 0
+            for p in base.get("pads", []):
+                net = p.get("net")
+                if net not in failed:
+                    continue
+                other_pts = [(q["x"], q["y"]) for od, oc in states.items() if od != d
+                             for q in oc.get("pads", []) if q.get("net") == net]
+                if not other_pts:
+                    continue
+                ox = sum(t[0] for t in other_pts) / len(other_pts)
+                oy = sum(t[1] for t in other_pts) / len(other_pts)
+                vx += ox - p["x"]
+                vy += oy - p["y"]
+                cnt += 1
+            deltas = []
+            for dxm, dym in dirs:
+                deltas.append((dxm * grid_step, dym * grid_step))
+                deltas.append((dxm * grid_step * 2.0, dym * grid_step * 2.0))
+            if cnt and (abs(vx) > 1e-6 or abs(vy) > 1e-6):
+                L = math.hypot(vx, vy)
+                ux, uy = vx / L, vy / L
+                snap = min(dirs, key=lambda v: -(v[0] * ux + v[1] * uy))
+                for mult in (1, 2, 3):
+                    deltas.append((snap[0] * grid_step * mult, snap[1] * grid_step * mult))
+            seen = set()
+            best = None
+            for dx, dy in deltas:
+                key = (round(dx, 3), round(dy, 3))
+                if key in seen:
+                    continue
+                seen.add(key)
+                cand = _ca_shift_comp(comp, off_x + dx, off_y + dy)
+                if not _feasible(states, d, cand):
+                    continue
+                trial = dict(states)
+                trial[d] = cand
+                e = _route_energy(trial)
+                if e < cur_e - 1e-6 and (best is None or e < best[0] - 1e-9):
+                    best = (e, cand)
+            if best is not None:
+                states[d] = best[1]
+                changed = True
+        if not changed:
+            break
+    moves = []
+    for d in movable:
+        s = states[d]
+        c = comps[d]
+        if abs(s["x"] - c["x"]) > 0.5 or abs(s["y"] - c["y"]) > 0.5:
+            moves.append({"designator": d, "x": round(s["x"], 1), "y": round(s["y"], 1)})
+    if not moves:
+        return [], data
+    result = move_components(session_id, moves, post_text=False)
+    moved_ok = {r.get("designator") for r in (result.get("moved") or []) if r.get("designator")}
+    if moved_ok:
+        moves = [m for m in moves if m["designator"] in moved_ok]
+    if not moves:
+        return [], snapshot(session_id)
+    return moves, snapshot(session_id)
+
 
 def _pad_rect(p: dict) -> dict:
     w, h = _shape_wh(p)
@@ -3074,7 +3595,7 @@ def _silk_info(s: dict) -> dict:
     """丝印条目给模型看的字段：id、类别、文字、层、外框，文字/位号另带锚点。"""
     rec = {"id": s.get("id"), "kind": s.get("kind"), "text": s.get("text") or "",
            "layer": s.get("layer"), "bbox": _bbox_out(s.get("bbox"))}
-    for k in ("x", "y", "rotation"):
+    for k in ("x", "y", "rotation", "font_size", "line_width"):
         if s.get(k) is not None:
             rec[k] = _r1(s[k])
     if s.get("key"):
