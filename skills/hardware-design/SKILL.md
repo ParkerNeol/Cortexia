@@ -29,6 +29,9 @@ enables:
   - sch_add_net_flags
   - pcb_route
   - pcb_clear_routing
+  - pcb_baseline
+  - pcb_diff
+  - pcb_rollback
   - pcb_recreate
   - pcb_audit
   - pcb_state
@@ -77,8 +80,7 @@ enables:
    注意 `updateComponents` 的 `Value` 只改原理图显示值，BOM 仍按器件号；真要换料必须用 `sch_replace_components`，否则原理图写 2.2k、BOM 还是 10k。
 7. 原理图排版与连线：先 `sch_read` 看器件和网络，再 `sch_layout`（显式传 `groups` 最稳；不给就自动分区）。默认 `wire_first=true`：同一分区内的信号网络自动用正交导线连接（避让器件、标签和已有导线），跨区/超长/绕不开的才用命名网络标签；电源网络用电源符号朝上、地网络用地符号朝下；悬空引脚自动标为非连接（打叉）。分区按信号流从左到右排（电源/输入在左、主控居中、接口/输出在右），画分区框写功能名，装不下自动升图幅（A4→A3→A2→A1）。落盘后自动跑 `sch_audit`，`counts` 全 0 才算过；要改回全标签传 `wire_first=false`，不想自动打叉传 `auto_nc=false`。
 8. PCB：按「PCB 绘制流程」七步走（`pcb_state` 看现状 → `pcb_sync_schematic` 同步网表 → 构思布局 → 摆件 → 布线/必要过孔 → 铺铜/补过孔 → 顶层丝印 → DRC 清零；细则见下节）。**布局前** `pcb_review(stage=before)` 看板框/器件度量，`sch_read` 读取器件网络并整理原理图功能分区 → `pcb_set_outline`（需求阶段没确认过就顺带问用户是否需要挖槽/安装孔以便固定，需要则 `pcb_add_cutout` 开槽、`pcb_add_holes` 打安装孔）→ `pcb_ca_place(groups, relations, apply=false)` 预览布局（同区靠近、区间方向是软偏好；只在用户明确要求锁定时传 `fixed`；连接器自动贴板边且插口朝外），检查 score 和冲突后再 `apply=true`；无分区要求时也先预览，不默认核心居中/去耦锚点。若只需修冲突，用 `pcb_place`；手调用 `pcb_move`。同步后器件常在板框外，需先调整板框或把器件纳入可行范围。→ **布局中** `pcb_review(stage=during)` → 重布前 `pcb_clear_routing` 清旧走线 → `pcb_route`（自研：默认两层优先，地网走表层 GND 铺铜+缝合过孔，3V3/VDD 等电源网在顶层用 20~40mil 宽线直连、不无故打过孔绕底层/内层，两层布不通才自动升四层走内层平面；**不要用编辑器自带自动布线**；无网络焊盘也避让、过孔按实际铜半径避让异网焊盘走线；布不通时自动小幅调整相关器件位置后重试；电感/磁珠下方自动建禁布区，铺铜最后做；收尾自动统一文字方向、给连接器焊盘加网络名丝印、把位号字整理到所属器件旁并自动缩字号）→ 需要补线/补孔用 `pcb_add_tracks`/`pcb_add_vias`（过孔最后做，不要打在焊盘上）→ **布局后** `pcb_review(stage=after)` + `pcb_check_drc` 到 0。audit 只查硬规则（丝印、过孔压盘、电感禁布区、器件重叠、焊盘短路、连通）；不适用或已取舍的项在汇报里说明。丝印压焊盘/位号出框/位号离器件太远用 `pcb_place_designators` 自动摆或 `pcb_move_text` 手挪（`pcb_move` 会把位号字平移跟随并重新整理）；连接器缺网络名丝印用 `pcb_label_pins` 补；看不清问题在板上哪个位置时 `pcb_visualize` 出带标注的板图（图会自动附到下一轮）。走线只能落铜层（top/bottom/inner1..）；板框必须用 Polyline（`pcb_set_outline` 已封装），线对象画不了板框层和丝印层。板子没有 PCB / 要删了重建用 `pcb_recreate`，不要手试参数。
-9. 导出：优先 `pcb_export({dir, formats})` 一次导出 Gerber/BOM/坐标（`dir` 传 `D:/Desktop/Cortexia/workspace/项目/<项目名>/`，绝对路径、用 / 分隔；同名文件不会被覆盖，要重导先删旧文件）。`pcb_export` 被客户端外部交互权限挡住时，改走 `sch_ManufactureData.getNetlistFile('x','Protel2')`、`getBomFile('x','csv')`、`pcb_ManufactureData.getGerberFile` 等配 `sys_FileSystem.saveFileToFileSystem(完整文件路径, file)` 逐个导出，文件照样写到同一项目目录，不要改到 `workspace/exports/`；返回 false 说明同名文件已存在或没权限。
-10. 收尾：汇报工程路径、导出文件、DRC 结果、未解决项。`eda_close` 只关自己开的会话。
+9. 导出：优先 `pcb_export({dir, formats})` 一次导出 Gerber/BOM/坐标（`dir` 传 `D:/Desktop/Cortexia/workspace/项目/<项目名>/`，绝对路径、用 / 分隔；同名文件不会被覆盖，要重导先删旧文件）。`pcb_export` 被客户端外部交互权限挡住时，改走 `sch_ManufactureData.getNetlistFile('x','Protel2')`、`getBomFile('x','csv')`、`pcb_ManufactureData.getGerberFile` 等配 `sys_FileSystem.saveFileToFileSystem(完整文件路径, file)` 逐个导出，文件照样写到同一项目目录，不要改到 `workspace/exports/`；返回 false 说明同名文件已存在或没权限。收尾汇报工程路径、导出文件、DRC 结果、未解决项；`eda_close` 只关自己开的会话。
 
 ## 电路计算与 ERC 预检（jlc/）
 
@@ -107,6 +109,11 @@ enables:
 6. 顶层丝印：排位号、功能标注、极性标记（位置在布局阶段预留）；`pcb_normalize_text` 统一 0°/90°；丝印压焊盘/位号出框/位号离器件太远用 `pcb_place_designators` 自动摆（空间不够时自动缩小字号）或 `pcb_move_text` 手挪（`pcb_add_texts` 新建丝印文字）；连接器缺网络名丝印用 `pcb_label_pins` 补；看不清问题在板上哪个位置时 `pcb_visualize` 出带标注的板图（图会自动附到下一轮）。
 7. DRC：`pcb_review(stage=after)` + `pcb_audit` + `pcb_check_drc` 到 0；audit 只查硬规则（丝印不出板框/不压焊盘/丝印不重叠含位号压自身器件外框与器件外框轮廓、位号离所属器件超 60mil 的 `designator_near_component`、连接器焊盘缺网络名丝印的 `connector_pin_labels`、文字方向统一、过孔不压焊盘不打丝印、电感/磁珠禁布区、铺铜贴板框、同网过孔落铜区、器件外框不重叠、异网焊盘不短路、所有网含电源/地和底层/内层铜皮连通），不适用或已取舍项在汇报里说明；失败先看摆放，不要用 `eda_invoke` 手改图元死磕。
 
+## 接手已有 PCB / 增量修改（改板、返工）
+
+- 先 `pcb_baseline(action="save")` 存接手基线（其它 PCB 写操作前也会自动留底）→ `pcb_layout`/`pcb_audit`/`pcb_review` 看现状 → 只改涉及部分：挪件 `pcb_move`、丝印 `pcb_move_text`；重布只走受影响网络：`pcb_diff` 拿 `affected_nets`，再 `pcb_route(nets=affected, ripup_nets=affected)`（其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升层、不动铺铜/缝合过孔/文字/位号，只补新布局涉及的电源地短线）；只拆指定网络旧走线用 `pcb_clear_routing(nets=[...])`，不要为局部改动 `clear_existing=true` 整板重布；`pcb_add_components`/`pcb_sync_schematic`/`pcb_add_tracks`/`pcb_add_vias` 等扩展类写操作不会自动留底，改前先 `pcb_baseline`。
+- 改动前后审计：`pcb_diff` 对比基线/上一步（`against="last"` 或快照 id），看器件移动、各网络走线/过孔增删、铺铜/丝印变化与 `affected_nets`；不满意用 `pcb_rollback(to="last"|"baseline"|快照id)` 回滚（先 `dry_run=true` 预览）：自动恢复器件位置旋转、全部走线与过孔、丝印文字/属性字位置旋转；铺铜/禁布区/挖槽/安装孔/铜层/增删器件不自动还原，按 `remaining_changes`/`warnings` 人工收尾。
+
 ## 接口事实（v4.1.128 半离线实测）
 
 - 类都挂 `eda.` 下，实例名 = 类名前缀小写 + 其余原样（`SCH_PrimitiveComponent`→`eda.sch_PrimitiveComponent`、`DMT_Board`→`eda.dmt_Board`）；裸写类名报 `is not defined`；`I` 开头的 `ISCH_*/IPCB_*` 是图元对象（`getState_*`），由操作类返回、不挂 `eda`。操作类失败**抛 `SYS_ApiError`**（看 `error.code`）；`*_Source*` 源数据接口**不抛异常**、返回 `{ok,error}`，写完异步落盘、立刻读可能是旧数据，部分接口返回 `NOT_IMPLEMENTED`。
@@ -128,22 +135,17 @@ enables:
 - `createBoard(schUuid, pcbUuid)` 返回的名字可能与工程树不一致；用 `schematic.uuid === schUuid` 去 `info.data` 找 board。写 Source 后 `waitForPersistReady({projectId, timeoutMs:60000})` 再 `save()`；DRC/网表前 `waitForAllDocsConsistent()`。删掉板子里的 PCB 重新画（或板子没有 PCB 要补一块）用 `pcb_recreate`，不要手试参数：EDA 没有「给已有 Board 直接挂新 PCB」的 API（`createPcb({boardName})` 无效）；实测序列是删旧 PCB → `createPcb()` 建游离 PCB → `createBoard(原理图实体 UUID, PCB UUID)`（返回名带后缀）→ `modifyBoardName` 改回原板名，每步后 `waitForReady()` 回读；重建后是空板，接着 `pcb_sync_schematic` 导入器件再布局布线。
 - PCB 坐标单位是 **mil**。板框必须用 `pcb_MathPolygon.createPolygon` + `pcb_PrimitivePolyline.create('', 11, polygon, 10, false)`（层 11 = BOARD_OUTLINE）；`pcb_PrimitiveLine` 不支持板框层。
 - PCB 规范：只查「PCB 绘制流程」的硬项，`pcb_audit` 逐条返回 ok/测量值，失败项直接说原因：`silkscreen_outside_board` / `silkscreen_on_pad` / `silkscreen_overlap`（丝印）、`text_orientation_uniform`（文字方向 0°/90°）、`via_on_pad`（过孔压焊盘）、`via_on_silkscreen`（过孔压丝印）、`inductor_keepout`（电感/磁珠下方走线/过孔/缺禁布区）、`pour_board_outline`（铺铜没贴板框线）、`via_in_pour`（同网过孔落在铺铜外）、`designator_near_component`（位号离所属器件超 60mil）、`connector_pin_labels`（连接器焊盘缺网络名丝印）、`routing_complete`（还没布通的网，含电源/地和底层/内层铜皮）、`pad_short`（异网焊盘重叠，真短路）、`component_overlap`（器件外框重叠）。后两条和丝印类是摆放问题，直接 `pcb_place` 自动消解或 `pcb_move` 调；要手工微调才用 `pcb_layout` 拿坐标配 `pcb_move`。`pcb_ca_place` 用网络连线代价做基础目标，可传 `groups`（从原理图功能分区整理）与 `relations`（分区间 near/left_of/right_of/above/below 软关系），只提供偏好，不设固定距离；连接器始终受「贴板边+插口朝外」硬约束，不套核心居中/去耦锚点模板。默认 `apply=false` 只看方案和 score，认可后再 `apply=true`；只有用户明确要求锁定器件才传 `fixed`（锁定件不参与可行性判定，自身越界/重叠只在 `fixed_violations` 提示；apply 被拦时看 `apply_blocked.violations` 里的位号+原因）。不要用走线去迁就，也别自己读 pad 属性（`c.pads` 是空属性，坐标全是 0）。手写 JS 时签名是 `await eda.pcb_PrimitiveComponent.modify(primitiveId, {x, y, rotation})`，改完必须 `get(primitiveId)` 回读才看得到新值；`doc api` 查文档用大写类名 `PCB_PrimitiveComponent`，运行时的类名是小写。PCB 新建丝印文字用 `pcb_add_texts`（底层 `pcb_PrimitiveString.create(layer, x, y, text, 'default', fontSize, lineWidth, alignMode, rotation, false, 0, false, false)`，层 3 顶层丝印/4 底层丝印，可给 cx/cy 按 bbox 居中）、挖槽用 `pcb_add_cutout`（板框层 11 闭合 Polyline）、安装孔用 `pcb_add_holes`（多层 12 非网络圆孔焊盘）。位号字/丝印文字手调仍用 `pcb_move_text`（底层 `pcb_PrimitiveAttribute.modify(id, {x, y, rotation})` / `pcb_PrimitiveString.modify`）：锚点 (x,y) 是文字框一角，字号 45 时 rot 0 框=[x,x+45]×[y,y+45]，rot 90 框=[x-45,x]×[y,y+45]，不知道锚点就传 cx/cy 让工具按外框中心换算；`pcb_layout` 的 `texts` 和 `pcb_audit` 失败项 `items` 里都有图元 id、锚点、rotation、bbox。
-- `pcb_route` 直接在会话里下线段和过孔，没有作业模型；铺铜严格贴板框中心线，过孔选位避让丝印与焊盘，结束时自动统一文字方向；整体重布先 `clear_existing=true`，否则旧走线会被当成障碍。只清走线/过孔（保留器件、板框、铺铜）用 `pcb_clear_routing`，不要翻 `eda_doc_api` 手拼 `clearRouting`。默认两层：GND 焊盘打过孔接底层/表层 GND 铺铜，电源网在顶层拉 20~40mil 宽线直连；两层布不通才自动升四层（内层 GND 平面 + 主电源平面，电源/地 SMD 焊盘打短线+过孔接平面），也可 `layers=2/4` 强制。无网络/机械焊盘也参与障碍避让，过孔和宽线按实际铜半径留异网间距，45 度切角若会切进异网焊盘/禁布区自动退回直角折线。布不通时默认自动小幅平移牵涉失败网络的器件（连接器/电感/晶振不动，可用 `layout_fixed` 锁定、`auto_adjust_layout=false` 关闭、`layout_rounds` 控轮数）后重试；改坏会自动回退。板内挖槽/安装孔下方自动禁布。编辑器自带的自动布线效果差，不用。任务被取消时布线/插件调用会及时中止，前端显示「已中断当前操作」。空工程直接调 `pcb_ManufactureData.getBomFile` 会挂住，先导入器件再导出。
+- `pcb_route` 直接在会话里下线段和过孔，没有作业模型；铺铜严格贴板框中心线，过孔选位避让丝印与焊盘，结束时自动统一文字方向；整体重布先 `clear_existing=true`，否则旧走线会被当成障碍。改已有板子/局部重布用增量：`pcb_route(nets=[...], ripup_nets=[...])` 只拆/只布指定网络，已有异网走线过孔当障碍、同网已连通铜皮不重铺；`pcb_baseline`/`pcb_diff`/`pcb_rollback` 做基线/差异审计/回滚。只清走线/过孔（保留器件、板框、铺铜）用 `pcb_clear_routing`（可传 `nets` 只清指定网络），不要翻 `eda_doc_api` 手拼 `clearRouting`。默认两层：GND 焊盘打过孔接底层/表层 GND 铺铜，电源网在顶层拉 20~40mil 宽线直连；两层布不通才自动升四层（内层 GND 平面 + 主电源平面，电源/地 SMD 焊盘打短线+过孔接平面），也可 `layers=2/4` 强制。无网络/机械焊盘也参与障碍避让，过孔和宽线按实际铜半径留异网间距，45 度切角若会切进异网焊盘/禁布区自动退回直角折线。布不通时默认自动小幅平移牵涉失败网络的器件（连接器/电感/晶振不动，可用 `layout_fixed` 锁定、`auto_adjust_layout=false` 关闭、`layout_rounds` 控轮数）后重试；改坏会自动回退。板内挖槽/安装孔下方自动禁布。编辑器自带的自动布线效果差，不用。任务被取消时布线/插件调用会及时中止，前端显示「已中断当前操作」。空工程直接调 `pcb_ManufactureData.getBomFile` 会挂住，先导入器件再导出。
 - `pcb_check_drc` 的 `items[].message` 已填好对象类型/编号/网络（`pos_mil` 是位置），按它修：`Board Outline : eN to SMD Pad (...): Cx_y distance is 0mil` 表示器件挂出板框，`pcb_move` 挪回板内或 `pcb_set_outline` 扩板框后重布；`SMD Pad (GND): U1_1 is disconnected` / `Via (GND): eN is disconnected` 是焊盘/过孔没接到同网铜（焊盘出板框铺铜盖不到、stub 过孔不在平面铜里或平面被切开），先把器件挪回板内，再用 `pcb_route(clear_existing=true)` 整体重布并 `pcb_check_drc` 复核；别手删 Teardrop/Region 图元，删泪滴只会把一条 DRC 换成另一条。器件出板框、丝印压焊盘（`pcb_audit` 的 `silkscreen_on_pad`，如 `attr:C1×F1.2` 是 C1 位号字压到 F1 焊盘，用 `pcb_move_text` 挪 C1 位号字）要在 `pcb_review(stage=during)` 阶段就修，别带着这类失败项去布线。`saveFileToFileSystem` 不覆盖已有文件，子目录先 `createDirectoryInFileSystem`；下单 API 只返回 URL，不要自动打开，先问用户。
 
 ## 原理图模板
 
 ```js
-const info = await eda.dmt_Project.getCurrentProjectInfo();
-const board = info.data.find(b => b.schematic && b.schematic.page && b.schematic.page.length);
+const info = await eda.dmt_Project.getCurrentProjectInfo(); const board = info.data.find(b => b.schematic && b.schematic.page && b.schematic.page.length);
 const ctx = { projectId: info.uuid, schematicName: board.schematic.name, pageName: board.schematic.page[0].name };
-for (const [des, lcsc, x, y] of parts) {
-  const dev = await eda.lib_Device.getByLcscIds(lcsc);
-  const r = await eda.sch_SourcePrimitiveComponent.add({ ...ctx, libraryUuid: dev.libraryUuid, name: dev.name, x, y, designator: des, rotation: 0 });
-  if (!r.ok) log.push([des, r.error]);
-}
-// 标签坐标 = 器件锚点 + 符号引脚相对坐标（rotation 0 时直接相加）
-const g = await eda.lib_Symbol.getGeometry(dev.symbol.uuid, dev.libraryUuid);
+let dev; for (const [des, lcsc, x, y] of parts) { dev = await eda.lib_Device.getByLcscIds(lcsc);
+  const r = await eda.sch_SourcePrimitiveComponent.add({ ...ctx, libraryUuid: dev.libraryUuid, name: dev.name, x, y, designator: des, rotation: 0 }); if (!r.ok) log.push([des, r.error]); }
+const g = await eda.lib_Symbol.getGeometry(dev.symbol.uuid, dev.libraryUuid); // 标签坐标 = 器件锚点 + 引脚相对坐标（rotation 0 时直接相加）
 await eda.sch_SourcePrimitiveAttribute.addNetLabel({ ...ctx, net: 'VCC3V3', x: 300 + g.pins[0].x, y: 400 + g.pins[0].y, rotation: 180 });
 await eda.sch_SourceDocument.waitForPersistReady({ projectId: ctx.projectId, timeoutMs: 60000 }); await eda.sch_Document.save();
 ```

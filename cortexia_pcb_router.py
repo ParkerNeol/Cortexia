@@ -501,6 +501,10 @@ def _build_router(data, opts):
     sens_clear = opts.get("sensitive_clearance", SENS_CLEAR)
     # 默认只跳过地网（靠表层铺铜 + 地过孔连通）；电源网默认在表层拉宽线直连
     skip = set(opts.get("skip_nets", ("GND",)))
+    # 增量：只布指定网络子集；已有走线/过孔当作异网障碍（同网可接续）
+    only = opts.get("nets")
+    only_set = {str(n) for n in only if str(n).strip()} if only else None
+    keep_existing = bool(opts.get("keep_existing", True))
 
     pads = []
     obstacle_seq = 0
@@ -563,6 +567,131 @@ def _build_router(data, opts):
 
     # 栅格离散化误差余量：5mil 栅格上最近格心可能偏半个格，预留 0.75 格避免 DRC 擦边
     grid_margin = step * 0.75
+    # 增量：已有走线/过孔当作实体铜皮。异网要避让，同网可接续（不重复铺线）
+    existing_lines = []
+    existing_vias = []
+    if keep_existing:
+        for ln in data.get("lines") or []:
+            try:
+                layer = int(ln.get("layer") or 1)
+                li = layer - LAYER_TOP
+                a = ln.get("a") or [0, 0]
+                b = ln.get("b") or [0, 0]
+                x0, y0 = float(a[0]), float(a[1])
+                x1, y1 = float(b[0]), float(b[1])
+                lw = float(ln.get("w") or TRACK)
+            except (TypeError, ValueError, IndexError):
+                continue
+            lnet = str(ln.get("net") or "")
+            rec = {"net": lnet, "layer": layer, "a": [x0, y0], "b": [x1, y1], "w": lw, "_li": li}
+            existing_lines.append(rec)
+            if li not in (0, 1):
+                continue
+            # 无网络的铜皮对任何网络都是障碍
+            copper_net = lnet or "__NO_NET__"
+            rad = lw / 2.0 + clear + TRACK / 2.0 + grid_margin
+            k0 = int(math.ceil(rad / step))
+            dx, dy = x1 - x0, y1 - y0
+            L2 = dx * dx + dy * dy
+            for ci in range(g.ci(min(x0, x1)) - k0, g.ci(max(x0, x1)) + k0 + 1):
+                for cj in range(g.cj(min(y0, y1)) - k0, g.cj(max(y0, y1)) + k0 + 1):
+                    if not g.inside(ci, cj):
+                        continue
+                    px, py = g.x(ci), g.y(cj)
+                    t = 0.0 if L2 <= 1e-9 else max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
+                    if math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)) <= rad:
+                        mark(li, ci, cj, copper_net)
+        for vv in data.get("vias") or []:
+            try:
+                vx, vy = float(vv["x"]), float(vv["y"])
+                vdia = float(vv.get("dia") or 24.0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            vnet = str(vv.get("net") or "")
+            existing_vias.append({"net": vnet, "x": vx, "y": vy, "dia": vdia,
+                                  "hole": vv.get("hole") or 12})
+            copper_net = vnet or "__NO_NET__"
+            rad = vdia / 2.0 + clear + TRACK / 2.0 + grid_margin
+            k0 = int(math.ceil(rad / step))
+            ci0, cj0 = g.ci(vx), g.cj(vy)
+            for li in (0, 1):
+                for di in range(-k0, k0 + 1):
+                    for dj in range(-k0, k0 + 1):
+                        if math.hypot(di * step, dj * step) <= rad:
+                            mark(li, ci0 + di, cj0 + dj, copper_net)
+
+    def _existing_groups(name):
+        """同网既有铜皮已经连在一起的焊盘分组；没接上的焊盘各自成组。"""
+        ps = nets.get(name) or []
+        if len(ps) < 2 or not (existing_lines or existing_vias):
+            return None
+        lines = [r for r in existing_lines if r["net"] == name and r["_li"] in (0, 1)]
+        vias = [r for r in existing_vias if r["net"] == name]
+        if not lines and not vias:
+            return None
+        nodes = []
+        for p in ps:
+            w, h = p["w"], p["h"]
+            rect = {"minX": p["x"] - w / 2.0, "minY": p["y"] - h / 2.0,
+                    "maxX": p["x"] + w / 2.0, "maxY": p["y"] + h / 2.0}
+            try:
+                pl = int(p.get("layer") or 1) - LAYER_TOP
+            except (TypeError, ValueError):
+                pl = -1
+            layers = {0, 1} if p["th"] else ({pl} & {0, 1})
+            nodes.append({"kind": "pad", "layers": layers, "rect": rect, "pt": (p["x"], p["y"])})
+        for r in lines:
+            nodes.append({"kind": "line", "layers": {r["_li"]},
+                          "seg": (tuple(r["a"]), tuple(r["b"])), "w": r["w"]})
+        for r in vias:
+            nodes.append({"kind": "via", "layers": {0, 1}, "pt": (r["x"], r["y"]), "r": r["dia"] / 2.0})
+        n = len(nodes)
+        parent = list(range(n))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def union(a, b):
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        def touch(a, b):
+            if not (a["layers"] & b["layers"]):
+                return False
+            ka, kb = a["kind"], b["kind"]
+            if ka == "pad" and kb == "pad":
+                return _rect_overlap(a["rect"], b["rect"], tol=1.0)
+            if ka == "line" and kb == "line":
+                return _seg_seg_dist(a["seg"][0], a["seg"][1], b["seg"][0], b["seg"][1]) <= (a["w"] + b["w"]) / 2.0 + 1.0
+            if ka == "pad" and kb == "line":
+                return _seg_rect_dist(b["seg"][0], b["seg"][1], a["rect"]) <= b["w"] / 2.0 + 1.0
+            if ka == "line" and kb == "pad":
+                return _seg_rect_dist(a["seg"][0], a["seg"][1], b["rect"]) <= a["w"] / 2.0 + 1.0
+            if ka == "pad" and kb == "via":
+                return _point_rect_dist(b["pt"], a["rect"]) <= b["r"] + 1.0
+            if ka == "via" and kb == "pad":
+                return _point_rect_dist(a["pt"], b["rect"]) <= a["r"] + 1.0
+            if ka == "line" and kb == "via":
+                return _point_seg_dist(b["pt"][0], b["pt"][1], a["seg"][0], a["seg"][1]) <= a["w"] / 2.0 + b["r"] + 1.0
+            if ka == "via" and kb == "line":
+                return _point_seg_dist(a["pt"][0], a["pt"][1], b["seg"][0], b["seg"][1]) <= b["w"] / 2.0 + a["r"] + 1.0
+            if ka == "via" and kb == "via":
+                return _dist(a["pt"], b["pt"]) <= a["r"] + b["r"] + 1.0
+            return False
+
+        for i in range(n):
+            for j in range(i + 1, n):
+                if touch(nodes[i], nodes[j]):
+                    union(i, j)
+        groups = defaultdict(list)
+        for k, p in enumerate(ps):
+            groups[find(k)].append(p)
+        return list(groups.values())
+
     for p in pads:
         net = p["net"]
         hw, hh = p["w"] / 2.0, p["h"] / 2.0
@@ -650,6 +779,23 @@ def _build_router(data, opts):
             if exact[li2].get((i, j)) == net:
                 return False
         return True
+    def via_blocked_by_existing(i, j, net):
+        """增量：换层过孔按孔径校验对既有异网走线/过孔的间距。"""
+        if not keep_existing:
+            return False
+        px, py = g.x(i), g.y(j)
+        vr = 12.0
+        for r in existing_lines:
+            if r["net"] == net or r["_li"] not in (0, 1):
+                continue
+            if _point_seg_dist(px, py, r["a"], r["b"]) < vr + r["w"] / 2.0 + clear:
+                return True
+        for r in existing_vias:
+            if r["net"] == net:
+                continue
+            if _dist((px, py), (r["x"], r["y"])) < vr + r["dia"] / 2.0 + clear:
+                return True
+        return False
 
     def neighbors(i, j):
         for di, dj, c in ((1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1),
@@ -689,7 +835,8 @@ def _build_router(data, opts):
                 break
             i, j, li = st
             other = 1 - li
-            if via_ok(net, i, j) and not is_blocked(other, i, j, net, width):
+            if (via_ok(net, i, j) and not via_blocked_by_existing(i, j, net)
+                    and not is_blocked(other, i, j, net, width)):
                 nst = (i, j, other)
                 nd = d + via_cost
                 if nd < dist.get(nst, INF):
@@ -727,10 +874,18 @@ def _build_router(data, opts):
         width = width_override if width_override is not None else _net_width(name, opts)
         net_width[name] = width
         clr = clr_override if clr_override is not None else (sens_clear if name in SENSITIVE else clear)
-        mx = sum(p["x"] for p in ps) / len(ps)
-        my = sum(p["y"] for p in ps) / len(ps)
-        remaining = sorted(ps, key=lambda p: (p["x"] - mx) ** 2 + (p["y"] - my) ** 2)
-        connected = [remaining.pop(0)]
+        groups = _existing_groups(name) if keep_existing else None
+        if groups:
+            # 增量：既有铜皮连在一起的焊盘先合并成起点，只补未连通的组
+            seed = max(groups, key=len)
+            seed_ids = {id(p) for p in seed}
+            connected = list(seed)
+            remaining = [p for p in ps if id(p) not in seed_ids]
+        else:
+            mx = sum(p["x"] for p in ps) / len(ps)
+            my = sum(p["y"] for p in ps) / len(ps)
+            remaining = sorted(ps, key=lambda p: (p["x"] - mx) ** 2 + (p["y"] - my) ** 2)
+            connected = [remaining.pop(0)]
         routes = []
         fail = 0
         while remaining:
@@ -877,8 +1032,11 @@ def _build_router(data, opts):
         return True
 
     notes = []
-    # 电源网先布（两层模式下优先顶层宽线直连），信号网随后
-    order = sorted((n for n in nets if n not in skip),
+    # 电源网先布（两层模式下优先顶层宽线直连），信号网随后；nets 子集可选
+    cand_nets = [n for n in nets if n not in skip]
+    if only_set is not None:
+        cand_nets = [n for n in cand_nets if n in only_set]
+    order = sorted(cand_nets,
                    key=lambda n: (0 if (_is_power_net(n) and not _is_ground_net(n)) else 1, span(n)))
     route_map = {}
     stats = {}
@@ -967,6 +1125,16 @@ _CLEAR = r"""
 const lids = (await eda.pcb_PrimitiveLine.getAll()).map(l => l.getState_PrimitiveId());
 if (lids.length) await eda.pcb_PrimitiveLine.delete(lids);
 const vids = (await eda.pcb_PrimitiveVia.getAll()).map(v => v.getState_PrimitiveId());
+if (vids.length) await eda.pcb_PrimitiveVia.delete(vids);
+await eda.pcb_Document.save();
+return { lines: lids.length, vias: vids.length };
+"""
+
+_CLEAR_NETS = r"""
+const nets = new Set(%s);
+const lids = (await eda.pcb_PrimitiveLine.getAll()).filter(l => nets.has(String(l.getState_Net() || ''))).map(l => l.getState_PrimitiveId());
+if (lids.length) await eda.pcb_PrimitiveLine.delete(lids);
+const vids = (await eda.pcb_PrimitiveVia.getAll()).filter(v => nets.has(String(v.getState_Net() || ''))).map(v => v.getState_PrimitiveId());
 if (vids.length) await eda.pcb_PrimitiveVia.delete(vids);
 await eda.pcb_Document.save();
 return { lines: lids.length, vias: vids.length };
@@ -1309,21 +1477,41 @@ def move_components(session_id: str, moves: list[dict], post_text: bool = True,
             "designators": text_fix}
 
 
-def clear_routing(session_id: str, task_id: str | None = None) -> dict:
+def _as_net_list(v) -> list[str]:
+    if not v:
+        return []
+    if isinstance(v, str):
+        v = v.replace("，", ",").split(",")
+    out = []
+    for n in v:
+        s = str(n or "").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def clear_routing(session_id: str, nets: list[str] | None = None, task_id: str | None = None) -> dict:
     """只清走线和过孔（保留器件、板框、铺铜），不布线。
 
-    重新布局 / 重布前清空旧走线用这个，不要再翻 eda 文档手拼 clearRouting。
+    nets 给定时只清这些网络的走线/过孔（增量返工用），其它网络与区域保持原样。
     """
     if task_id is not None:
         with _task_scope(task_id):
-            return clear_routing(session_id, task_id=None)
+            return clear_routing(session_id, nets=nets, task_id=None)
     _abort_check()
-    res = _invoke(session_id, _CLEAR, 600000) or {}
-    return {
+    names = _as_net_list(nets)
+    if names:
+        res = _invoke(session_id, _CLEAR_NETS % json.dumps(names, ensure_ascii=False), 600000) or {}
+    else:
+        res = _invoke(session_id, _CLEAR, 600000) or {}
+    out = {
         "cleared": True,
         "lines_removed": int(res.get("lines") or 0),
         "vias_removed": int(res.get("vias") or 0),
     }
+    if names:
+        out["nets"] = names
+    return out
 
 
 def _emit(session_id, segs, vias, chunk=1200):
@@ -2289,6 +2477,39 @@ def add_holes(session_id: str, holes: list[dict]) -> dict:
     return {"created": created, "failed": failed, "count": len(created)}
 
 
+def _pad_touches_net_copper(pad, lines, vias, tol=1.0):
+    """增量用：焊盘是否已经和同网既有走线/过孔接触（接触就不再补 stub）。"""
+    w, h = _shape_wh(pad)
+    rect = {"minX": pad["x"] - w / 2.0, "minY": pad["y"] - h / 2.0,
+            "maxX": pad["x"] + w / 2.0, "maxY": pad["y"] + h / 2.0}
+    try:
+        pl = int(pad.get("layer") or 1)
+    except (TypeError, ValueError):
+        pl = 1
+    net = pad.get("net")
+    for ln in lines or []:
+        if ln.get("net") != net:
+            continue
+        try:
+            if int(ln.get("layer") or 0) != pl:
+                continue
+            a, b = ln["a"], ln["b"]
+        except (KeyError, TypeError, ValueError):
+            continue
+        if _seg_rect_dist(a, b, rect) <= float(ln.get("w") or TRACK) / 2.0 + tol:
+            return True
+    for v in vias or []:
+        if v.get("net") != net:
+            continue
+        try:
+            pt = (float(v["x"]), float(v["y"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if _point_rect_dist(pt, rect) <= float(v.get("dia") or 24.0) / 2.0 + tol:
+            return True
+    return False
+
+
 def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     """给当前 PCB 布线：默认两层优先，只有布不通（或显式 layers=4）才升四层。
 
@@ -2297,18 +2518,33 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     四层模式（两层布不通时回退）：内层铺 GND 平面 + 主电源平面，电源/地 SMD 焊盘
     打短线+过孔接平面。收尾统一文字方向、给连接器焊盘加网络名丝印、把位号贴到器件旁。
     布不通时默认自动小幅调整相关器件位置（auto_adjust_layout=false 可关）；支持任务中止。
+    增量模式：`nets=[...]` 只布这些网络；`ripup_nets=[...]` 只拆这些网络的旧走线/过孔；
+    其它网络既有走线/过孔当作障碍避让（同网可接续），不自动升层、不改顶层铺铜/缝合过孔/
+    丝印文字/位号，只补被拆网络与新布局涉及的电源地短线。
     """
     if task_id is not None:
         with _task_scope(task_id):
             return route_board(session_id, task_id=None, **opts)
     _abort_check()
+    only_nets = _as_net_list(opts.get("nets"))
+    ripup_nets = _as_net_list(opts.get("ripup_nets"))
+    if not only_nets and ripup_nets:
+        only_nets = list(ripup_nets)
+    incremental = bool(only_nets or ripup_nets or opts.get("incremental"))
+    finish = opts.get("finish")
+    if finish is None:
+        finish = not incremental
+    keep_existing = opts.get("keep_existing")
+    if keep_existing is None:
+        keep_existing = not bool(opts.get("clear_existing"))
     cleared = None
+    ripped = None
     if opts.get("clear_existing"):
         cleared = _invoke(session_id, _CLEAR, 600000)
     board = board_box(session_id)
     if not board:
         raise RuntimeError("PCB 没有板框（BOARD_OUTLINE 层 11 的 Polyline），先画板框再布线")
-    if opts.get("adjust_drc_rules", True):
+    if opts.get("adjust_drc_rules", not incremental):
         set_drc_clearance(session_id, float(opts.get("clearance", CLEAR)))
     opts.setdefault("box", board)
     data = snapshot(session_id)
@@ -2337,13 +2573,35 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         return kos, kboxes
 
     keepouts, keepout_boxes = _collect_keepouts(data)
+    nets_in_board = {p.get("net") for c in data["components"] for p in c["pads"] if p.get("net")}
+    gnd_nets = tuple(sorted(n for n in nets_in_board if _is_ground_net(n))) or ("GND",)
+    # 已有内层平面（层 15/16）的网络：增量时默认不拆、不拉表层走线，
+    # 否则会把整板电源/地短线全扒了重铺，违背「未涉及区域保持原样」
+    inner_plane_nets = set()
+    for p in data.get("pours") or []:
+        try:
+            pl = int(p.get("layer") or 0)
+        except (TypeError, ValueError):
+            continue
+        if pl in (LAYER_GND, LAYER_VCC) and p.get("net"):
+            inner_plane_nets.add(str(p["net"]))
+    protected_nets = set(gnd_nets) | inner_plane_nets
+    if not cleared and ripup_nets:
+        rip_names = [n for n in ripup_nets if n not in protected_nets]
+        if rip_names:
+            ripped = _invoke(session_id, _CLEAR_NETS % json.dumps(rip_names, ensure_ascii=False), 600000)
+            rs = set(rip_names)
+            data["lines"] = [l for l in (data.get("lines") or []) if str(l.get("net") or "") not in rs]
+            data["vias"] = [v for v in (data.get("vias") or []) if str(v.get("net") or "") not in rs]
+    existing_segs = list(data.get("lines") or [])
+    existing_vias = list(data.get("vias") or [])
     ensure_keepout_regions(session_id, keepout_boxes)
     opts = dict(opts)
     opts.setdefault("keepouts", keepouts)
     opts.setdefault("silk_boxes", [s["bbox"] for s in (data.get("silk") or []) if s.get("bbox")])
+    opts["nets"] = only_nets or None
+    opts["keep_existing"] = keep_existing
 
-    nets_in_board = {p.get("net") for c in data["components"] for p in c["pads"] if p.get("net")}
-    gnd_nets = tuple(sorted(n for n in nets_in_board if _is_ground_net(n))) or ("GND",)
     want_layers = int(opts.get("layers") or 0)
     use_4 = want_layers == 4
     power_plane = None
@@ -2360,8 +2618,12 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
             # 默认两层模式不主动降层（避免把用户已有的四层板改回两层）；显式 layers=2 才降
             if want_layers == 2:
                 ensure_copper_layers(session_id, 2)
-            power_plane = None
-            plane_nets = gnd_nets
+            if incremental and inner_plane_nets:
+                plane_nets = tuple(sorted(set(gnd_nets) | inner_plane_nets))
+                power_plane = next((n for n in sorted(inner_plane_nets) if not _is_ground_net(n)), None)
+            else:
+                power_plane = None
+                plane_nets = gnd_nets
         opts["plane_nets"] = plane_nets
         opts["skip_nets"] = plane_nets
         return plane_nets
@@ -2370,7 +2632,7 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     segs, vias, stats, pads, box = _build_router(data, opts)
     failed_nets = [n for n, s in stats.items() if not s["ok"]]
     layout_rounds = []
-    max_layout_rounds = 0 if opts.get("auto_adjust_layout", True) is False else int(opts.get("layout_rounds", 2))
+    max_layout_rounds = 0 if (incremental or opts.get("auto_adjust_layout", True) is False) else int(opts.get("layout_rounds", 2))
     layout_fixed = set(opts.get("layout_fixed") or [])
     crystal_des = opts.get("crystal_designator", "X1")
 
@@ -2419,8 +2681,8 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         rounds_done += 1
         if not _try_layout_adjust(rounds_done):
             break
-    # 两层优先：只有两层布不通（且没有显式要求 layers=2）才升四层走内层平面
-    if failed_nets and not use_4 and want_layers != 2:
+    # 两层优先：只有两层布不通（且没有显式要求 layers=2）才升四层走内层平面；增量模式不自动升层
+    if failed_nets and not use_4 and want_layers != 2 and not incremental:
         use_4 = True
         upgraded = True
         _abort_check()
@@ -2432,36 +2694,56 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
             if not _try_layout_adjust(rounds_done):
                 break
 
-    stubs, pvias = _power_stubs(pads, opts, avoid_segs=segs, avoid_vias=vias)
+    if incremental:
+        # 增量只给新布局/未连上同网铜皮的电源地焊盘补 stub，已接好的一律不动
+        plane_now = set(opts.get("plane_nets") or ())
+        stub_pads = [p for p in pads
+                     if p["net"] in plane_now and not p["th"]
+                     and not _pad_touches_net_copper(p, existing_segs + segs, existing_vias + vias)]
+        stubs, pvias = _power_stubs(stub_pads, opts,
+                                    avoid_segs=existing_segs + segs,
+                                    avoid_vias=existing_vias + vias)
+    else:
+        stubs, pvias = _power_stubs(pads, opts, avoid_segs=segs, avoid_vias=vias)
     segs.extend(stubs)
     vias.extend(pvias)
     emitted = _emit(session_id, segs, vias, opts.get("chunk", 1200))
-    pours = ensure_surface_pours(session_id, board)
-    stitches = _stitch_vias(box, pads, segs,
-                            keepouts=[ko["box"] for ko in (opts.get("keepouts") or [])],
-                            vias=vias, silk_boxes=opts.get("silk_boxes") or (),
-                            net=gnd_nets[0])
-    stitch_res = _emit(session_id, [], stitches, opts.get("chunk", 1200)) if stitches else {"created": 0}
+    stitches = []
+    stitch_res = {"created": 0}
+    if finish:
+        pours = ensure_surface_pours(session_id, board)
+        stitches = _stitch_vias(box, pads, segs,
+                                keepouts=[ko["box"] for ko in (opts.get("keepouts") or [])],
+                                vias=vias, silk_boxes=opts.get("silk_boxes") or (),
+                                net=gnd_nets[0])
+        stitch_res = _emit(session_id, [], stitches, opts.get("chunk", 1200)) if stitches else {"created": 0}
+    else:
+        pours = {"skipped": True}
     _rebuild(session_id)
-    try:
-        text_norm = normalize_text(session_id, data=data)
-    except Exception as exc:  # noqa: BLE001 - 文字规范化失败不阻断布线
-        text_norm = {"count": 0, "error": str(exc)}
-    try:
-        res_lbl = label_connector_pins(session_id)
-        pin_labels = {"created": res_lbl.get("created", 0), "existing": res_lbl.get("existing", 0)}
-        if res_lbl.get("planned"):
-            pin_labels["planned_nets"] = [f"{x['designator']}.{x['pad']}={x['net']}"
-                                          for x in res_lbl["planned"][:20]]
-    except Exception as exc:  # noqa: BLE001
-        pin_labels = {"created": 0, "error": str(exc)}
-    try:
-        res_des = place_designators(session_id)
-        designators = {"count": res_des.get("count", 0), "skipped": res_des.get("skipped", 0),
-                       "unresolved": [x.get("designator") for x in res_des.get("unresolved") or []]}
-    except Exception as exc:  # noqa: BLE001
-        designators = {"count": 0, "error": str(exc)}
-    return {"nets": len(stats), "segments": len(segs), "vias": len(vias) + len(stitches),
+    text_norm = {"count": 0}
+    pin_labels = {"created": 0, "existing": 0}
+    designators = {"count": 0, "skipped": 0, "unresolved": []}
+    if finish:
+        try:
+            text_norm = normalize_text(session_id, data=data)
+        except Exception as exc:  # noqa: BLE001 - 文字规范化失败不阻断布线
+            text_norm = {"count": 0, "error": str(exc)}
+        try:
+            res_lbl = label_connector_pins(session_id)
+            pin_labels = {"created": res_lbl.get("created", 0), "existing": res_lbl.get("existing", 0)}
+            if res_lbl.get("planned"):
+                pin_labels["planned_nets"] = [f"{x['designator']}.{x['pad']}={x['net']}"
+                                              for x in res_lbl["planned"][:20]]
+        except Exception as exc:  # noqa: BLE001
+            pin_labels = {"created": 0, "error": str(exc)}
+        try:
+            res_des = place_designators(session_id)
+            designators = {"count": res_des.get("count", 0), "skipped": res_des.get("skipped", 0),
+                           "unresolved": [x.get("designator") for x in res_des.get("unresolved") or []]}
+        except Exception as exc:  # noqa: BLE001
+            designators = {"count": 0, "error": str(exc)}
+    return {"nets": len(stats), "routed_nets": list(stats.keys()),
+            "segments": len(segs), "vias": len(vias) + len(stitches),
             "failed_nets": failed_nets, "emitted": emitted,
             "layers": 4 if use_4 else 2, "upgraded_to_4": upgraded,
             "plane_nets": list(opts["plane_nets"]), "power_stubs": len(stubs),
@@ -2475,7 +2757,9 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
                 "rounds": layout_rounds,
                 "moved": sorted({d for r in layout_rounds if r.get("kept") for d in r.get("moved") or []}),
             },
-            "cleared": cleared}
+            "cleared": cleared,
+            "ripped": ripped, "incremental": incremental, "finished": finish,
+            "nets_requested": only_nets}
 
 
 # ---------------------------------------------------------------- 审计

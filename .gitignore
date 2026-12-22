@@ -47,6 +47,7 @@ coverage/
 .cortexia/external_agents.json
 .cortexia/embedding_index.json
 .cortexia/sch_layout/
+.cortexia/pcb_incremental/
 
 # ---- Claude Code 本地配置与记忆 ----
 .claude/settings.local.json
