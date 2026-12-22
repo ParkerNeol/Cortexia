@@ -305,6 +305,42 @@ def _pcb_render(root: Path):
     return mod
 
 
+def _pcb_incremental(root: Path):
+    return _fresh_module("cortexia_pcb_incremental", root)
+
+
+def _pcb_key(act, sid: str) -> str:
+    """快照归属键：优先用 PCB uuid（跨会话/重启仍能对上同一块板）。"""
+    val = act.get("value") if isinstance(act, dict) else None
+    if isinstance(val, dict):
+        key = str(val.get("uuid") or val.get("pcb") or "").strip()
+        if key:
+            return "pcb:" + key
+    return "sid:" + str(sid or "").strip()
+
+
+def _pcb_autobackup(root: Path, pcb, act, sid: str, reason: str):
+    """PCB 写操作前自动留底（首次为基线，之后进历史）；失败不阻断操作。
+
+    测试/未激活 PCB 场景下 act 没有 pcb/uuid 信息，直接跳过。
+    """
+    val = act.get("value") if isinstance(act, dict) else None
+    if not isinstance(val, dict) or not (val.get("uuid") or val.get("pcb")):
+        return None
+    try:
+        inc = _pcb_incremental(root)
+        snap = inc.auto_snapshot(root, _pcb_key(act, sid), pcb, sid, reason=reason)
+        return {k: snap.get(k) for k in ("id", "role", "skipped", "baseline_id")}
+    except Exception as exc:  # noqa: BLE001 - 留底失败不影响正式修改
+        return {"error": str(exc)}
+
+
+def _attach_backup(result: dict, backup):
+    if backup and isinstance(result, dict) and result.get("ok") is not False:
+        result["backup"] = backup
+    return result
+
+
 def execute(tool_name: str, args: dict, ctx) -> dict:
     root = _root(ctx)
     try:
@@ -577,8 +613,9 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
+            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_place") if args.get("apply") is not False else None
             opts = {k: args[k] for k in ("margin", "max_radius", "apply") if args.get(k) is not None}
-            return _ok(**pcb.resolve_overlaps(sid, **opts))
+            return _attach_backup(_ok(**pcb.resolve_overlaps(sid, **opts)), backup)
 
         if tool_name == "pcb_ca_place":
             sid = str(args.get("session_id") or "").strip()
@@ -589,8 +626,9 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
+            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_ca_place") if args.get("apply") is not False else None
             opts = {k: args[k] for k in ("grid_step", "iterations", "stride", "apply", "groups", "relations", "fixed") if args.get(k) is not None}
-            return _ok(**pcb.ca_place(sid, **opts))
+            return _attach_backup(_ok(**pcb.ca_place(sid, **opts)), backup)
 
         if tool_name == "pcb_layout":
             sid = str(args.get("session_id") or "").strip()
@@ -612,10 +650,11 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
+            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_move")
             opts = {}
             if args.get("post_text") is not None:
                 opts["post_text"] = bool(args["post_text"])
-            return _ok(**pcb.move_components(sid, args.get("moves") or [], **opts))
+            return _attach_backup(_ok(**pcb.move_components(sid, args.get("moves") or [], **opts)), backup)
 
         if tool_name == "pcb_move_text":
             sid = str(args.get("session_id") or "").strip()
@@ -629,7 +668,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
-            return _ok(**pcb.move_text(sid, items))
+            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_move_text")
+            return _attach_backup(_ok(**pcb.move_text(sid, items)), backup)
 
         if tool_name == "pcb_normalize_text":
             sid = str(args.get("session_id") or "").strip()
@@ -640,7 +680,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
-            return _ok(**pcb.normalize_text(sid))
+            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_normalize_text")
+            return _attach_backup(_ok(**pcb.normalize_text(sid)), backup)
 
         if tool_name in ("pcb_add_texts", "pcb_label_pins", "pcb_place_designators",
                          "pcb_add_cutout", "pcb_add_holes"):
@@ -662,23 +703,29 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
+            if tool_name in ("pcb_label_pins", "pcb_place_designators"):
+                apply = args.get("apply")
+                do_backup = True if apply is None else bool(apply)
+            else:
+                do_backup = True
+            backup = _pcb_autobackup(root, pcb, act, sid, tool_name) if do_backup else None
             if tool_name == "pcb_add_texts":
-                return _ok(**pcb.add_texts(sid, args.get("texts") or []))
+                return _attach_backup(_ok(**pcb.add_texts(sid, args.get("texts") or [])), backup)
             if tool_name == "pcb_label_pins":
                 apply = args.get("apply")
-                return _ok(**pcb.label_connector_pins(
-                    sid, apply=True if apply is None else bool(apply)))
+                return _attach_backup(_ok(**pcb.label_connector_pins(
+                    sid, apply=True if apply is None else bool(apply))), backup)
             if tool_name == "pcb_place_designators":
                 apply = args.get("apply")
-                return _ok(**pcb.place_designators(
-                    sid, apply=True if apply is None else bool(apply)))
+                return _attach_backup(_ok(**pcb.place_designators(
+                    sid, apply=True if apply is None else bool(apply))), backup)
             if tool_name == "pcb_add_cutout":
                 opts = {}
                 if args.get("width") is not None:
                     opts["width"] = float(args["width"])
-                return _ok(**pcb.add_cutout(sid, rect=args.get("rect"),
-                                            outline=args.get("outline"), **opts))
-            return _ok(**pcb.add_holes(sid, args.get("holes") or []))
+                return _attach_backup(_ok(**pcb.add_cutout(
+                    sid, rect=args.get("rect"), outline=args.get("outline"), **opts)), backup)
+            return _attach_backup(_ok(**pcb.add_holes(sid, args.get("holes") or [])), backup)
 
         if tool_name == "pcb_visualize":
             sid = str(args.get("session_id") or "").strip()
@@ -716,7 +763,9 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
-            return _ok(**pcb.clear_routing(sid))
+            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_clear_routing")
+            opts = {"nets": args["nets"]} if args.get("nets") else {}
+            return _attach_backup(_ok(**pcb.clear_routing(sid, **opts)), backup)
 
         if tool_name == "pcb_recreate":
             sid, err = _prefer_visible(root, args)
@@ -744,10 +793,68 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _fail("PCB 未就绪或工程里没有 PCB："
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
+            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_route")
             keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance",
-                    "clear_existing", "chunk", "layers")
+                    "clear_existing", "chunk", "layers", "nets", "ripup_nets",
+                    "keep_existing", "finish")
             opts = {k: args[k] for k in keys if args.get(k) is not None}
-            return _ok(**pcb.route_board(sid, **opts))
+            return _attach_backup(_ok(**pcb.route_board(sid, **opts)), backup)
+
+        if tool_name == "pcb_baseline":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(root, sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            inc = _pcb_incremental(root)
+            key = _pcb_key(act, sid)
+            action = str(args.get("action") or "save").strip().lower()
+            if action == "list":
+                return _ok(**inc.list_snapshots(root, key))
+            if action != "save":
+                return _fail("action 只支持 save / list")
+            pcb = _pcb_router(root)
+            res = inc.save_snapshot(root, key, pcb, sid, kind="baseline",
+                                    label=str(args.get("label") or ""),
+                                    note=str(args.get("note") or ""))
+            return _ok(key=key, **res)
+
+        if tool_name == "pcb_diff":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(root, sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            inc = _pcb_incremental(root)
+            pcb = _pcb_router(root)
+            try:
+                res = inc.diff_against(root, _pcb_key(act, sid), pcb, sid,
+                                       against=str(args.get("against") or "baseline"))
+            except ValueError as exc:
+                return _fail(str(exc))
+            return _ok(key=_pcb_key(act, sid), **res)
+
+        if tool_name == "pcb_rollback":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(root, sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            inc = _pcb_incremental(root)
+            pcb = _pcb_router(root)
+            try:
+                res = inc.revert(root, _pcb_key(act, sid), pcb, sid,
+                                 to=str(args.get("to") or "last"),
+                                 dry_run=bool(args.get("dry_run")))
+            except (ValueError, RuntimeError) as exc:
+                return _fail(str(exc))
+            return _ok(key=_pcb_key(act, sid), **res)
 
         if tool_name == "eda_search":
             query = str(args.get("query") or "").strip()

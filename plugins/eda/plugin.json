@@ -1,6 +1,6 @@
 {
   "name": "eda",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件、导出 BOM/Gerber/坐标文件",
   "entry": "tools.py",
   "enabled": true,
@@ -509,7 +509,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；板内挖槽/安装孔下方自动避让。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）每个焊盘加网络名丝印、把位号字挪到所属器件旁。不用编辑器自带自动布线（用户明确不要，效果差）。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；板内挖槽/安装孔下方自动避让。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）每个焊盘加网络名丝印、把位号字挪到所属器件旁。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -544,6 +544,28 @@
           "clear_existing": {
             "type": "boolean",
             "description": "布线前清掉已有走线和过孔，默认 false；重跑自己的布线时传 true"
+          },
+          "nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "增量：只布这些网络（如 [\"VIN\",\"SW\"]），其它网络已有走线/过孔当障碍避让"
+          },
+          "ripup_nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "增量：布线前只拆这些网络的旧走线/过孔（地网默认不拆），不传 nets 时默认只重布这些网络"
+          },
+          "keep_existing": {
+            "type": "boolean",
+            "description": "把已有走线/过孔当障碍并复用同网已连通铜皮，默认 true（clear_existing=true 时自动为 false）"
+          },
+          "finish": {
+            "type": "boolean",
+            "description": "是否执行整板收尾（表层铺铜/缝合过孔/统一文字/连接器脚位丝印/位号摆放）；整板默认 true，增量模式默认 false"
           }
         },
         "required": [
@@ -571,13 +593,99 @@
     },
     {
       "name": "pcb_clear_routing",
-      "description": "只清走线和过孔（保留器件、板框、铺铜），不布线。重新布局或重布之前清空旧走线用这个；不要再翻 eda 文档手拼 clearRouting。要求 PCB 已在目标会话中打开。",
+      "description": "只清走线和过孔（保留器件、板框、铺铜），不布线。重新布局或重布之前清空旧走线用这个；不要再翻 eda 文档手拼 clearRouting。传 nets 只清这些网络的走线/过孔（增量返工），其它网络保持原样。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
           "session_id": {
             "type": "string",
             "description": "PCB 所在的会话 ID"
+          },
+          "nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "只清这些网络的走线/过孔，不传则清全部"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_baseline",
+      "description": "记录/查看 PCB 增量编辑快照（存在 .cortexia/pcb_incremental/）。接手半成品或要改已有板子时先 action=save 把当前板子存成基线（器件位置/旋转/焊盘网络、走线、过孔、铺铜、禁布区、丝印文字/属性字、挖槽、安装孔、铜层、板框）；之后用 pcb_diff 审计改动、pcb_rollback 回滚。action=list 列出基线和历史快照（不写画布）。其它 PCB 写操作（pcb_move/pcb_route/pcb_clear_routing/pcb_move_text 等）改动前会自动按 PCB 留底：首次留作基线，之后进历史。要求 PCB 已在目标会话中打开。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "save",
+              "list"
+            ],
+            "description": "save=保存当前板子为基线快照（默认），list=查看已有基线与历史快照"
+          },
+          "label": {
+            "type": "string",
+            "description": "基线名称/说明"
+          },
+          "note": {
+            "type": "string",
+            "description": "补充备注"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_diff",
+      "description": "对比当前 PCB 与已保存快照（默认接手基线）：返回器件新增/删除/移动（位号、dx/dy、旋转前后）、焊盘网络变化、各网络走线/过孔增删条数与长度、铺铜/禁布区/挖槽/安装孔/铜层/板框变化、丝印文字/属性字移动，以及 affected_nets（被改动器件焊盘网络 + 走线/铺铜变化的网络，可直接传给 pcb_route 的 nets/ripup_nets 做只重布受影响网络）。只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "against": {
+            "type": "string",
+            "description": "对比哪个快照：baseline（默认，接手基线）、last（最近一次改动前的快照）或具体快照 id"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_rollback",
+      "description": "把 PCB 回滚到已保存快照：to=last（默认，回退最近一次改动前的状态）或 baseline（回到接手基线）或具体快照 id。可自动恢复器件位置/旋转、全部走线/过孔（清空后按快照精确重建）、丝印文字/属性字位置旋转；铺铜/禁布区/挖槽/安装孔/铜层数以及新增/删除器件不自动还原，结果的 remaining_changes/warnings 会列出残余。dry_run=true 只返回将要恢复的计划、不改板子。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "to": {
+            "type": "string",
+            "description": "回滚目标：last（默认，最近一次改动前）、baseline（接手基线）或快照 id"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "只预览回滚计划，不改板子，默认 false"
           }
         },
         "required": [
