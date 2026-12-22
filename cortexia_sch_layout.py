@@ -212,7 +212,7 @@ if (!comps.length && !args.schematic) {
 
 const ctx = { projectId: info.uuid, schematicName: target.name, pageName: page.name };
 
-const result = { target: ctx, pageUuid: page.uuid, ready, components: [], labels: [], flags: [], texts: [], wires: [] };
+const result = { target: ctx, pageUuid: page.uuid, ready, components: [], labels: [], flags: [], texts: [], rectangles: [], wires: [] };
 for (const c of comps) {
   const id = c.getState_PrimitiveId();
   let bb = null;
@@ -273,6 +273,27 @@ try {
     result.texts.push({ id, text: t.content || '', x: t.x, y: t.y, rotation: t.rotation || 0 });
   }
 } catch (e) { result.texts = []; }
+
+try {
+  const rects = await eda.sch_PrimitiveRectangle.getAll();
+  for (const r of (rects || [])) {
+    const id = r.primitiveId || (typeof r.getState_PrimitiveId === 'function' ? r.getState_PrimitiveId() : null);
+    if (!id) continue;
+    let bb = null;
+    try { bb = await eda.sch_Primitive.getPrimitivesBBox([id]); } catch (e) { bb = null; }
+    let color = '', sw = null;
+    try { color = r.getState_Color ? (r.getState_Color() || '') : ''; } catch (e) {}
+    try { sw = r.getState_LineWidth ? r.getState_LineWidth() : null; } catch (e) {}
+    result.rectangles.push({
+      id, x: r.getState_TopLeftX(), y: r.getState_TopLeftY(),
+      w: r.getState_Width(), h: r.getState_Height(),
+      color: color, stroke_width: sw,
+      bbox: bb && bb.minX !== undefined ? {
+        minX: bb.minX, minY: bb.minY, maxX: bb.maxX, maxY: bb.maxY,
+      } : null,
+    });
+  }
+} catch (e) { result.rectangles = []; }
 
 try { result.overlaps = await eda.sch_Document.checkComponentOverlaps(); } catch (e) { result.overlaps = null; }
 try {
@@ -1038,13 +1059,13 @@ def plan_connections(components, moves, zones, pin_nets, nets,
                           "kind": "flag_stub", "emit_net": False})
             connected_pins.add((des, int(e["pin_index"])))
 
-    # 信号网络：先分类（同区短路内 → 尝试导线；跨区/单脚/超长 → 标签）
+    # 信号网络：导线优先。单脚或只有同一器件的网络用标签，其余都先尝试正交布线；
+    # 跨分区/较长网络也走导线（全局路由网格），只有真的绕不开才退回命名标签。
     label_reqs = []
     wire_candidates = []
     for net, entries in signal_jobs:
         pins = []
         places = set()
-        zset = set()
         for e in entries:
             des = str(e["designator"])
             idx = int(e["pin_index"])
@@ -1054,18 +1075,15 @@ def plan_connections(components, moves, zones, pin_nets, nets,
             pin = comp["pins"][idx]
             pins.append((net, des, idx, pin))
             places.add(des)
-            zset.add(zone_by_des.get(des))
         if not pins:
             continue
-        if len(pins) == 1:
-            label_reqs.append(pins[0])
+        if len(pins) == 1 or len(places) < 2:
+            label_reqs.extend(pins)
             continue
         xs = [float(p[3]["x"]) for p in pins]
         ys = [float(p[3]["y"]) for p in pins]
         span = (max(xs) - min(xs)) + (max(ys) - min(ys))
-        can_wire = (wire_first and len(pins) >= 2 and len(zset) == 1 and
-                    None not in zset and span <= WIRE_MAX_SPAN and len(places) >= 2)
-        if can_wire:
+        if wire_first:
             wire_candidates.append((span, net, pins))
         else:
             label_reqs.extend(pins)
@@ -1095,38 +1113,30 @@ def plan_connections(components, moves, zones, pin_nets, nets,
     for lab in init_labels:
         points.append((float(lab["x"]), float(lab["y"]), lab["net"]))
 
-    # 每个分区一个路由网格
-    routers = {}
-
-    def get_router(zone_name):
-        r = routers.get(zone_name)
-        if r is not None:
-            return r
-        frame = zone_frames.get(zone_name)
-        if frame:
-            bounds = [frame[0] - ROUTE_BOUNDS_PAD, frame[1] - ROUTE_BOUNDS_PAD,
-                      frame[2] + ROUTE_BOUNDS_PAD, frame[3] + ROUTE_BOUNDS_PAD]
-        else:
-            x0 = min((p[0] for p in points), default=0.0)
-            y0 = min((p[1] for p in points), default=0.0)
-            x1 = max((p[0] for p in points), default=1000.0)
-            y1 = max((p[1] for p in points), default=800.0)
-            bounds = [x0 - 100.0, y0 - 100.0, x1 + 100.0, y1 + 100.0]
-        r = _ZoneRouter(bounds, all_obs, points)
-        for w in wires:
-            if w.get("kind") == "flag_stub":
-                r.add_wire(w["net"], w["line"])
-        for lab in init_labels:
-            r.add_wire(lab["net"], [lab["pin"], [lab["x"], lab["y"]]])
-        routers[zone_name] = r
-        return r
+    # 全局路由网格：跨分区网络也能用导线连，所有网络共享已布导线避免交叉。
+    frame_boxes = [f for f in zone_frames.values() if f]
+    if frame_boxes:
+        bounds = [min(b[0] for b in frame_boxes) - ROUTE_BOUNDS_PAD,
+                  min(b[1] for b in frame_boxes) - ROUTE_BOUNDS_PAD,
+                  max(b[2] for b in frame_boxes) + ROUTE_BOUNDS_PAD,
+                  max(b[3] for b in frame_boxes) + ROUTE_BOUNDS_PAD]
+    else:
+        x0 = min((p[0] for p in points), default=0.0)
+        y0 = min((p[1] for p in points), default=0.0)
+        x1 = max((p[0] for p in points), default=1000.0)
+        y1 = max((p[1] for p in points), default=800.0)
+        bounds = [x0 - 100.0, y0 - 100.0, x1 + 100.0, y1 + 100.0]
+    router = _ZoneRouter(bounds, all_obs, points)
+    for w in wires:
+        if w.get("kind") == "flag_stub":
+            router.add_wire(w["net"], w["line"])
+    for lab in init_labels:
+        router.add_wire(lab["net"], [lab["pin"], [lab["x"], lab["y"]]])
 
     wire_candidates.sort(key=lambda t: (t[0], t[1]))
     wired_nets = 0
     fallback_reqs = []
     for span, net, pins in wire_candidates:
-        zone_name = zone_by_des.get(str(pins[0][1]))
-        router = get_router(zone_name)
         pin_dicts = [p[3] for p in pins]
         segs = _route_net(router, net, pin_dicts)
         if not segs:
@@ -1770,6 +1780,103 @@ def build_frames(plan: dict) -> tuple[list[dict], list[dict]]:
     return frames, titles
 
 
+# ------------------------------------------------------------------ 分区框清理
+
+def _rect_bbox(item: dict) -> list[float] | None:
+    """原理图矩形/文字的包围盒（优先用 EDA 返回的 bbox）。"""
+    bb = item.get("bbox")
+    if isinstance(bb, dict):
+        try:
+            return [float(bb["minX"]), float(bb["minY"]),
+                    float(bb["maxX"]), float(bb["maxY"])]
+        except (KeyError, TypeError, ValueError):
+            pass
+    try:
+        x, y = float(item.get("x") or 0), float(item.get("y") or 0)
+        w, h = float(item.get("w") or 0), float(item.get("h") or 0)
+    except (TypeError, ValueError):
+        return None
+    return [min(x, x + w), min(y, y + h), max(x, x + w), max(y, y + h)]
+
+
+def rectangle_is_layout_frame(rect: dict) -> bool:
+    """判断矩形是不是 sch_layout 画的功能分区框。
+
+    自己画的框用固定分区色、线宽 6；用户手画的其他矩形不动。
+    """
+    color = str(rect.get("color") or "").strip().upper()
+    colors = {str(c).upper() for c in ZONE_COLORS.values()}
+    if color and color in colors:
+        return True
+    sw = rect.get("stroke_width", rect.get("line_width"))
+    try:
+        if sw is not None and abs(float(sw) - 6.0) <= 0.6:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _layout_frame_ids(data: dict, state: dict, plan: dict | None = None) -> list[str]:
+    """收集需要清掉的分区框：state 记录的 + 页面上所有旧功能分区框。"""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for f in state.get("frames") or []:
+        fid = f.get("id")
+        if fid and fid not in seen:
+            seen.add(fid)
+            ids.append(fid)
+    for rect in data.get("rectangles") or []:
+        rid = rect.get("id")
+        if rid and rid not in seen and rectangle_is_layout_frame(rect):
+            seen.add(rid)
+            ids.append(rid)
+    return ids
+
+
+def _layout_title_ids(data: dict, state: dict, rect_ids: list[str],
+                      plan: dict | None = None) -> list[str]:
+    """收集跟着旧分区框一起清掉的标题文字：state 记录的 + 落在旧框里的分区名。"""
+    ids: list[str] = []
+    seen: set[str] = set()
+    for t in state.get("titles") or []:
+        tid = t.get("id")
+        if tid and tid not in seen:
+            seen.add(tid)
+            ids.append(tid)
+    zones = {z.get("name") for z in (plan or {}).get("zones") or [] if z.get("name")}
+    names = set(ZONE_ORDER) | zones
+    for t in state.get("titles") or []:
+        if t.get("text"):
+            names.add(str(t["text"]))
+    if not rect_ids:
+        return ids
+    boxes = []
+    rects_by_id = {r.get("id"): r for r in (data.get("rectangles") or [])}
+    for rid in rect_ids:
+        r = rects_by_id.get(rid)
+        bb = _rect_bbox(r) if r else None
+        if bb:
+            boxes.append(bb)
+    for t in data.get("texts") or []:
+        tid = t.get("id")
+        if not tid or tid in seen:
+            continue
+        txt = str(t.get("text") or "").strip()
+        if txt not in names:
+            continue
+        tb = _rect_bbox({"x": t.get("x"), "y": t.get("y"), "w": 0, "h": 0})
+        if not tb:
+            continue
+        px, py = tb[0], tb[1]
+        inside = any(b[0] - 2 <= px <= b[2] + 2 and b[1] - 2 <= py <= b[3] + 2
+                     for b in boxes)
+        if inside:
+            seen.add(tid)
+            ids.append(tid)
+    return ids
+
+
 # ------------------------------------------------------------------ 状态文件
 
 def _state_path() -> Path:
@@ -2069,6 +2176,14 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
     key = _state_key(data.get("target") or {})
     state = _load_state(key)
     frames, titles = build_frames(plan) if draw_frames else ([], [])
+    # clean_orphans：不再只依赖 state 里记的 id，直接扫页面上所有功能分区框，
+    # 这样 state 丢失/多图页状态错位时也不会留下第二套叠框。
+    if clean_orphans:
+        delete_rectangles = _layout_frame_ids(data, state, plan)
+        delete_texts = _layout_title_ids(data, state, delete_rectangles, plan)
+    else:
+        delete_rectangles = [f["id"] for f in state.get("frames") or []]
+        delete_texts = [t["id"] for t in state.get("titles") or []]
     payload = {
         "target": data.get("target"),
         "pageUuid": data.get("pageUuid"),
@@ -2084,8 +2199,8 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
         "attrs": plan["attrs"],
         "frames": frames,
         "titles": titles,
-        "delete_rectangles": [f["id"] for f in state.get("frames") or []],
-        "delete_texts": [t["id"] for t in state.get("titles") or []],
+        "delete_rectangles": delete_rectangles,
+        "delete_texts": delete_texts,
     }
     result, errors = _apply_plan(session_id, payload, key, timeout_ms)
     summary["ok"] = not errors
@@ -2274,6 +2389,26 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
             if inter == "overlap":
                 problems.append({"kind": "wire_overlap", "a": net_a, "b": net_b})
 
+    # 导线优先原则：多脚信号网不能只用标签短线（标签引线不算导线连接）；
+    # 电源/地网络应有电源/地符号，而不是全用命名标签。
+    net_places = {}
+    for (des, idx), net in pin_nets.items():
+        if net:
+            net_places.setdefault(str(net), set()).add(str(des))
+    routed_wire_nets = {str(w.get("net") or "") for w in wires
+                        if w.get("id") not in leader_ids and w.get("net")}
+    for net, places in sorted(net_places.items()):
+        if len(places) < 2 or _net_kind(net) in ("power", "gnd"):
+            continue
+        if net not in routed_wire_nets:
+            problems.append({"kind": "label_only_signal", "a": net, "b": len(places)})
+    power_nets = sorted({str(n) for n in pin_nets.values()
+                         if n and _net_kind(str(n)) in ("power", "gnd")})
+    flag_nets = {str(fl.get("net") or "") for fl in flags}
+    for net in power_nets:
+        if net not in flag_nets:
+            problems.append({"kind": "power_ground_flags_missing", "a": net, "b": "flag"})
+
     # 电源符号朝上 / 地符号朝下
     for fl in flags:
         net = str(fl.get("net") or "")
@@ -2330,6 +2465,8 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
             "unconnected_pins": sum(1 for p in problems if p["kind"] == "unconnected_pin"),
             "wire_overlap": sum(1 for p in problems if p["kind"] == "wire_overlap"),
             "power_ground_direction": sum(1 for p in problems if p["kind"] == "power_ground_direction"),
+            "label_only_signal": sum(1 for p in problems if p["kind"] == "label_only_signal"),
+            "power_ground_flags_missing": sum(1 for p in problems if p["kind"] == "power_ground_flags_missing"),
         },
         "stats": stats,
         "editor_overlaps": editor,
@@ -2529,5 +2666,90 @@ def add_net_flags(session_id: str, flags: list[dict],
     res = _invoke(session_id, code, timeout_ms=timeout_ms)
     if not isinstance(res, dict):
         return {"ok": False, "error": "放置网络符号返回格式异常"}
+    res["ok"] = not (res.get("failed") or [])
+    return res
+
+_DELETE_RECTS_JS = r"""
+const args = __ARGS__;
+""" + _TARGET_JS_HEAD + r"""
+const out = { removed_rectangles: [], removed_texts: [], failed: [], target: t };
+if ((args.ids || []).length) {
+  try {
+    const ok = await eda.sch_PrimitiveRectangle.delete(args.ids);
+    if (ok === false) out.failed.push({ kind: 'rectangle', ids: args.ids, error: 'delete 返回 false' });
+    else out.removed_rectangles = args.ids;
+  } catch (e) {
+    out.failed.push({ kind: 'rectangle', ids: args.ids, error: String((e && e.message) || e) });
+  }
+}
+if ((args.text_ids || []).length) {
+  try {
+    const ok = await eda.sch_PrimitiveText.delete(args.text_ids);
+    if (ok === false) out.failed.push({ kind: 'text', ids: args.text_ids, error: 'delete 返回 false' });
+    else out.removed_texts = args.text_ids;
+  } catch (e) {
+    out.failed.push({ kind: 'text', ids: args.text_ids, error: String((e && e.message) || e) });
+  }
+}
+if (out.removed_rectangles.length || out.removed_texts.length) {
+  try {
+    await eda.sch_SourceDocument.waitForPersistReady({ projectId: t.projectId, timeoutMs: 60000 });
+    await eda.sch_Document.waitForAllDocsConsistent();
+    await eda.sch_Document.save();
+  } catch (e) { out.failed.push({ kind: 'save', error: String((e && e.message) || e) }); }
+}
+return out;
+"""
+
+
+def list_rectangles(session_id: str, schematic: str | None = None,
+                    page: str | None = None, layout_frames_only: bool = False) -> dict:
+    """列出原理图上的矩形图元（id、坐标、尺寸、颜色、线宽、bbox）。"""
+    data = read_schematic(session_id, schematic, page)
+    rects = []
+    for r in data.get("rectangles") or []:
+        if layout_frames_only and not rectangle_is_layout_frame(r):
+            continue
+        rects.append({
+            "id": r.get("id"), "x": r.get("x"), "y": r.get("y"),
+            "w": r.get("w"), "h": r.get("h"),
+            "color": r.get("color"), "stroke_width": r.get("stroke_width"),
+            "bbox": r.get("bbox"),
+            "is_layout_frame": rectangle_is_layout_frame(r),
+        })
+    return {"ok": True, "target": data.get("target"), "count": len(rects),
+            "rectangles": rects}
+
+
+def remove_rectangles(session_id: str, ids: list[str] | None = None,
+                      layout_frames_only: bool = False,
+                      remove_titles: bool = True,
+                      schematic: str | None = None, page: str | None = None,
+                      timeout_ms: int = 120000) -> dict:
+    """删除原理图矩形（按 id，或 layout_frames_only 自动找全部分区框）。
+
+    layout_frames_only=true 时会按固定分区色/线宽识别 sch_layout 画的功能分区框，
+    不受 sch_layout state 记录影响，能清掉历史遗留的叠框。
+    """
+    data = read_schematic(session_id, schematic, page)
+    clean_ids = [str(x).strip() for x in (ids or []) if str(x).strip()]
+    if not clean_ids and layout_frames_only:
+        clean_ids = _layout_frame_ids(data, {}, None)
+    if not clean_ids:
+        return {"ok": False, "error": "没有可删除的矩形：传 ids，或 layout_frames_only=true 自动识别分区框"}
+    # 只把本次确实存在的 id 交给 EDA，避免一个失效 id 让整批 delete 返回 false
+    existing = {r.get("id") for r in data.get("rectangles") or []}
+    missing = [x for x in clean_ids if x not in existing]
+    target_ids = [x for x in clean_ids if x in existing]
+    if not target_ids:
+        return {"ok": False, "error": "ids 在页面上都不存在", "missing": missing}
+    text_ids = _layout_title_ids(data, {}, target_ids, None) if remove_titles else []
+    args = {"schematic": schematic, "page": page,
+            "ids": target_ids, "text_ids": text_ids}
+    code = _DELETE_RECTS_JS.replace("__ARGS__", json.dumps(args, ensure_ascii=False))
+    res = _invoke(session_id, code, timeout_ms=timeout_ms)
+    if not isinstance(res, dict):
+        return {"ok": False, "error": "删除矩形返回格式异常"}
+    res["missing"] = missing
     res["ok"] = not (res.get("failed") or [])
     return res

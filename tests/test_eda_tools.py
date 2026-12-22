@@ -388,6 +388,70 @@ def test_sch_new_tools_wiring():
     print("  [OK] 布局/重布线/非连接/网络符号工具接线")
 
 
+def test_new_rect_and_pcb_edit_tools_wiring():
+    r, calls = _run_with_sch("sch_rect_list", {"layout_frames_only": True}, "list_rectangles")
+    assert r["ok"] and calls, r
+    assert calls[0][2].get("layout_frames_only") is True, calls
+    r, calls = _run_with_sch("sch_rect_remove",
+                             {"ids": ["r1"], "remove_titles": False}, "remove_rectangles")
+    assert r["ok"] and calls, r
+    assert calls[0][2].get("ids") == ["r1"] and calls[0][2].get("remove_titles") is False, calls
+    r, calls = _run_with_sch("sch_rect_remove", {"layout_frames_only": True}, "remove_rectangles")
+    assert r["ok"] and calls, r
+    r, calls = _run("sch_rect_remove", {})
+    assert not r["ok"] and "缺少" in r["error"] and not calls, (r, calls)
+    r, calls = _run("sch_rect_remove", {"ids": []})
+    assert not r["ok"] and not calls, (r, calls)
+
+    calls = []
+    names = ("resize_pads", "remove_texts", "remove_vias")
+
+    def fake_router(root):
+        def mk(name):
+            def fn(sid, *a, **k):
+                calls.append((name, sid, a, k))
+                return {"ok": True}
+            return fn
+        return SimpleNamespace(**{name: mk(name) for name in names})
+
+    orig_router, orig_act = ed._pcb_router, ed._ensure_pcb_active
+    ed._pcb_router = fake_router
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True}
+    try:
+        cases = [
+            ("pcb_resize_pads", {"items": [{"designator": "J1", "width": 30}], "apply": False},
+             "resize_pads", {"apply": False}),
+            ("pcb_resize_pads", {"designator": "J1", "numbers": ["1"], "scale": 0.8},
+             "resize_pads", {"designator": "J1", "numbers": ["1"], "scale": 0.8}),
+            ("pcb_remove_texts", {"connector_power_labels": True, "apply": False},
+             "remove_texts", {"connector_power_labels": True, "apply": False}),
+            ("pcb_remove_texts", {"ids": ["t1"]}, "remove_texts", {"ids": ["t1"]}),
+            ("pcb_remove_vias", {"on_pad": True}, "remove_vias", {"on_pad": True}),
+            ("pcb_remove_vias", {"ids": ["v1"], "apply": False}, "remove_vias",
+             {"ids": ["v1"], "apply": False}),
+        ]
+        for tool, args, fn_name, expect in cases:
+            a = dict(args, session_id="SID")
+            r = ed.execute(tool, a, CTX)
+            assert r["ok"], (tool, r)
+            assert calls[-1][0] == fn_name and calls[-1][1] == "SID", (tool, calls[-1])
+            for k, v in expect.items():
+                assert calls[-1][3].get(k) == v, (tool, k, calls[-1])
+        for tool, args in (
+            ("pcb_resize_pads", {"session_id": "SID"}),
+            ("pcb_resize_pads", {"session_id": "SID", "items": []}),
+            ("pcb_remove_texts", {"session_id": "SID"}),
+            ("pcb_remove_vias", {"session_id": "SID"}),
+            ("pcb_remove_vias", {"session_id": "SID", "ids": []}),
+        ):
+            r = ed.execute(tool, args, CTX)
+            assert not r["ok"] and "缺少" in r["error"], (tool, r)
+    finally:
+        ed._pcb_router = orig_router
+        ed._ensure_pcb_active = orig_act
+    print("  [OK] 原理图矩形 / PCB 焊盘改尺寸 / 删文字 / 删过孔工具接线")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0
