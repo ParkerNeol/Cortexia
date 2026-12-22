@@ -210,6 +210,90 @@ def test_new_pcb_text_and_mech_tools_wiring():
     print("  [OK] 新增 PCB 文字/脚位/位号/挖槽/安装孔工具接线")
 
 
+def test_pcb_clear_routing_wiring():
+    import cortexia_pcb_router as pcb
+    seen = []
+    orig_active = ed._ensure_pcb_active
+    orig_clear = pcb.clear_routing
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True, "value": True}
+    pcb.clear_routing = lambda sid: seen.append(sid) or {
+        "cleared": True, "lines_removed": 3, "vias_removed": 1}
+    try:
+        r = ed.execute("pcb_clear_routing", {"session_id": "S1"}, CTX)
+    finally:
+        ed._ensure_pcb_active = orig_active
+        pcb.clear_routing = orig_clear
+    assert r["ok"] and r.get("cleared") is True and r.get("lines_removed") == 3, r
+    assert seen == ["S1"], seen
+    r2 = ed.execute("pcb_clear_routing", {}, CTX)
+    assert not r2["ok"] and "缺少" in r2["error"], r2
+    print("  [OK] pcb_clear_routing 分发与必填参数")
+
+
+def test_pcb_check_drc_uses_filled_summary():
+    import cortexia_pcb_router as pcb
+    seen = []
+    orig_active = ed._ensure_pcb_active
+    orig_prefer = ed._prefer_visible
+    orig_drc = pcb._drc_summary
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True, "value": True}
+    ed._prefer_visible = lambda root, a: ("S1", None) if a.get("session_id") else ("", "缺少 session_id")
+    pcb._drc_summary = lambda sid, limit=30: seen.append((sid, limit)) or {
+        "passed": False, "count": 1,
+        "items": [{"message": "SMD Pad (GND): C2_2 is disconnected from other objects of the same network",
+                   "pos_mil": {"x": 700, "y": 759}}]}
+    try:
+        r = ed.execute("pcb_check_drc", {"session_id": "S1", "limit": 50}, CTX)
+        bad = ed.execute("pcb_check_drc", {}, CTX)
+    finally:
+        ed._ensure_pcb_active = orig_active
+        ed._prefer_visible = orig_prefer
+        pcb._drc_summary = orig_drc
+    assert r["ok"] and r["passed"] is False and r["count"] == 1, r
+    assert "C2_2" in r["items"][0]["message"] and r["items"][0]["pos_mil"] == {"x": 700, "y": 759}, r
+    assert seen == [("S1", 50)], seen
+    assert not bad["ok"] and "缺少" in bad["error"], bad
+    print("  [OK] pcb_check_drc 走 router 的已填模板 DRC 摘要")
+
+
+def test_pcb_move_text_and_visualize_wiring():
+    import cortexia_pcb_router as pcb
+    seen = []
+    orig_active = ed._ensure_pcb_active
+    orig_move = pcb.move_text
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True, "value": True}
+    pcb.move_text = lambda sid, items: seen.append((sid, items)) or {
+        "moved": [{"target": "C1", "ok": True, "id": "a1"}], "failed": [], "count": 1}
+    try:
+        r = ed.execute("pcb_move_text", {"session_id": "S1", "items": [{"designator": "C1", "cx": 400, "cy": 600}]}, CTX)
+        empty = ed.execute("pcb_move_text", {"session_id": "S1", "items": []}, CTX)
+        nosid = ed.execute("pcb_move_text", {"items": [{"designator": "C1"}]}, CTX)
+    finally:
+        ed._ensure_pcb_active = orig_active
+        pcb.move_text = orig_move
+    assert r["ok"] and r["count"] == 1 and r["moved"][0]["id"] == "a1", r
+    assert seen == [("S1", [{"designator": "C1", "cx": 400, "cy": 600}])], seen
+    assert not empty["ok"] and "缺少" in empty["error"], empty
+    assert not nosid["ok"] and "缺少" in nosid["error"], nosid
+
+    import cortexia_pcb_render as pcb_render
+    orig_render = pcb_render.render_board
+    orig_active = ed._ensure_pcb_active
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True, "value": True}
+    pcb_render.render_board = lambda sid, out_path=None, scale=None: {
+        "image": "C:/tmp/board_check.png", "image_paths": ["C:/tmp/board_check.png"],
+        "problems": [], "audit_passed": 8, "audit_total": 8, "drc_count": 0}
+    try:
+        v = ed.execute("pcb_visualize", {"session_id": "S1"}, CTX)
+        v_no = ed.execute("pcb_visualize", {}, CTX)
+    finally:
+        pcb_render.render_board = orig_render
+        ed._ensure_pcb_active = orig_active
+    assert v["ok"] and v["image_paths"] == ["C:/tmp/board_check.png"], v
+    assert not v_no["ok"] and "缺少" in v_no["error"], v_no
+    print("  [OK] pcb_move_text / pcb_visualize 分发与必填参数")
+
+
 def test_pcb_recreate_wiring():
     seen = {}
 
