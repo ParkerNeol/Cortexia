@@ -1433,6 +1433,7 @@ def _stitch_vias(box, pads, segs, spacing=500.0, margin=120.0, keepouts=(), vias
     out = []
     x = box["minX"] + margin
     while x <= box["maxX"] - margin:
+        _abort_check()
         y = box["minY"] + margin
         while y <= box["maxY"] - margin:
             ok = True
@@ -1598,6 +1599,7 @@ def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=()):
     seg_clear = stub_w / 2 + CLEAR
     placed_vias = list(avoid_vias or [])
     for p in pads:
+        _abort_check()
         if p["net"] not in plane_nets or p["th"]:
             continue
         w, h = p["w"], p["h"]
@@ -1956,6 +1958,7 @@ def label_connector_pins(session_id: str, data: dict | None = None, apply: bool 
     fs = float(PIN_LABEL_FONT)
     lw = max(3.0, round(fs * 0.16, 1))
     for c in sorted(comps, key=lambda x: str(x.get("designator"))):
+        _abort_check()
         des = str(c.get("designator") or "")
         if _designator_prefix(des) not in PIN_LABEL_PREFIXES:
             continue
@@ -3315,7 +3318,9 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
             best_dxy = (states[ref]["x"] - comps[ref]["x"], states[ref]["y"] - comps[ref]["y"])
             best_e, _ = _ca_energy(current, other_points, states, ds, group_map, valid_relations) \
                 if _ca_feasible(current, states, ds, box) else (float("inf"), {})
-            for dx, dy in _ca_translations(unit, comps, box, step):
+            for cand_idx, (dx, dy) in enumerate(_ca_translations(unit, comps, box, step)):
+                if (cand_idx & 31) == 0:
+                    _abort_check()
                 members = [_ca_shift_comp(comps[d], dx, dy) for d in ds]
                 if not _ca_feasible(members, states, ds, box):
                     continue

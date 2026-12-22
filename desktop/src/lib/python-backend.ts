@@ -241,18 +241,21 @@ export async function awaySummaryWithCortexia(
   return typeof json.summary === 'string' ? json.summary : '';
 }
 
-export async function chatStreamWithCortexia(  message: string,
+export async function chatStreamWithCortexia(
+  message: string,
   sessionId: string,
   history: ChatHistoryItem[] = [],
   toolMode: ToolMode = 'off',
   planMode: boolean = false,
   files: string[] = [],
-  questionId: string = ''
+  questionId: string = '',
+  signal?: AbortSignal
 ): Promise<Response> {
   await ensureBackend();
   const res = await fetch(`${CORTEXIA_API_URL}/chat/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal,
     body: JSON.stringify({
       message,
       session_id: sessionId,

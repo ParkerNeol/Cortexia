@@ -73,7 +73,8 @@ export async function POST(request: Request) {
       toolMode,
       planMode,
       files,
-      questionId
+      questionId,
+      request.signal
     );
 
     // 直接透传 Python 的 SSE 流

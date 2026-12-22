@@ -388,6 +388,43 @@ def test_sch_new_tools_wiring():
     print("  [OK] 布局/重布线/非连接/网络符号工具接线")
 
 
+def test_eda_run_abort_and_code_file():
+    import threading
+    import time
+    import cortexia_abort as ab
+    orig_exe = ed._exe
+    ab.reset()
+    ab.clear_task("q-run")
+    ed._exe = lambda root: sys.executable
+    try:
+        # --code-file - 改为临时文件，内容原样送达
+        code = ('import sys, json; '
+                'print(json.dumps({"ok": True, "value": len(open(sys.argv[2], encoding="utf-8").read())}))')
+        res = ed._run(VAULT_DIR, ["-c", code, "--code-file", "-"], timeout_ms=10000,
+                      stdin_text="// hello\n")
+        assert res.get("ok") and res.get("value") == len("// hello\n"), res
+
+        # 等待子进程期间按 task_id 中止：抛 Aborted
+        def _later():
+            time.sleep(0.15)
+            ab.abort_task("q-run", source="任务取消")
+        th = threading.Thread(target=_later, daemon=True)
+        th.start()
+        raised = None
+        try:
+            with ed._task_scope("q-run"):
+                ed._run(VAULT_DIR, ["-c", "import time; time.sleep(10)"], timeout_ms=20000)
+        except ab.Aborted as exc:
+            raised = exc
+        th.join(timeout=2)
+        assert raised is not None and "任务取消" in str(raised), raised
+    finally:
+        ed._exe = orig_exe
+        ab.clear_task("q-run")
+        ab.reset()
+    print("  [OK] eda CLI 调用支持 task 级中止，--code-file - 走临时文件")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0

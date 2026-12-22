@@ -2098,9 +2098,11 @@ def _process_chat_inner(message: str, history: list | None = None,
             subagent_depth += 1
             try:
                 def _make_execute():
-                    # 每个子代理独立的只读权限上下文，不共享主循环的 cwd
+                    # 每个子代理独立的只读权限上下文，不共享主循环的 cwd；
+                    # 带上父任务 task_id，用户取消时子代理的工具也会中止
                     sub_perm = ToolPermission("readonly", permission.approver)
-                    sub_ctx = WorkspaceToolContext(VAULT_DIR, sub_perm)
+                    sub_ctx = WorkspaceToolContext(VAULT_DIR, sub_perm,
+                                                   session_id=session_id, task_id=task_id)
 
                     def _sub_execute(tool_name: str, args: dict) -> dict:
                         return sub_ctx.execute_one(tool_name, args)

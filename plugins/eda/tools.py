@@ -6,14 +6,37 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
+import os
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 DEFAULT_EXE = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
 DEFAULT_TIMEOUT_MS = 60000
 MAX_TIMEOUT_MS = 600000
+
+# 当前工具调用所属任务（question_id）：EDA CLI 子进程等待期间靠它轮询中止
+_TASK_ID: contextvars.ContextVar[str] = contextvars.ContextVar("eda_tools_task_id", default="")
+
+
+@contextlib.contextmanager
+def _task_scope(task_id: str):
+    token = _TASK_ID.set(str(task_id or ""))
+    try:
+        yield
+    finally:
+        _TASK_ID.reset(token)
+
+
+def _abort_check() -> None:
+    """当前任务被取消时抛 cortexia_abort.Aborted（主线程/无任务时为 no-op）。"""
+    import cortexia_abort
+    cortexia_abort.check(_TASK_ID.get() or None)
 
 
 def _root(ctx) -> Path:
@@ -46,20 +69,72 @@ def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
     exe = _exe(root)
     if not Path(exe).is_file():
         return _fail(f"找不到 lceda-pro: {exe}。请在 .cortexia/eda.json 里配置 exe 路径")
+    _abort_check()
     timeout_s = max(1.0, min(timeout_ms / 1000.0, MAX_TIMEOUT_MS / 1000.0) + 15.0)
+    run_args = [exe, *args]
+    tmp_path = None
+    stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    # --code-file - 走临时文件：既避开 Windows 32KB 命令行限制，也方便轮询超时/中止时杀进程
+    if stdin_text is not None and "--code-file" in run_args:
+        idx = run_args.index("--code-file")
+        if idx + 1 < len(run_args) and run_args[idx + 1] == "-":
+            fd, tmp_path = tempfile.mkstemp(suffix=".js", prefix="cortexia_eda_tool_")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(stdin_text)
+            run_args[idx + 1] = tmp_path
+            stdin_bytes = None
     try:
-        proc = subprocess.run(
-            [exe, *args],
-            input=stdin_text.encode("utf-8") if stdin_text is not None else None,
-            capture_output=True,
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired:
-        return _fail(f"lceda-pro 命令超时（{timeout_ms} ms）")
-    except OSError as exc:
-        return _fail(f"无法启动 lceda-pro: {exc}")
+        try:
+            proc = subprocess.Popen(
+                run_args,
+                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            return _fail(f"无法启动 lceda-pro: {exc}")
+        deadline = time.time() + timeout_s
+        first = True
+        try:
+            while True:
+                try:
+                    if first and stdin_bytes is not None:
+                        out, err = proc.communicate(input=stdin_bytes, timeout=0.2)
+                    else:
+                        first = False
+                        out, err = proc.communicate(timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    first = False
+                    _abort_check()
+                    if time.time() > deadline:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.communicate(timeout=5)
+                        except Exception:
+                            pass
+                        return _fail(f"lceda-pro 命令超时（{timeout_ms} ms）")
+        except BaseException:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            raise
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
-    raw = proc.stdout.decode("utf-8", "replace").strip()
+    raw = out.decode("utf-8", "replace").strip()
     envelope = None
     for line in reversed(raw.splitlines()):
         line = line.strip()
@@ -70,7 +145,7 @@ def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
             except ValueError:
                 continue
     if envelope is None:
-        err = proc.stderr.decode("utf-8", "replace").strip()
+        err = err.decode("utf-8", "replace").strip()
         return _fail(f"lceda-pro 返回非 JSON（exit {proc.returncode}）: {(raw or err)[:500]}")
 
     if not envelope.get("ok"):
@@ -310,6 +385,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
     tid = str(getattr(ctx, "task_id", "") or "")
     import cortexia_abort
     cortexia_abort.check(tid or None)
+    token = _TASK_ID.set(tid)
     try:
         if tool_name == "eda_status":
             doctor = _run(root, ["doctor"])
@@ -972,3 +1048,5 @@ return { uuid: target, tabId: tabId, ready: !!ready };
         if isinstance(exc, cortexia_abort.Aborted):
             raise
         return _fail(f"{type(exc).__name__}: {exc}")
+    finally:
+        _TASK_ID.reset(token)
