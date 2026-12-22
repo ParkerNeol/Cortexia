@@ -234,6 +234,16 @@ OPERATIONS: list[dict[str, Any]] = [
         "hedge_seconds": 5,
     },
     {
+        "key": "intent.hardware_flow",
+        "label": "硬件流程判定",
+        "group": "会话入口",
+        "description": "判断当前请求是不是硬件设计长流程（建工程/选型/原理图/PCB/导出）或它的续接，决定给硬件额度与长流程提醒。",
+        "recommend": "basic",
+        "recommend_text": "单布尔判断，基础模型足够；拿不准按 false。",
+        "hedge_seconds": 5,
+        "deadline_seconds": 20,
+    },
+    {
         "key": "problem.classify",
         "label": "问题类型分类",
         "group": "会话入口",
