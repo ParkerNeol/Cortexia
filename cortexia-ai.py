@@ -1156,22 +1156,18 @@ def _needs_clarification(text: str) -> bool:
 def _is_hardware_design_task(text: str) -> bool:
     """当前请求是不是硬件设计长流程，或是它的「继续」。
 
-    user_prompt 由「用户消息：<当前消息>\\n\\n<记忆/对话历史块>」拼成。
-    硬件名词在任意处出现（对话历史里也算），再看当前那句：既可能是
-    「硬件名词 + 动作」（设计/画/布线/出 BOM），也可能是语境里的裸「继续」。
+    主路径交给 LLM 操作 intent.hardware_flow 做语义判断（cortexia_task_intent），
+    LLM 关闭或失败时退回确定性兜底，不拖垮工具循环。
     """
+    try:
+        import cortexia_task_intent
+
+        return cortexia_task_intent.is_hardware_design_task(text)
+    except Exception:
+        pass
+    # 极端兜底：模块不可用时保留最小判断
     text = text or ""
-    if not re.search(_HW_NOUNS, text):
-        return False
-    first_line = text.split("\n", 1)[0]
-    if first_line.startswith("用户消息："):
-        first_line = first_line[len("用户消息："):]
-    if re.search(_HW_NOUNS, first_line) and re.search(_HW_ACTIONS, first_line):
-        return True
-    if (re.search(r"(继续|接着|往下|下一步|执行|按默认|按你说的|按方案|按这个)", first_line)
-            and len(first_line) <= 40):
-        return True
-    return False
+    return bool(re.search(_HW_NOUNS, text) and re.search(_HW_ACTIONS, text))
 
 
 def _stalled_hardware(text: str) -> bool:

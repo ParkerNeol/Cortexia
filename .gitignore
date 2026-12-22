@@ -85,6 +85,7 @@ memory/
 .cortexia/hubs.json
 .cortexia/hubs_cache.json
 .cortexia/query_gate_cache.json
+.cortexia/task_intent_cache.json
 .cortexia/push_profile.json
 .cortexia/proactive_state.json
 .cortexia/desktop/

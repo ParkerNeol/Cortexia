@@ -1,6 +1,7 @@
 # 变更日志（系统记忆）
 
 > AI 每次重大操作追加一行。下次据此判断什么是新的。
+- 2026-12-22 | intent | 硬件设计长流程判定从关键词表改为 LLM 操作 intent.hardware_flow（cortexia_task_intent，带缓存与确定性兜底）：修复「锂电池供电 555 呼吸灯板」这类不含旧名词的请求拿到普通 30 次额度、两步耗尽的问题
 - 2026-12-21 | eda | PCB 绘制修复五类问题：默认两层优先（两层布不通才自动升四层，`pcb_route` 新增 `layers` 参数）；电源网（3V3/VDD 等）改在顶层 20~40mil 宽线直连、A* 给过孔/底层加重代价，不再无故打过孔绕底层破坏地平面；`_net_islands` 纳入电源/地网、底层/内层走线与铺铜、过孔全层连通，悬空过孔会真实报岛；`pcb_move` 位号字跟随平移并整理，新增 `pcb_place_designators`（位号 ≤60mil 贴器件旁）与 `designator_near_component` 审计，`silkscreen_overlap` 不再豁免位号压自身外框；新增 `pcb_add_texts` / `pcb_label_pins` / `connector_pin_labels`（连接器焊盘旁自动标网络名丝印）；新增 `pcb_add_cutout`（板框层内闭合轮廓挖槽）/ `pcb_add_holes`（安装孔）及挖槽/孔下方禁布避让；SKILL 需求阶段增加挖槽/安装孔/固定方式确认。
 - 2026-11-18 22:50 | health-check | 知识库体检完成，发现 5291 个问题
 - 2026-11-19 11:20 | health-check | 知识库体检完成，发现 5288 个问题
@@ -107,7 +108,6 @@
 - 2026-12-19 | eda | 布局规则知识化 + 前中后三阶段检查：新增专家知识笔记 专家知识/电子/PCB布局-通用原则.md、PCB布局-DC-DC降压板.md、PCB布局-连接器与板框.md（含 24V转5V 功率流向/输入输出电容/反馈/散热、排针同侧相邻与板框收紧避免大片空白），已导入链图 expert 维度可召回。新增 pcb_review(stage=before|during|after)：返回几何度量（板框、器件包络与四边余量、利用率、最大空矩形、连接器间距与贴边、去耦到电源脚距离）+ 审计失败项 + 召回的专家知识条目；after 额外跑详细 DRC。工具只给数字和规则，判断与调整交给模型；技能第 8 步改成 布局前 review 定分区/板框 → 摆放 → 布局中 review 查空白区/间距/去耦 → 布线 → 布局后 review+DRC。新增 tests/test_pcb_review.py（3/3）
 - 2026-12-19 | eda | 把 PCB布局习惯与设计规范.docx（GPT-6.3 Astra）转成 4 篇专家知识笔记并导入链图：PCB布局-设计流程与主控定位（五步顺序/主控可偏离中心/压降校核）、PCB布局-去耦与电容摆放（去耦/入口储能/稳压器/采样滤波四类）、PCB布局-关键外围器件（晶体/运放/ADC/采样电阻/TVS/源端串阻/高速差分/无线模组/散热丝印测试）、PCB布局-评审清单（16 项√×—清单）；通用原则笔记同步「主控可偏到信号汇聚处」。链图新增 4 条专家链尾（笔记 42 / 链尾 153），验证 pcb_review 可按场景召回
 - 2026-12-20 | eda | PCB 布局器改为基于连线代价 + 分区/相对位置软偏好：移除 CA 默认核心居中、连接器贴边、去耦/无源件锚点半径硬限制；pcb_ca_place 接收 groups / relations / fixed，apply 默认 false，返回优化分数和冲突前后对比；分区由模型根据 sch_read 整理，关系只作软目标；旋转候选暂未纳入
-
 - 2026-12-21 | eda | 修 AA-Boost-3V7 实操暴露的 4 个问题：(1) pcb_ca_place 可行性判定不再把 fixed 锁定件算进去（原本 fixed 器件越板框导致 apply 永远被拦），新增 violations/fixed_violations 带位号与原因，apply_blocked 返回违规详情；(2) tool_search 的 select: 不再被 max_results 默认 5 截断，并返回 already_loaded/missing 提示；(3) run_tool_loop 把空文本+无工具调用视为空响应：重试 2 次并提示，仍空返回兜底文案，call_llm_with_tools 遇到空响应切换下一个后端；(4) 新增 pcb_clear_routing 工具（只清走线和过孔，保留器件/板框/铺铜），不用再查文档手拼 clearRouting
 - 2026-12-21 | hardware-design | 接入 jlc-pcb-layout 的计算器与网表 ERC（skills/hardware-design/jlc/：schem.py/rules.py + 15 个功能块/23 条 ERC/约束表，MIT），只做数值计算和原理图前置校验，不引入其 44 条 PCB 审计规则；修正 Windows 下输出编码
 - 2026-12-21 | desktop | 模型操作页新增「模型变量」：给模型起别名，操作可引用变量名，改变量指向时所有引用一起生效（config.json 的 llm_model_variables + model_variable/fallback_model_variable 字段，Python resolve 展开）；删除顶部「批量选择模型」区块
