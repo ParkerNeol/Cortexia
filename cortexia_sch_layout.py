@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import math
 import subprocess
@@ -231,7 +232,9 @@ for (const c of comps) {
     x: c.getState_X(), y: c.getState_Y(), rotation: c.getState_Rotation(),
     mirror: c.getState_Mirror(), bbox: bb,
     pins: pins.map(p => ({ x: p.x, y: p.y, number: p.pinNumber, name: p.pinName,
-                           rotation: p.rotation, length: p.pinLength })),
+                           rotation: p.rotation, length: p.pinLength,
+                           id: p.primitiveId || null,
+                           noConnected: !!p.noConnected })),
     designatorAttr: await pick(['Designator']),
     valueAttr: await pick(['Value', 'Name']),
   });
@@ -278,7 +281,11 @@ try {
     const id = f.getState_PrimitiveId();
     let bb = null;
     try { bb = await eda.sch_Primitive.getPrimitivesBBox([id]); } catch (e) { bb = null; }
-    result.flags.push({ id, net: f.getState_Net(), x: f.getState_X(), y: f.getState_Y(), bbox: bb });
+    let frot = 0, fmir = false;
+    try { frot = f.getState_Rotation(); } catch (e) { frot = 0; }
+    try { fmir = !!f.getState_Mirror(); } catch (e) { fmir = false; }
+    result.flags.push({ id, net: f.getState_Net(), x: f.getState_X(), y: f.getState_Y(),
+                        rotation: frot, mirror: fmir, bbox: bb });
   }
 } catch (e) { /* netflag 类型在旧版本可能不可用 */ }
 try {
@@ -343,7 +350,887 @@ def _is_mcu(comp: dict) -> bool:
 
 
 def _component_nets(comp: dict) -> set[str]:
-    return {str(l.get("net") or "") for l in comp.get("attached", []) if l.get("net")}
+    nets = {str(n) for n in (comp.get("nets") or []) if n}
+    nets.update(str(l.get("net") or "") for l in comp.get("attached", []) if l.get("net"))
+    return nets
+
+
+# ------------------------------------------------------------------ 连线规划（导线优先 / 电源地符号 / 非连接）
+
+WIRE_STUB = 20.0
+FLAG_STUB = 22.0
+FLAG_STAGGER = 26.0
+WIRE_MAX_SPAN = 700.0
+ROUTE_CLEARANCE = 2.0
+ROUTE_BEND_COST = 16.0
+ROUTE_BOUNDS_PAD = 40.0
+
+
+def pin_dir(rotation) -> tuple[float, float]:
+    """引脚朝向：0 右 / 90 上 / 180 左 / 270 下（原理坐标 +y 向上）。"""
+    try:
+        rot = int(round(float(rotation or 0))) % 360
+    except (TypeError, ValueError):
+        rot = 0
+    return {0: (1.0, 0.0), 90: (0.0, 1.0),
+            180: (-1.0, 0.0), 270: (0.0, -1.0)}.get(rot, (1.0, 0.0))
+
+
+def _points_from_line(line) -> list[tuple[float, float]]:
+    if not line:
+        return []
+    if isinstance(line[0], (int, float)):
+        pts = []
+        for i in range(0, len(line) - 1, 2):
+            pts.append((float(line[i]), float(line[i + 1])))
+        return pts
+    out = []
+    for p in line:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            out.append((float(p[0]), float(p[1])))
+    return out
+
+
+def _pt_on_segment(pt, a, b, tol: float = 0.6) -> bool:
+    x, y = float(pt[0]), float(pt[1])
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    if abs(ax - bx) <= tol:
+        if abs(x - ax) > tol:
+            return False
+        return min(ay, by) - tol <= y <= max(ay, by) + tol
+    if abs(ay - by) <= tol:
+        if abs(y - ay) > tol:
+            return False
+        return min(ax, bx) - tol <= x <= max(ax, bx) + tol
+    return False
+
+
+def _seg_intersects_rect(a, b, rect) -> bool:
+    """轴对齐线段与矩形内部是否相交（边界不算）。"""
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    x0, y0, x1, y1 = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
+    if x0 > x1:
+        x0, x1 = x1, x0
+    if y0 > y1:
+        y0, y1 = y1, y0
+    if abs(ax - bx) < 1e-6:
+        if not (x0 < ax < x1):
+            return False
+        lo, hi = sorted((ay, by))
+        return hi > y0 and lo < y1
+    if abs(ay - by) < 1e-6:
+        if not (y0 < ay < y1):
+            return False
+        lo, hi = sorted((ax, bx))
+        return hi > x0 and lo < x1
+    return False
+
+
+def _dist_point_seg(pt, a, b) -> float:
+    px, py = float(pt[0]), float(pt[1])
+    ax, ay = float(a[0]), float(a[1])
+    bx, by = float(b[0]), float(b[1])
+    if abs(ax - bx) < 1e-6:
+        if min(ay, by) - 1e-6 <= py <= max(ay, by) + 1e-6:
+            return abs(px - ax)
+        return math.hypot(px - ax, py - min((ay, by), key=lambda v: abs(v - py)))
+    if abs(ay - by) < 1e-6:
+        if min(ax, bx) - 1e-6 <= px <= max(ax, bx) + 1e-6:
+            return abs(py - ay)
+        return math.hypot(px - min((ax, bx), key=lambda v: abs(v - px)), py - ay)
+    return 1e9
+
+
+def _seg_intersect(a, b, c, d, tol: float = 0.4):
+    """两条轴对齐线段的交点：None / 'overlap' / (x, y)。"""
+    ah = abs(a[1] - b[1]) < 1e-6
+    ch = abs(c[1] - d[1]) < 1e-6
+    if ah and ch:
+        if abs(a[1] - c[1]) > tol:
+            return None
+        a0, a1 = sorted((a[0], b[0]))
+        c0, c1 = sorted((c[0], d[0]))
+        lo = max(a0, c0); hi = min(a1, c1)
+        if hi - lo > tol:
+            return 'overlap'
+        if hi - lo >= -tol:
+            return (lo, a[1])
+        return None
+    if (not ah) and (not ch):
+        if abs(a[0] - c[0]) > tol:
+            return None
+        a0, a1 = sorted((a[1], b[1]))
+        c0, c1 = sorted((c[1], d[1]))
+        lo = max(a0, c0); hi = min(a1, c1)
+        if hi - lo > tol:
+            return 'overlap'
+        if hi - lo >= -tol:
+            return (a[0], lo)
+        return None
+    if ah:
+        a0, a1 = sorted((a[0], b[0]))
+        c0, c1 = sorted((c[1], d[1]))
+        x = c[0]; y = a[1]
+        if a0 - tol <= x <= a1 + tol and c0 - tol <= y <= c1 + tol:
+            return (x, y)
+        return None
+    c0, c1 = sorted((c[0], d[0]))
+    a0, a1 = sorted((a[1], b[1]))
+    x = a[0]; y = c[1]
+    if c0 - tol <= x <= c1 + tol and a0 - tol <= y <= a1 + tol:
+        return (x, y)
+    return None
+
+
+def _simplify_polyline(points) -> list[list[float]]:
+    out: list[tuple[float, float]] = []
+    for p in points or []:
+        p = (round(float(p[0]), 3), round(float(p[1]), 3))
+        if out and abs(out[-1][0] - p[0]) < 0.05 and abs(out[-1][1] - p[1]) < 0.05:
+            continue
+        out.append(p)
+    if len(out) <= 2:
+        return [[p[0], p[1]] for p in out]
+    res = [out[0]]
+    for i in range(1, len(out) - 1):
+        a, b, c = res[-1], out[i], out[i + 1]
+        if (abs(a[0] - b[0]) < 0.05 and abs(b[0] - c[0]) < 0.05) or \
+           (abs(a[1] - b[1]) < 0.05 and abs(b[1] - c[1]) < 0.05):
+            continue
+        res.append(b)
+    res.append(out[-1])
+    return [[p[0], p[1]] for p in res]
+
+
+class _UF:
+    def __init__(self):
+        self.p = {}
+
+    def add(self, x):
+        if x not in self.p:
+            self.p[x] = x
+
+    def find(self, x):
+        self.add(x)
+        while self.p[x] != x:
+            self.p[x] = self.p[self.p[x]]
+            x = self.p[x]
+        return x
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.p[rb] = ra
+
+
+def resolve_pin_nets(components, labels, wires, flags):
+    """从标签、导线、网络符号还原每个引脚所属网络。
+
+    返回 (pin_nets, nets, warnings)：
+    - pin_nets: {(designator, pin_index): net_name}
+    - nets: {net_name: [{designator, pin_index, number, name, x, y, rotation}]}
+    """
+    uf = _UF()
+    pin_refs = []
+    for comp in components or []:
+        des = str(comp.get("designator") or "")
+        for idx, pin in enumerate(comp.get("pins") or []):
+            k = ("pin", des, int(idx))
+            uf.add(k)
+            pin_refs.append((k, des, int(idx), pin))
+
+    def pins_at(px, py, tol=0.6):
+        out = []
+        for k, des, idx, pin in pin_refs:
+            if abs(float(pin.get("x") or 0) - px) <= tol and \
+               abs(float(pin.get("y") or 0) - py) <= tol:
+                out.append(k)
+        return out
+
+    # 引脚重叠（直接接触）也算连通
+    point_map = {}
+    for k, des, idx, pin in pin_refs:
+        key = (round(float(pin.get("x") or 0), 1), round(float(pin.get("y") or 0), 1))
+        point_map.setdefault(key, []).append(k)
+    for keys in point_map.values():
+        for k in keys[1:]:
+            uf.union(keys[0], k)
+
+    # 导线按 id 合并
+    wires_by_id = {}
+    for w in wires or []:
+        wid = str(w.get("id") or "")
+        entry = wires_by_id.setdefault(wid, {"id": wid, "net": str(w.get("net") or "").strip(), "lines": []})
+        if not entry["net"] and w.get("net"):
+            entry["net"] = str(w.get("net")).strip()
+        pts = _points_from_line(w.get("line"))
+        if pts:
+            entry["lines"].append(pts)
+    wire_nodes = []
+    for wid, entry in wires_by_id.items():
+        node = ("wire", wid)
+        uf.add(node)
+        wire_nodes.append((node, entry))
+        allpts = [p for line in entry["lines"] for p in line]
+        hit_pins = set()
+        for px, py in allpts:
+            for k in pins_at(px, py):
+                uf.union(node, k)
+                hit_pins.add(k)
+
+    # 导线-导线：一条导线的顶点落在另一条线段（含端点）上即连通
+    for i in range(len(wire_nodes)):
+        node_a, entry_a = wire_nodes[i]
+        pts_a = [p for line in entry_a["lines"] for p in line]
+        for j in range(i + 1, len(wire_nodes)):
+            node_b, entry_b = wire_nodes[j]
+            pts_b = [p for line in entry_b["lines"] for p in line]
+            hit = False
+            for p in pts_a:
+                for line in entry_b["lines"]:
+                    for t in range(len(line) - 1):
+                        if _pt_on_segment(p, line[t], line[t + 1], 0.6):
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if hit:
+                    break
+            if not hit:
+                for p in pts_b:
+                    for line in entry_a["lines"]:
+                        for t in range(len(line) - 1):
+                            if _pt_on_segment(p, line[t], line[t + 1], 0.6):
+                                hit = True
+                                break
+                        if hit:
+                            break
+                    if hit:
+                        break
+            if hit:
+                uf.union(node_a, node_b)
+
+    # 标签对象挂到的引脚（prepare_components 写入 attached；也按对象身份找）
+    label_owner = {}
+    for comp in components or []:
+        des = str(comp.get("designator") or "")
+        for lab in comp.get("attached") or []:
+            idx = lab.get("pinIndex")
+            if idx is not None:
+                label_owner[id(lab)] = ("pin", des, int(idx))
+
+    label_nodes = []
+    for li, lab in enumerate(labels or []):
+        node = ("label", li)
+        uf.add(node)
+        label_nodes.append((node, lab))
+        owner = label_owner.get(id(lab))
+        if owner is not None:
+            uf.union(node, owner)
+        pid = lab.get("parentId")
+        if pid is not None and ("wire", str(pid)) in uf.p:
+            uf.union(node, ("wire", str(pid)))
+        lx, ly = float(lab.get("x") or 0), float(lab.get("y") or 0)
+        for k in pins_at(lx, ly, 1.0):
+            uf.union(node, k)
+
+    flag_nodes = []
+    for fi, fl in enumerate(flags or []):
+        node = ("flag", fi)
+        uf.add(node)
+        flag_nodes.append((node, fl))
+        fx, fy = float(fl.get("x") or 0), float(fl.get("y") or 0)
+        for k in pins_at(fx, fy, 0.8):
+            uf.union(node, k)
+        for wn, entry in wire_nodes:
+            for line in entry["lines"]:
+                if any(abs(p[0] - fx) <= 0.6 and abs(p[1] - fy) <= 0.6 for p in line):
+                    uf.union(node, wn)
+
+    # 汇总名称候选：标签/网络符号优先于导线自动网络名
+    root_names = {}
+
+    def add_name(node, name, priority):
+        name = str(name or "").strip()
+        if not name:
+            return
+        root_names.setdefault(uf.find(node), []).append((priority, name))
+
+    for node, entry in wire_nodes:
+        add_name(node, entry["net"], 1)
+    for node, lab in label_nodes:
+        add_name(node, lab.get("net"), 0)
+    for node, fl in flag_nodes:
+        add_name(node, fl.get("net"), 0)
+
+    root_pins = {}
+    for k, des, idx, pin in pin_refs:
+        root_pins.setdefault(uf.find(k), []).append((des, idx, pin))
+
+    artifact_roots = set()
+    for node in [n for n, _ in wire_nodes] + [n for n, _ in label_nodes] + [n for n, _ in flag_nodes]:
+        artifact_roots.add(uf.find(node))
+
+    warnings = []
+    agg_pins = {}
+    auto_n = 0
+
+    def pick_name(cands):
+        if not cands:
+            return None, False
+        non_auto = sorted([c for c in cands if not c[1].startswith("$")],
+                          key=lambda t: (t[0], t[1]))
+        pool = non_auto or sorted(cands, key=lambda t: (t[0], t[1]))
+        return pool[0][1], bool(non_auto)
+
+    for root, pins in root_pins.items():
+        cands = root_names.get(root) or []
+        name, has_real = pick_name(cands)
+        if name:
+            distinct = sorted({n for _, n in cands if n})
+            if len(distinct) > 1:
+                warnings.append(f"网络名冲突：{'/'.join(distinct)}，采用 {name}")
+        else:
+            if root in artifact_roots or len(pins) > 1:
+                auto_n += 1
+                name = f"NET_{auto_n}"
+            else:
+                continue
+        agg_pins.setdefault(name, []).extend(pins)
+
+    pin_nets = {}
+    nets = {}
+    for name, pins in agg_pins.items():
+        entries = []
+        for des, idx, pin in pins:
+            pin_nets[(str(des), int(idx))] = name
+            entries.append({
+                "designator": str(des), "pin_index": int(idx),
+                "number": pin.get("number"), "name": pin.get("name"),
+                "x": float(pin.get("x") or 0), "y": float(pin.get("y") or 0),
+                "rotation": pin.get("rotation"),
+            })
+        entries.sort(key=lambda e: (e["designator"], e["pin_index"]))
+        nets[name] = entries
+    return pin_nets, nets, warnings
+
+
+def _final_components(components, moves) -> list[dict]:
+    move_by_des = {}
+    for m in moves or []:
+        move_by_des[str(m.get("designator") or "")] = m
+    out = []
+    for comp in components:
+        des = str(comp.get("designator") or "")
+        m = move_by_des.get(des)
+        if m is not None:
+            nx, ny = float(m["x"]), float(m["y"])
+        else:
+            nx, ny = float(comp["x"]), float(comp["y"])
+        dx, dy = nx - float(comp["x"]), ny - float(comp["y"])
+        pins = []
+        for idx, pin in enumerate(comp.get("pins") or []):
+            p = dict(pin)
+            p["x"] = float(pin["x"]) + dx
+            p["y"] = float(pin["y"]) + dy
+            p["designator"] = des
+            p["pin_index"] = idx
+            pins.append(p)
+        nc = dict(comp)
+        nc["x"], nc["y"] = nx, ny
+        nc["pins"] = pins
+        bb = comp.get("bbox")
+        if isinstance(bb, dict):
+            nc["bbox_abs"] = [float(bb["minX"]) + dx, float(bb["minY"]) + dy,
+                              float(bb["maxX"]) + dx, float(bb["maxY"]) + dy]
+        else:
+            body = comp.get("body_rect") or [-10.0, -10.0, 10.0, 10.0]
+            nc["bbox_abs"] = [nx + float(body[0]), ny + float(body[1]),
+                              nx + float(body[2]), ny + float(body[3])]
+        out.append(nc)
+    return out
+
+
+def _flag_rect(flag) -> list[float]:
+    x, y = float(flag.get("x") or 0), float(flag.get("y") or 0)
+    if flag.get("type") == "Power":
+        return [x - 7.0, y + 2.0, x + 7.0, y + 12.0]
+    return [x - 12.0, y - 20.0, x + 12.0, y - 7.0]
+
+
+def _build_labels(reqs):
+    """reqs: [(net, designator, pin_index, pin_dict)] -> (labels, obstacles)"""
+    by_side = {}
+    for net, des, idx, pin in reqs:
+        rot = int(round(float(pin.get("rotation") or 0))) % 360
+        by_side.setdefault((des, rot), []).append((net, des, idx, pin))
+    labels = []
+    obs = []
+    for (des, rot), items in sorted(by_side.items()):
+        if rot in (90, 270):
+            items.sort(key=lambda t: float(t[3].get("x") or 0))
+        for i, (net, des2, idx, pin) in enumerate(items):
+            stub = LABEL_STUB + (i * 12.0 if rot in (90, 270) else 0.0)
+            px, py = float(pin["x"]), float(pin["y"])
+            tw = text_width(net)
+            if rot == 0:
+                lx, ly = px + stub, py
+            elif rot == 180:
+                lx, ly = px - stub - tw, py
+            elif rot == 90:
+                lx, ly = px, py + stub
+            else:
+                lx, ly = px, py - stub
+            labels.append({
+                "net": net, "pin": [round(px, 3), round(py, 3)],
+                "x": round(lx, 3), "y": round(ly, 3),
+                "rotation": 0, "mirror": False,
+                "designator": str(des), "pin_index": int(idx),
+            })
+            lr = label_local_rect(net, rot, stub)
+            obs.append([px + lr[0], py + lr[1], px + lr[2], py + lr[3]])
+    return labels, obs
+
+
+class _ZoneRouter:
+    def __init__(self, bounds, obstacles, points):
+        self.bounds = [float(v) for v in bounds]
+        self.obstacles = [tuple(float(v) for v in r) for r in obstacles]
+        self.points = [(float(p[0]), float(p[1]), str(p[2] or "")) for p in points]
+        self.wires = []
+
+    def add_wire(self, net, line):
+        pts = [(round(float(p[0]), 3), round(float(p[1]), 3)) for p in _points_from_line(line)]
+        for i in range(len(pts) - 1):
+            self.wires.append((str(net or ""), pts[i], pts[i + 1]))
+
+    def _build_grid(self, extra_xs, extra_ys):
+        xs = set(extra_xs)
+        ys = set(extra_ys)
+        b = self.bounds
+        xs.update([b[0], b[2]])
+        ys.update([b[1], b[3]])
+        for (x0, y0, x1, y1) in self.obstacles:
+            xs.update([x0, x1, x0 - ROUTE_CLEARANCE, x1 + ROUTE_CLEARANCE])
+            ys.update([y0, y1, y0 - ROUTE_CLEARANCE, y1 + ROUTE_CLEARANCE])
+        for (x, y, _net) in self.points:
+            xs.add(x); ys.add(y)
+        for (_net, a, c) in self.wires:
+            xs.add(a[0]); xs.add(c[0]); ys.add(a[1]); ys.add(c[1])
+
+        def dedupe(vals, lo, hi):
+            arr = sorted(v for v in vals if lo - 0.1 <= v <= hi + 0.1)
+            out = []
+            for v in arr:
+                if not out or abs(v - out[-1]) > 0.05:
+                    out.append(v)
+            return out
+
+        return dedupe(xs, b[0], b[2]), dedupe(ys, b[1], b[3])
+
+    def _segment_ok(self, a, b, net, start, goal):
+        ax, ay = a
+        bx, by = b
+        if abs(ax - bx) > 1e-6 and abs(ay - by) > 1e-6:
+            return False
+        for (x0, y0, x1, y1) in self.obstacles:
+            if _seg_intersects_rect(a, b, (x0, y0, x1, y1)):
+                return False
+        for (px, py, _pnet) in self.points:
+            if (abs(px - start[0]) <= 0.6 and abs(py - start[1]) <= 0.6) or \
+               (abs(px - goal[0]) <= 0.6 and abs(py - goal[1]) <= 0.6):
+                continue
+            if _dist_point_seg((px, py), a, b) <= 2.0:
+                return False
+        for (wnet, wa, wb) in self.wires:
+            inter = _seg_intersect(a, b, wa, wb, 0.4)
+            if inter is None:
+                continue
+            if wnet == net and inter != 'overlap':
+                # 同网络仅允许在本次路由起点/终点相接（分支/续接）
+                if abs(inter[0] - start[0]) <= 0.7 and abs(inter[1] - start[1]) <= 0.7:
+                    continue
+                if abs(inter[0] - goal[0]) <= 0.7 and abs(inter[1] - goal[1]) <= 0.7:
+                    continue
+            return False
+        return True
+
+    def route(self, start, goal, net):
+        start = (round(float(start[0]), 3), round(float(start[1]), 3))
+        goal = (round(float(goal[0]), 3), round(float(goal[1]), 3))
+        if start == goal:
+            return [list(start)]
+        xs, ys = self._build_grid([start[0], goal[0]], [start[1], goal[1]])
+        import bisect
+
+        def idx(arr, v):
+            i = bisect.bisect_left(arr, v)
+            if i < len(arr) and abs(arr[i] - v) < 0.25:
+                return i
+            if i > 0 and abs(arr[i - 1] - v) < 0.25:
+                return i - 1
+            return None
+
+        sx, sy = idx(xs, start[0]), idx(ys, start[1])
+        gx, gy = idx(xs, goal[0]), idx(ys, goal[1])
+        if None in (sx, sy, gx, gy):
+            return None
+        edge_cache = {}
+
+        def valid_move(ix, iy, jx, jy):
+            key = (ix, iy, jx, jy)
+            v = edge_cache.get(key)
+            if v is None:
+                if ix != jx:
+                    a = (xs[min(ix, jx)], ys[iy])
+                    b = (xs[max(ix, jx)], ys[iy])
+                else:
+                    a = (xs[ix], ys[min(iy, jy)])
+                    b = (xs[ix], ys[max(iy, jy)])
+                v = self._segment_ok(a, b, net, start, goal)
+                edge_cache[key] = v
+            return v
+
+        import heapq
+        dist = {(sx, sy, 0): 0.0}
+        prev = {}
+        h0 = abs(xs[sx] - xs[gx]) + abs(ys[sy] - ys[gy])
+        pq = [(h0, 0.0, sx, sy, 0)]
+        while pq:
+            f, g, ix, iy, d = heapq.heappop(pq)
+            st = (ix, iy, d)
+            if g > dist.get(st, 1e18) + 1e-9:
+                continue
+            if ix == gx and iy == gy:
+                path = []
+                cur = st
+                while cur in prev:
+                    cx, cy, _cd = cur
+                    path.append((xs[cx], ys[cy]))
+                    cur = prev[cur]
+                path.append(start)
+                path.reverse()
+                return _simplify_polyline(path)
+            for nix, niy, nd in ((ix + 1, iy, 1), (ix - 1, iy, 1),
+                                 (ix, iy + 1, 2), (ix, iy - 1, 2)):
+                if not (0 <= nix < len(xs) and 0 <= niy < len(ys)):
+                    continue
+                if not valid_move(ix, iy, nix, niy):
+                    continue
+                seg_len = abs(xs[nix] - xs[ix]) + abs(ys[niy] - ys[iy])
+                if seg_len <= 0.01:
+                    continue
+                ng = g + seg_len + (ROUTE_BEND_COST if d != 0 and d != nd else 0.0)
+                nst = (nix, niy, nd)
+                if ng + 1e-9 < dist.get(nst, 1e18):
+                    dist[nst] = ng
+                    prev[nst] = st
+                    h = abs(xs[nix] - xs[gx]) + abs(ys[niy] - ys[gy])
+                    heapq.heappush(pq, (ng + h, ng, nix, niy, nd))
+        return None
+
+
+def _route_net(router, net, pins):
+    """多引脚网络按 MST 边逐条布线；失败回滚并返回 None。"""
+    n = len(pins)
+    if n < 2:
+        return None
+    pts = [(i, float(p["x"]), float(p["y"])) for i, p in enumerate(pins)]
+    tree = {0}
+    edges = []
+    import heapq
+    pq = []
+    for i in range(1, n):
+        d = abs(pts[i][1] - pts[0][1]) + abs(pts[i][2] - pts[0][2])
+        heapq.heappush(pq, (d, 0, i))
+    while pq and len(tree) < n:
+        _d, u, v = heapq.heappop(pq)
+        if v in tree:
+            continue
+        tree.add(v)
+        edges.append((u, v))
+        for w in range(n):
+            if w not in tree:
+                d = abs(pts[v][1] - pts[w][1]) + abs(pts[v][2] - pts[w][2])
+                heapq.heappush(pq, (d, v, w))
+    snap = len(router.wires)
+    lines = []
+    for u, v in edges:
+        a = (pts[u][1], pts[u][2])
+        b = (pts[v][1], pts[v][2])
+        path = router.route(a, b, net)
+        if not path:
+            del router.wires[snap:]
+            return None
+        router.add_wire(net, path)
+        lines.append(path)
+    # MST 每条边一条折线：同网络边只在引脚端点相接，不会出现中段 T 型
+    return [path for path in lines]
+
+
+def plan_connections(components, moves, zones, pin_nets, nets,
+                     wire_first: bool = True, auto_nc: bool = True):
+    """在组件最终位置上规划全部连线：导线 / 电源地符号 / 网络标签 / 非连接。"""
+    comps = _final_components(components, moves)
+    by_des = {str(c.get("designator") or ""): c for c in comps}
+    zone_by_des = {}
+    zone_frames = {}
+    for z in zones or []:
+        zname = z.get("name")
+        for des in z.get("members") or []:
+            zone_by_des[str(des)] = zname
+        if z.get("frame"):
+            zone_frames[zname] = [float(v) for v in z["frame"]]
+
+    warnings = []
+    wires = []
+    labels = []
+    flags = []
+    nc_plan = []
+    connected_pins = set()
+
+    net_names = sorted((nets or {}).keys())
+    flag_jobs = []
+    signal_jobs = []
+    for net in net_names:
+        entries = nets[net]
+        if not entries:
+            continue
+        kind = _net_kind(net)
+        if kind in ("power", "gnd"):
+            for e in entries:
+                flag_jobs.append((net, kind, e))
+        else:
+            signal_jobs.append((net, entries))
+
+    # 电源 / 地：每个引脚一段短导线 + 竖直方向的电源/地符号
+    groups = {}
+    for net, kind, e in flag_jobs:
+        des = str(e["designator"])
+        idx = int(e["pin_index"])
+        comp = by_des.get(des)
+        if not comp or idx >= len(comp["pins"]):
+            continue
+        pin = comp["pins"][idx]
+        rot = int(round(float(pin.get("rotation") or 0))) % 360
+        groups.setdefault((des, rot), []).append((net, kind, e, pin))
+    for (des, rot), items in sorted(groups.items()):
+        if rot in (0, 180):
+            items.sort(key=lambda t: float(t[3].get("y") or 0))
+        else:
+            items.sort(key=lambda t: float(t[3].get("x") or 0))
+        dx, dy = pin_dir(rot)
+        for i, (net, kind, e, pin) in enumerate(items):
+            px, py = float(pin["x"]), float(pin["y"])
+            stub = FLAG_STUB + i * FLAG_STAGGER
+            ax = round(px + dx * stub, 3)
+            ay = round(py + dy * stub, 3)
+            ftype = "Power" if kind == "power" else (
+                "AnalogGround" if "AGND" in net.upper() else "Ground")
+            flags.append({
+                "type": ftype, "net": net, "x": ax, "y": ay,
+                "rotation": 0, "mirror": False,
+                "designator": des, "pin_index": int(e["pin_index"]),
+            })
+            wires.append({"net": net, "line": [[round(px, 3), round(py, 3)], [ax, ay]],
+                          "kind": "flag_stub", "emit_net": False})
+            connected_pins.add((des, int(e["pin_index"])))
+
+    # 信号网络：先分类（同区短路内 → 尝试导线；跨区/单脚/超长 → 标签）
+    label_reqs = []
+    wire_candidates = []
+    for net, entries in signal_jobs:
+        pins = []
+        places = set()
+        zset = set()
+        for e in entries:
+            des = str(e["designator"])
+            idx = int(e["pin_index"])
+            comp = by_des.get(des)
+            if not comp or idx >= len(comp["pins"]):
+                continue
+            pin = comp["pins"][idx]
+            pins.append((net, des, idx, pin))
+            places.add(des)
+            zset.add(zone_by_des.get(des))
+        if not pins:
+            continue
+        if len(pins) == 1:
+            label_reqs.append(pins[0])
+            continue
+        xs = [float(p[3]["x"]) for p in pins]
+        ys = [float(p[3]["y"]) for p in pins]
+        span = (max(xs) - min(xs)) + (max(ys) - min(ys))
+        can_wire = (wire_first and len(pins) >= 2 and len(zset) == 1 and
+                    None not in zset and span <= WIRE_MAX_SPAN and len(places) >= 2)
+        if can_wire:
+            wire_candidates.append((span, net, pins))
+        else:
+            label_reqs.extend(pins)
+
+    init_labels, label_obs = _build_labels(label_reqs)
+    for lab in init_labels:
+        connected_pins.add((str(lab["designator"]), int(lab["pin_index"])))
+    labels.extend(init_labels)
+
+    # 障碍与栅格点
+    all_obs = []
+    for comp in comps:
+        bb = comp.get("bbox_abs")
+        if bb:
+            all_obs.append([bb[0] - ROUTE_CLEARANCE, bb[1] - ROUTE_CLEARANCE,
+                            bb[2] + ROUTE_CLEARANCE, bb[3] + ROUTE_CLEARANCE])
+    all_obs.extend(label_obs)
+    for f in flags:
+        all_obs.append(_flag_rect(f))
+    points = []
+    for comp in comps:
+        des = str(comp.get("designator") or "")
+        for idx, pin in enumerate(comp.get("pins") or []):
+            points.append((float(pin["x"]), float(pin["y"]), pin_nets.get((des, idx), "")))
+    for f in flags:
+        points.append((float(f["x"]), float(f["y"]), f["net"]))
+    for lab in init_labels:
+        points.append((float(lab["x"]), float(lab["y"]), lab["net"]))
+
+    # 每个分区一个路由网格
+    routers = {}
+
+    def get_router(zone_name):
+        r = routers.get(zone_name)
+        if r is not None:
+            return r
+        frame = zone_frames.get(zone_name)
+        if frame:
+            bounds = [frame[0] - ROUTE_BOUNDS_PAD, frame[1] - ROUTE_BOUNDS_PAD,
+                      frame[2] + ROUTE_BOUNDS_PAD, frame[3] + ROUTE_BOUNDS_PAD]
+        else:
+            x0 = min((p[0] for p in points), default=0.0)
+            y0 = min((p[1] for p in points), default=0.0)
+            x1 = max((p[0] for p in points), default=1000.0)
+            y1 = max((p[1] for p in points), default=800.0)
+            bounds = [x0 - 100.0, y0 - 100.0, x1 + 100.0, y1 + 100.0]
+        r = _ZoneRouter(bounds, all_obs, points)
+        for w in wires:
+            if w.get("kind") == "flag_stub":
+                r.add_wire(w["net"], w["line"])
+        for lab in init_labels:
+            r.add_wire(lab["net"], [lab["pin"], [lab["x"], lab["y"]]])
+        routers[zone_name] = r
+        return r
+
+    wire_candidates.sort(key=lambda t: (t[0], t[1]))
+    wired_nets = 0
+    fallback_reqs = []
+    for span, net, pins in wire_candidates:
+        zone_name = zone_by_des.get(str(pins[0][1]))
+        router = get_router(zone_name)
+        pin_dicts = [p[3] for p in pins]
+        segs = _route_net(router, net, pin_dicts)
+        if not segs:
+            warnings.append(f"网络 {net} 无法用导线连通，改用网络标签")
+            fallback_reqs.extend(pins)
+            continue
+        for seg in segs:
+            wires.append({"net": net, "line": seg, "kind": "route"})
+        wired_nets += 1
+        for _n, des, idx, _pin in pins:
+            connected_pins.add((str(des), int(idx)))
+
+    if fallback_reqs:
+        fb_labels, _fb_obs = _build_labels(fallback_reqs)
+        labels.extend(fb_labels)
+        for lab in fb_labels:
+            connected_pins.add((str(lab["designator"]), int(lab["pin_index"])))
+
+    # 非连接标记：未连任何网络的脚打叉；已连接但之前被标 NC 的清除
+    for comp in comps:
+        des = str(comp.get("designator") or "")
+        cid = comp.get("id")
+        for idx, pin in enumerate(comp.get("pins") or []):
+            cur = bool(pin.get("noConnected"))
+            conn = (des, idx) in connected_pins
+            desired = False if conn else (True if auto_nc else cur)
+            if desired != cur:
+                nc_plan.append({
+                    "designator": des, "pin_index": int(idx),
+                    "pin": pin.get("number"), "noConnect": desired,
+                    "primitiveId": cid, "pinId": pin.get("id"),
+                })
+
+    label_nets = {lab["net"] for lab in labels}
+    flag_nets = {f["net"] for f in flags}
+    stats = {
+        "nets": len(net_names),
+        "wire_nets": wired_nets,
+        "label_nets": len(label_nets),
+        "flag_nets": len(flag_nets),
+        "wires": len(wires),
+        "labels": len(labels),
+        "flags": len(flags),
+        "no_connects": len(nc_plan),
+    }
+    return {
+        "wires": wires,
+        "labels": labels,
+        "flags": flags,
+        "no_connects": nc_plan,
+        "warnings": warnings,
+        "stats": stats,
+    }
+
+
+def _reserve_flag_space(components, pin_nets) -> None:
+    """给电源/地符号预留布局占位：按引脚侧扩展器件 rect。"""
+    for comp in components:
+        des = str(comp.get("designator") or "")
+        by_side = {}
+        for idx, pin in enumerate(comp.get("pins") or []):
+            net = pin_nets.get((des, idx))
+            if not net:
+                continue
+            if _net_kind(net) not in ("power", "gnd"):
+                continue
+            rot = int(round(float(pin.get("rotation") or 0))) % 360
+            by_side[rot] = by_side.get(rot, 0) + 1
+        if not by_side:
+            continue
+        rect = list(comp.get("rect") or comp.get("base_rect") or [-10.0, -10.0, 10.0, 10.0])
+        for rot, n in by_side.items():
+            extent = FLAG_STUB + max(0, n - 1) * FLAG_STAGGER + 12.0
+            if rot == 0:
+                rect[2] += extent
+            elif rot == 180:
+                rect[0] -= extent
+            elif rot == 90:
+                rect[3] += extent
+            else:
+                rect[1] -= extent
+        comp["rect"] = rect
+
+
+def _zones_from_groups(components, groups) -> list[dict]:
+    by_des = {str(c.get("designator") or ""): c for c in components}
+    zones = []
+    for g in groups or []:
+        members = [str(d) for d in g.get("members") or [] if str(d) in by_des]
+        if not members:
+            continue
+        box = [1e9, 1e9, -1e9, -1e9]
+        for d in members:
+            c = by_des[d]
+            r = c.get("rect") or c.get("base_rect") or [-10.0, -10.0, 10.0, 10.0]
+            cx, cy = float(c["x"]), float(c["y"])
+            box = [min(box[0], cx + r[0]), min(box[1], cy + r[1]),
+                   max(box[2], cx + r[2]), max(box[3], cy + r[3])]
+        pad = ZONE_PAD
+        zones.append({
+            "name": g["name"], "members": members,
+            "frame": [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad + TITLE_BAND],
+        })
+    return zones
 
 
 def auto_group(components: list[dict]) -> list[dict]:
@@ -952,21 +1839,42 @@ for (const a of plan.attrs || []) {
   try { await eda.sch_PrimitiveAttribute.modify(a.id, { x: a.x, y: a.y, alignMode: a.align }); }
   catch (e) { errors.push(['attr', a.id, String(e)]); }
 }
-for (const l of [...(plan.labels || []), ...(plan.delete_labels || [])]) {
+
+for (const l of plan.delete_labels || []) {
+  if (!l.id) continue;
   try {
     const r = await eda.sch_SourcePrimitiveAttribute.removeNetLabel({ ...t, primitiveId: l.id });
     if (r && r.ok === false) errors.push(['remove_label', l.net, r.error]);
-    if (l.leaderId) {
-      try { await eda.sch_SourcePrimitiveWire.remove({ ...t, primitiveId: l.leaderId }); }
-      catch (e) { /* 引线可能已经被别的操作删掉 */ }
-    }
   } catch (e) { errors.push(['remove_label', l.net, String(e)]); }
 }
 await eda.sch_SourceDocument.waitForPersistReady({ projectId: t.projectId, timeoutMs: 60000 });
 await eda.sch_Document.waitForAllDocsConsistent();
 for (const id of plan.delete_wires || []) {
   try { await eda.sch_SourcePrimitiveWire.remove({ ...t, primitiveId: id }); }
-  catch (e) { errors.push(['wire_cleanup', id, String(e)]); }
+  catch (e) { /* 导线组可能已随标签引线删除 */ }
+}
+for (const id of plan.delete_flags || []) {
+  try { await eda.sch_SourcePrimitiveComponent.removeNetFlag({ ...t, primitiveId: id }); }
+  catch (e) { /* 网络符号可能已不存在 */ }
+}
+await eda.sch_SourceDocument.waitForPersistReady({ projectId: t.projectId, timeoutMs: 60000 });
+await eda.sch_Document.waitForAllDocsConsistent();
+
+for (const w of plan.wires || []) {
+  try {
+    const payload = { ...t, line: w.line };
+    if (w.emit_net !== false) payload.net = w.net;
+    const r = await eda.sch_SourcePrimitiveWire.add(payload);
+    if (r && r.ok === false) errors.push(['wire', w.net, r.error]);
+  } catch (e) { errors.push(['wire', w.net, String(e)]); }
+}
+for (const f of plan.flags || []) {
+  try {
+    const r = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+      ...t, type: f.type, net: f.net, x: f.x, y: f.y,
+      rotation: f.rotation || 0, mirror: !!f.mirror });
+    if (r && r.ok === false) errors.push(['net_flag', f.net, r.error]);
+  } catch (e) { errors.push(['net_flag', f.net, String(e)]); }
 }
 for (const l of plan.labels || []) {
   try {
@@ -978,8 +1886,22 @@ for (const l of plan.labels || []) {
     if (r && r.ok === false) errors.push(['label', l.net, r.error]);
   } catch (e) { errors.push(['label', l.net, String(e)]); }
 }
+for (const nc of plan.no_connects || []) {
+  if (!nc.primitiveId || !nc.pinId) continue;
+  try {
+    const r = await eda.sch_SourcePin.setNoConnect({
+      ...t, primitiveId: nc.primitiveId, pinId: nc.pinId,
+      noConnect: nc.noConnect !== false });
+    if (r && r.ok === false) {
+      errors.push(['no_connect', (nc.designator || '') + '.' + (nc.pin || ''), r.error]);
+    }
+  } catch (e) {
+    errors.push(['no_connect', (nc.designator || '') + '.' + (nc.pin || ''), String(e)]);
+  }
+}
 await eda.sch_SourceDocument.waitForPersistReady({ projectId: t.projectId, timeoutMs: 60000 });
 await eda.sch_Document.waitForAllDocsConsistent();
+
 const created = { frames: [], titles: [] };
 for (const f of plan.frames || []) {
   try {
@@ -1018,6 +1940,45 @@ def _fits_sheet(plan: dict, size: str) -> bool:
             and box[1] >= SHEET_BOTTOM_RESERVE and box[3] <= h - SHEET_MARGIN + 1)
 
 
+def _old_artifact_ids(data: dict) -> tuple[list[dict], list[str], list[str]]:
+    delete_labels = [{"id": l.get("id"), "net": l.get("net")}
+                     for l in data.get("labels") or [] if l.get("id")]
+    seen_w = set()
+    delete_wires = []
+    for w in data.get("wires") or []:
+        wid = w.get("id")
+        if wid and wid not in seen_w:
+            seen_w.add(wid)
+            delete_wires.append(wid)
+    delete_flags = [f.get("id") for f in data.get("flags") or [] if f.get("id")]
+    return delete_labels, delete_wires, delete_flags
+
+
+def _apply_plan(session_id: str, payload: dict, state_key: str | None,
+                timeout_ms: int = 300000) -> tuple[dict, list]:
+    code = _APPLY_JS.replace("__PLAN__", json.dumps(payload, ensure_ascii=False))
+    result = _invoke(session_id, code, timeout_ms=timeout_ms)
+    errors = result.get("errors") or []
+    if result.get("created") and state_key is not None:
+        _save_state(state_key, result["created"])
+    return result, errors
+
+
+def _verify_summary(session_id: str, schematic: str | None, page: str | None,
+                    summary: dict) -> None:
+    if "warnings" not in summary:
+        summary["warnings"] = []
+    try:
+        check = audit_schematic(session_id, schematic, page)
+        summary["check"] = {
+            "ok": check.get("ok"), "counts": check.get("counts"),
+            "problems": check.get("problems", [])[:20],
+            "stats": check.get("stats"),
+        }
+    except Exception as exc:  # noqa: BLE001
+        summary["warnings"].append(f"验收审计失败：{exc}")
+
+
 def layout_schematic(session_id: str, groups: list[dict] | None = None,
                      schematic: str | None = None, page: str | None = None,
                      apply: bool = True, sheet_width: float | None = None,
@@ -1026,12 +1987,22 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
                      page_size: str | None = None,
                      clean_orphans: bool = True,
                      draw_frames: bool = True, verify: bool = True,
+                     wire_first: bool = True, auto_nc: bool = True,
                      timeout_ms: int = 300000) -> dict:
     data = read_schematic(session_id, schematic, page)
     components, labels = prepare_components(data)
     if not components:
         return {"ok": False, "error": "原理图中没有器件，先放置器件和网络标签"}
+
+    pin_nets, nets, net_warnings = resolve_pin_nets(
+        components, labels, data.get("wires") or [], data.get("flags") or [])
+    for comp in components:
+        des = str(comp.get("designator") or "")
+        comp["nets"] = {pin_nets[(des, i)] for i in range(len(comp.get("pins") or []))
+                        if (des, i) in pin_nets}
+    _reserve_flag_space(components, pin_nets)
     groups, warnings = merge_groups(components, groups)
+    warnings.extend(net_warnings)
 
     page_info = data.get("pageInfo") or {}
     current_size = str(((page_info.get("titleBlockData") or {}).get("Page Size") or {}).get("value") or "A4")
@@ -1068,63 +2039,9 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
         warnings.append(f"布局范围 {[round(v) for v in warning_box]} 超出 {chosen_size} 可用区域")
     warnings.extend(plan["warnings"])
 
-    pin_points = {(round(float(p["x"])), round(float(p["y"])))
-                  for c in components for p in c.get("pins") or []}
-    leader_ids = {l.get("parentId") for l in labels if l.get("parentId")}
-    dangling_wires = []
-    if clean_orphans:
-        for w in data.get("wires") or []:
-            if w.get("id") in leader_ids:
-                continue
-            net = str(w.get("net") or "")
-            if net and not net.startswith("$1N"):
-                continue
-            line = w.get("line") or []
-            if len(line) != 2:
-                continue
-            (x1, y1), (x2, y2) = line[0], line[1]
-            if abs(x1 - x2) + abs(y1 - y2) > 400:
-                continue
-            ends = [(round(float(x1)), round(float(y1))),
-                    (round(float(x2)), round(float(y2)))]
-            if sum(1 for e in ends if e in pin_points) <= 1:
-                dangling_wires.append(w.get("id"))
-    if dangling_wires:
-        warnings.append(f"清理了 {len(dangling_wires)} 根悬空/未命名短线")
-    gone = set(dangling_wires)
-    remaining_wires = [w for w in data.get("wires") or []
-                       if w.get("id") not in leader_ids and w.get("id") not in gone]
-    if remaining_wires:
-        warnings.append(
-            f"图页里还有 {len(remaining_wires)} 根独立导线；重排只处理网络标签，导线不会跟着器件走")
-
-    attached_ids = {l.get("id") for c in components for l in c.get("attached") or []}
-    attached_nets = {l.get("net") for c in components for l in c.get("attached") or []}
-    wire_by_id = {w.get("id"): w for w in data.get("wires") or []}
-    orphan_labels = [l for l in labels if l.get("id") not in attached_ids]
-    delete_labels = []
-    for l in orphan_labels:
-        parent = wire_by_id.get(l.get("parentId"))
-        if not (clean_orphans and l.get("net") in attached_nets):
-            continue
-        if l.get("parentId"):
-            if not (parent and _wire_is_stub(parent)):
-                continue
-            leader = l.get("parentId")
-        else:
-            leader = None
-        delete_labels.append({"id": l.get("id"), "net": l.get("net"),
-                              "leaderId": leader})
-    if delete_labels:
-        nets = "、".join(sorted({d["net"] for d in delete_labels}))
-        warnings.append(
-            f"清理了 {len(delete_labels)} 个悬空重复网络标签（{nets}）；对应网络在其他引脚上仍有标签")
-    delete_ids = {d["id"] for d in delete_labels}
-    rest = [l for l in orphan_labels if l.get("id") not in delete_ids]
-    if rest:
-        names = "、".join(sorted({(l.get("net") or "?") + f"@{int(l.get('x') or 0)},{int(l.get('y') or 0)}"
-                                 for l in rest})[:8])
-        warnings.append(f"有 {len(rest)} 个网络标签没连到引脚，不会被重排：{names}")
+    conn = plan_connections(components, plan["moves"], plan["zones"], pin_nets, nets,
+                            wire_first=wire_first, auto_nc=auto_nc)
+    warnings.extend(conn["warnings"])
 
     summary = {
         "target": data.get("target"),
@@ -1134,17 +2051,21 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
         "zones": [{"name": z["name"], "members": z["members"],
                    "frame": z["frame"]} for z in plan["zones"]],
         "moves": len(plan["moves"]),
-        "labels": len(plan["labels"]),
-        "cleaned_orphans": len(delete_labels),
-        "cleaned_wires": len(dangling_wires),
+        "wires": len(conn["wires"]),
+        "labels": len(conn["labels"]),
+        "flags": len(conn["flags"]),
+        "no_connects": len(conn["no_connects"]),
+        "connection_stats": conn["stats"],
         "warnings": warnings,
     }
 
     if not apply:
         summary["ok"] = True
         summary["plan"] = plan
+        summary["connections"] = conn
         return summary
 
+    delete_labels, delete_wires, delete_flags = _old_artifact_ids(data)
     key = _state_key(data.get("target") or {})
     state = _load_state(key)
     frames, titles = build_frames(plan) if draw_frames else ([], [])
@@ -1153,34 +2074,92 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
         "pageUuid": data.get("pageUuid"),
         "pageSize": chosen_size if chosen_size != current_size else None,
         "moves": plan["moves"],
-        "labels": plan["labels"],
+        "labels": conn["labels"],
+        "wires": conn["wires"],
+        "flags": conn["flags"],
+        "no_connects": conn["no_connects"],
         "delete_labels": delete_labels,
-        "delete_wires": dangling_wires,
+        "delete_wires": delete_wires,
+        "delete_flags": delete_flags,
         "attrs": plan["attrs"],
         "frames": frames,
         "titles": titles,
         "delete_rectangles": [f["id"] for f in state.get("frames") or []],
         "delete_texts": [t["id"] for t in state.get("titles") or []],
     }
-    code = _APPLY_JS.replace("__PLAN__", json.dumps(payload, ensure_ascii=False))
-    result = _invoke(session_id, code, timeout_ms=timeout_ms)
-    errors = result.get("errors") or []
-    if result.get("created"):
-        _save_state(key, result["created"])
+    result, errors = _apply_plan(session_id, payload, key, timeout_ms)
     summary["ok"] = not errors
     summary["errors"] = errors
     summary["created"] = result.get("created")
     if errors:
         summary["warnings"].append(f"有 {len(errors)} 步执行失败，请看 errors")
     if verify and not errors:
-        try:
-            check = audit_schematic(session_id, schematic, page)
-            summary["check"] = {
-                "ok": check.get("ok"), "counts": check.get("counts"),
-                "problems": check.get("problems", [])[:20],
-            }
-        except Exception as exc:  # noqa: BLE001
-            summary["warnings"].append(f"验收审计失败：{exc}")
+        _verify_summary(session_id, schematic, page, summary)
+    return summary
+
+
+def route_nets(session_id: str, schematic: str | None = None, page: str | None = None,
+               apply: bool = True, wire_first: bool = True, auto_nc: bool = True,
+               verify: bool = True, timeout_ms: int = 300000) -> dict:
+    """不移动器件，只按现有网络重新生成导线 / 电源地符号 / 标签 / 非连接。"""
+    data = read_schematic(session_id, schematic, page)
+    components, labels = prepare_components(data)
+    if not components:
+        return {"ok": False, "error": "原理图中没有器件"}
+    pin_nets, nets, net_warnings = resolve_pin_nets(
+        components, labels, data.get("wires") or [], data.get("flags") or [])
+    for comp in components:
+        des = str(comp.get("designator") or "")
+        comp["nets"] = {pin_nets[(des, i)] for i in range(len(comp.get("pins") or []))
+                        if (des, i) in pin_nets}
+    _reserve_flag_space(components, pin_nets)
+    groups, warnings = merge_groups(components, None)
+    warnings.extend(net_warnings)
+    zones = _zones_from_groups(components, groups)
+    conn = plan_connections(components, [], zones, pin_nets, nets,
+                            wire_first=wire_first, auto_nc=auto_nc)
+    warnings.extend(conn["warnings"])
+    summary = {
+        "target": data.get("target"),
+        "zones": [{"name": z["name"], "members": z["members"], "frame": z["frame"]}
+                  for z in zones],
+        "wires": len(conn["wires"]),
+        "labels": len(conn["labels"]),
+        "flags": len(conn["flags"]),
+        "no_connects": len(conn["no_connects"]),
+        "connection_stats": conn["stats"],
+        "warnings": warnings,
+    }
+    if not apply:
+        summary["ok"] = True
+        summary["connections"] = conn
+        return summary
+    delete_labels, delete_wires, delete_flags = _old_artifact_ids(data)
+    payload = {
+        "target": data.get("target"),
+        "pageUuid": data.get("pageUuid"),
+        "pageSize": None,
+        "moves": [],
+        "labels": conn["labels"],
+        "wires": conn["wires"],
+        "flags": conn["flags"],
+        "no_connects": conn["no_connects"],
+        "delete_labels": delete_labels,
+        "delete_wires": delete_wires,
+        "delete_flags": delete_flags,
+        "attrs": [],
+        "frames": [],
+        "titles": [],
+        "delete_rectangles": [],
+        "delete_texts": [],
+    }
+    result, errors = _apply_plan(session_id, payload, None, timeout_ms)
+    summary["ok"] = not errors
+    summary["errors"] = errors
+    if errors:
+        summary["warnings"].append(f"有 {len(errors)} 步执行失败，请看 errors")
+    if verify and not errors:
+        _verify_summary(session_id, schematic, page, summary)
     return summary
 
 
@@ -1241,6 +2220,98 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
                 problems.append({"kind": "text_on_component", "a": texts[i]["name"],
                                  "b": comp["designator"]})
 
+    # 未连接引脚（既没有网络也没有打 NC）
+    wires = data.get("wires") or []
+    flags = data.get("flags") or []
+    pin_nets, _nets_info, _nw = resolve_pin_nets(components, labels, wires, flags)
+    nc_pin_count = 0
+    for comp in components:
+        des = str(comp.get("designator") or "")
+        for idx, pin in enumerate(comp.get("pins") or []):
+            no_conn = bool(pin.get("noConnected"))
+            if no_conn:
+                nc_pin_count += 1
+            if (des, idx) in pin_nets:
+                continue
+            if no_conn:
+                continue
+            problems.append({"kind": "unconnected_pin", "a": des,
+                             "b": pin.get("number") or pin.get("name") or idx})
+
+    # 导线：压器件 / 压网络标签 / 重复叠线
+    leader_ids = {l.get("parentId") for l in labels if l.get("parentId")}
+    wire_segs = []
+    for w in wires:
+        net = str(w.get("net") or "")
+        wid = w.get("id")
+        for seg in _wire_segments(w.get("line")):
+            wire_segs.append((net, seg, wid))
+            a, b = seg
+            for comp in components:
+                br = comp["body_rect_abs"]
+                inner = [br[0] + 0.5, br[1] + 0.5, br[2] - 0.5, br[3] - 0.5]
+                if inner[0] < inner[2] and inner[1] < inner[3] and \
+                        _seg_intersects_rect(a, b, inner):
+                    problems.append({"kind": "wire_overlap", "a": net,
+                                     "b": comp["designator"]})
+                    break
+            if wid in leader_ids:
+                continue
+            for lab in labels:
+                lbb = _label_bbox(lab)
+                if not lbb:
+                    continue
+                inner = [lbb[0] + 0.5, lbb[1] + 0.5, lbb[2] - 0.5, lbb[3] - 0.5]
+                if inner[0] < inner[2] and inner[1] < inner[3] and \
+                        _seg_intersects_rect(a, b, inner):
+                    problems.append({"kind": "wire_overlap", "a": net,
+                                     "b": lab.get("net")})
+    for i in range(len(wire_segs)):
+        net_a, seg_a, _id_a = wire_segs[i]
+        for j in range(i + 1, len(wire_segs)):
+            net_b, seg_b, _id_b = wire_segs[j]
+            inter = _seg_intersect(seg_a[0], seg_a[1], seg_b[0], seg_b[1], tol=0.4)
+            if inter == "overlap":
+                problems.append({"kind": "wire_overlap", "a": net_a, "b": net_b})
+
+    # 电源符号朝上 / 地符号朝下
+    for fl in flags:
+        net = str(fl.get("net") or "")
+        kind = _net_kind(net)
+        if kind not in ("power", "gnd"):
+            continue
+        bad = False
+        try:
+            rot = int(round(float(fl.get("rotation") or 0))) % 360
+        except (TypeError, ValueError):
+            rot = 0
+        if rot != 0:
+            bad = True
+        bb = fl.get("bbox")
+        if not bad and bb:
+            cy = (float(bb["minY"]) + float(bb["maxY"])) / 2.0
+            ay = float(fl.get("y") or 0)
+            if kind == "power" and cy <= ay:
+                bad = True
+            if kind == "gnd" and cy >= ay:
+                bad = True
+        if bad:
+            problems.append({"kind": "power_ground_direction", "a": net,
+                             "b": fl.get("id")})
+
+    stats = {
+        "components": len(components),
+        "pins": sum(len(c.get("pins") or []) for c in components),
+        "wires": len(wires),
+        "labels": len(labels),
+        "net_flags": len(flags),
+        "no_connect_pins": nc_pin_count,
+    }
+    if len(labels) > len(wires) and len(labels) > 0:
+        warnings.append(
+            f"网络标签 {len(labels)} 个、导线 {len(wires)} 根，标签偏多；"
+            "可用 sch_layout / sch_route_nets 改为导线优先")
+
     # 编辑器自带的重叠检测
     editor = data.get("overlaps") or {}
     if editor.get("uncheckedComponents"):
@@ -1256,10 +2327,19 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
             "label_on_component": sum(1 for p in problems if p["kind"] == "label_on_component"),
             "text_overlap": sum(1 for p in problems if p["kind"] == "text_overlap"),
             "text_on_component": sum(1 for p in problems if p["kind"] == "text_on_component"),
+            "unconnected_pins": sum(1 for p in problems if p["kind"] == "unconnected_pin"),
+            "wire_overlap": sum(1 for p in problems if p["kind"] == "wire_overlap"),
+            "power_ground_direction": sum(1 for p in problems if p["kind"] == "power_ground_direction"),
         },
+        "stats": stats,
         "editor_overlaps": editor,
         "warnings": warnings,
     }
+
+
+def _wire_segments(line) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    pts = _points_from_line(line)
+    return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
 
 
 def _label_bbox(label: dict) -> list[float] | None:
@@ -1282,3 +2362,172 @@ def audit_schematic(session_id: str, schematic: str | None = None,
     editor_overlaps = (out.get("editor_overlaps") or {}).get("overlaps") or []
     out["ok"] = not out["problems"] and not editor_overlaps
     return out
+
+
+_TARGET_JS_HEAD = r"""
+const info = await eda.dmt_Project.getCurrentProjectInfo();
+if (!info) throw new Error('当前没有打开的工程');
+const all = await eda.dmt_Schematic.getAllSchematicsInfo();
+let target = null;
+if (args.schematic) target = all.find(s => s.name === args.schematic) || null;
+if (!target) {
+  const board = (info.data || []).find(b => b.schematic && b.schematic.page && b.schematic.page.length);
+  if (board) target = all.find(s => s.name === board.schematic.name) || board.schematic;
+}
+if (!target) target = all[0];
+if (!target) throw new Error('工程里没有原理图');
+let page = args.page ? (target.page || []).find(p => p.name === args.page) : (target.page || [])[0];
+if (!page) throw new Error('原理图里没有图页');
+const t = { projectId: info.uuid, schematicName: target.name, pageName: page.name };
+const tabId = await eda.dmt_EditorControl.openDocument(page.uuid);
+if (tabId) await eda.dmt_EditorControl.waitForDocumentReady(tabId, 60000);
+await eda.sch_Document.waitForAllDocsConsistent();
+"""
+
+_SET_NC_JS = r"""
+const args = __ARGS__;
+""" + _TARGET_JS_HEAD + r"""
+const out = { applied: [], failed: [], target: t };
+for (const item of args.items || []) {
+  try {
+    let pid = item.primitiveId || null;
+    if (!pid) {
+      const des = String(item.designator || '');
+      if (!des) throw new Error('缺少 designator');
+      try {
+        const g = await eda.sch_SourcePrimitiveComponent.get({ ...t, designator: des });
+        if (g && g.ok !== false && g.value) {
+          const v = g.value;
+          pid = v.primitiveId || (Array.isArray(v) && v[0] ? v[0].primitiveId : null) || null;
+        }
+      } catch (e) { pid = null; }
+      if (!pid) {
+        const comps = (await eda.sch_PrimitiveComponent.getAll('part')) || [];
+        const c = comps.find(x => x.getState_Designator() === des);
+        if (c) pid = c.getState_PrimitiveId();
+      }
+      if (!pid) throw new Error('找不到器件 ' + des);
+    }
+    const geo = await eda.sch_SourcePin.getGeometry({ ...t, primitiveId: pid });
+    const list = (geo && geo.value) ? geo.value : [];
+    const want = String(item.pin);
+    const pin = list.find(p => String(p.pinNumber) === want) ||
+                list.find(p => String(p.pinName) === want);
+    if (!pin) throw new Error('找不到引脚 ' + (item.designator || pid) + '.' + want);
+    const r = await eda.sch_SourcePin.setNoConnect({
+      ...t, primitiveId: pid, pinId: pin.pinId, noConnect: item.noConnect !== false });
+    if (r && r.ok === false) {
+      throw new Error((r.error && r.error.message) || JSON.stringify(r.error || r));
+    }
+    out.applied.push({ designator: item.designator || null, pin: want,
+                       pinId: pin.pinId, noConnect: item.noConnect !== false });
+  } catch (e) {
+    out.failed.push({ designator: item.designator || null, pin: item.pin || null,
+                      error: String((e && e.message) || e) });
+  }
+}
+await eda.sch_SourceDocument.waitForPersistReady({ projectId: t.projectId, timeoutMs: 60000 });
+await eda.sch_Document.waitForAllDocsConsistent();
+return out;
+"""
+
+_ADD_FLAG_JS = r"""
+const args = __ARGS__;
+""" + _TARGET_JS_HEAD + r"""
+const out = { applied: [], failed: [], target: t };
+for (const f of args.flags || []) {
+  try {
+    const r = await eda.sch_SourcePrimitiveComponent.addNetFlag({
+      ...t, type: f.type, net: f.net, x: f.x, y: f.y,
+      rotation: f.rotation || 0, mirror: !!f.mirror });
+    if (r && r.ok === false) {
+      throw new Error((r.error && r.error.message) || JSON.stringify(r.error || r));
+    }
+    const v = r && r.value;
+    const pid = v && (v.primitiveId || (typeof v === 'string' ? v : null));
+    out.applied.push({ type: f.type, net: f.net, x: f.x, y: f.y,
+                       rotation: f.rotation || 0, primitiveId: pid || null });
+  } catch (e) {
+    out.failed.push({ net: f.net, x: f.x, y: f.y,
+                      error: String((e && e.message) || e) });
+  }
+}
+await eda.sch_SourceDocument.waitForPersistReady({ projectId: t.projectId, timeoutMs: 60000 });
+await eda.sch_Document.waitForAllDocsConsistent();
+return out;
+"""
+
+
+def _normalize_flag_type(flag: dict) -> str:
+    raw = str(flag.get("type") or "").strip()
+    low = raw.lower()
+    if low in ("power", "vcc", "vdd", "v+"):
+        return "Power"
+    if low in ("analoggnd", "analog_ground", "agnd"):
+        return "AnalogGround"
+    if low in ("protectground", "protect_ground", "pgnd", "earth", "chassis"):
+        return "ProtectGround"
+    if low in ("ground", "gnd", "vss"):
+        return "Ground"
+    kind = _net_kind(str(flag.get("net") or ""))
+    return "Power" if kind == "power" else "Ground"
+
+
+def set_no_connect(session_id: str, items: list[dict],
+                   schematic: str | None = None, page: str | None = None,
+                   timeout_ms: int = 120000) -> dict:
+    """批量设置引脚非连接（noConnect=True 打叉；False 取消打叉）。"""
+    clean = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        pin = item.get("pin", item.get("number", item.get("pinNumber")))
+        if pin is None:
+            continue
+        clean.append({
+            "designator": item.get("designator"),
+            "primitiveId": item.get("primitiveId"),
+            "pin": str(pin),
+            "noConnect": item.get("noConnect", True) is not False,
+        })
+    if not clean:
+        return {"ok": False, "error": "缺少非空的 items（每项至少包含 designator + pin）"}
+    args = {"schematic": schematic, "page": page, "items": clean}
+    code = _SET_NC_JS.replace("__ARGS__", json.dumps(args, ensure_ascii=False))
+    res = _invoke(session_id, code, timeout_ms=timeout_ms)
+    if not isinstance(res, dict):
+        return {"ok": False, "error": "设置非连接返回格式异常"}
+    res["ok"] = not (res.get("failed") or [])
+    return res
+
+
+def add_net_flags(session_id: str, flags: list[dict],
+                  schematic: str | None = None, page: str | None = None,
+                  timeout_ms: int = 120000) -> dict:
+    """批量放置电源/地网络符号（type: Power / Ground / AnalogGround / ProtectGround）。"""
+    clean = []
+    for f in flags or []:
+        if not isinstance(f, dict):
+            continue
+        net = str(f.get("net") or "").strip()
+        if not net or f.get("x") is None or f.get("y") is None:
+            continue
+        try:
+            x, y = float(f["x"]), float(f["y"])
+        except (TypeError, ValueError):
+            continue
+        clean.append({
+            "type": _normalize_flag_type(f),
+            "net": net, "x": x, "y": y,
+            "rotation": float(f.get("rotation") or 0),
+            "mirror": bool(f.get("mirror")),
+        })
+    if not clean:
+        return {"ok": False, "error": "缺少非空的 flags（每项需要 net + x + y）"}
+    args = {"schematic": schematic, "page": page, "flags": clean}
+    code = _ADD_FLAG_JS.replace("__ARGS__", json.dumps(args, ensure_ascii=False))
+    res = _invoke(session_id, code, timeout_ms=timeout_ms)
+    if not isinstance(res, dict):
+        return {"ok": False, "error": "放置网络符号返回格式异常"}
+    res["ok"] = not (res.get("failed") or [])
+    return res

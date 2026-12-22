@@ -238,7 +238,7 @@
     },
     {
       "name": "sch_layout",
-      "description": "原理图功能分区重排：按功能把器件分区（电源/主控/时钟/复位/调试/USB/LED/接口），区内器件成行排开不重叠，每区画矩形框并写功能名，网络标签跟器件走并贴回引脚端点。不给 groups 时按网络自动分区；给了 groups 就按指定分区。返回每区成员、框坐标和执行错误。",
+      "description": "原理图功能分区重排 + 自动连线（导线优先）：按功能把器件分区（电源/主控/时钟/复位/调试/USB/LED/接口），分区从左到右按信号流排布，区内器件成行不重叠，每区画矩形框写功能名。默认 wire_first=true：同一分区内的信号网络自动正交布线（避开器件、标签和已有导线），跨区/超长/无法绕开的网络退为命名网络标签；电源和地网络用电源符号（朝上）/地符号（朝下）表示；所有悬空引脚自动标为非连接（打叉）。不给 groups 时按网络自动分区；给了 groups 就按指定分区。返回成员、框坐标、连线统计和执行错误。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -292,7 +292,7 @@
           },
           "verify": {
             "type": "boolean",
-            "description": "落盘后自动跑一次重叠审计，默认 true"
+            "description": "落盘后自动跑一次审计（重叠/未连接/导线/电源地方向），默认 true"
           },
           "session_id": {
             "type": "string",
@@ -310,7 +310,15 @@
           },
           "clean_orphans": {
             "type": "boolean",
-            "description": "清理悬空重复网络标签（同名网络在别处仍有标签时才删），默认 true"
+            "description": "兼容旧参数（当前 sch_layout 会按网络整体重建标签/导线/符号，默认 true）"
+          },
+          "wire_first": {
+            "type": "boolean",
+            "description": "导线优先：同区信号网络走导线，跨区等退为标签；false 时全部用网络标签，默认 true"
+          },
+          "auto_nc": {
+            "type": "boolean",
+            "description": "自动把未连接的悬空引脚标为非连接，默认 true"
           }
         },
         "required": []
@@ -319,7 +327,7 @@
     },
     {
       "name": "sch_audit",
-      "description": "审计原理图布局：器件重叠、网络标签互相压住、标签压到器件、位号/值文字重叠。只读，返回逐条问题和计数。重排后用它验收。",
+      "description": "审计原理图：器件重叠、网络标签互相压住、标签压器件、位号/值文字重叠、未连接且未打叉的引脚（unconnected_pins）、导线压器件/压标签/重复叠线（wire_overlap）、电源符号朝上/地符号朝下（power_ground_direction）。只读，返回逐条问题、计数和导线/标签/符号统计。重排或重布线后用它验收。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -339,6 +347,165 @@
         "required": []
       },
       "risk": "readonly"
+    },
+    {
+      "name": "sch_no_connect",
+      "description": "批量设置引脚非连接（No-Connect / 打叉）。items=[{designator, pin, noConnect?}]，pin 可以是引脚号或引脚名；noConnect 默认 true（打叉），传 false 取消打叉。适合手工给不用的引脚打叉；sch_layout 默认也会自动处理悬空脚。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "非连接引脚列表",
+            "items": {
+              "type": "object",
+              "properties": {
+                "designator": {
+                  "type": "string",
+                  "description": "器件位号，如 U1"
+                },
+                "pin": {
+                  "type": "string",
+                  "description": "引脚号或引脚名，如 3 或 PA0"
+                },
+                "noConnect": {
+                  "type": "boolean",
+                  "description": "true 打叉，false 取消，默认 true"
+                }
+              },
+              "required": [
+                "designator",
+                "pin"
+              ]
+            }
+          },
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用当前唯一可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_add_net_flags",
+      "description": "批量放置电源/地网络符号（Source API addNetFlag）。flags=[{type?, net, x, y, rotation?, mirror?}]，type 支持 Power/Ground/AnalogGround/ProtectGround，省略时按网络名推断；rotation=0 时电源符号朝上、地符号朝下。注意符号引脚要与导线端点或引脚相连，避免直接压在其他引脚上。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "flags": {
+            "type": "array",
+            "description": "网络符号列表",
+            "items": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "description": "Power / Ground / AnalogGround / ProtectGround"
+                },
+                "net": {
+                  "type": "string",
+                  "description": "网络名，如 3V3 / GND"
+                },
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "rotation": {
+                  "type": "number",
+                  "description": "默认 0"
+                },
+                "mirror": {
+                  "type": "boolean",
+                  "description": "默认 false"
+                }
+              },
+              "required": [
+                "net",
+                "x",
+                "y"
+              ]
+            }
+          },
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用当前唯一可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "flags"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_route_nets",
+      "description": "按现有网络重新自动连线（不移动器件）：清理旧标签/导线/网络符号后，同区信号网络用正交导线连接，跨区或单脚网络用命名标签，电源/地用电源/地符号（上/下），悬空脚自动打叉。适合零件已经摆好、只想把手动连线换成导线优先的场景；整体重排请用 sch_layout。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接落到图上并保存；false 只返回方案，默认 true"
+          },
+          "wire_first": {
+            "type": "boolean",
+            "description": "导线优先，false 时信号网络全部用标签，默认 true"
+          },
+          "auto_nc": {
+            "type": "boolean",
+            "description": "自动把悬空脚标为非连接，默认 true"
+          },
+          "verify": {
+            "type": "boolean",
+            "description": "落盘后自动审计，默认 true"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用当前唯一可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
     },
     {
       "name": "pcb_route",

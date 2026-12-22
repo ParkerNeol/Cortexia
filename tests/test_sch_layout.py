@@ -194,6 +194,117 @@ def test_sheet_fits():
     assert sl._fits_sheet(big, "A2")
 
 
+
+def _c_pin(x, y, rot, num, nc=False):
+    return {"x": x, "y": y, "number": num, "name": "P" + str(num), "rotation": rot,
+            "length": 5, "id": "pin_" + str(num), "noConnected": nc}
+
+
+def test_resolve_pin_nets():
+    c1 = _comp("R1", x=100, y=100, pins=[_c_pin(90, 100, 180, 1), _c_pin(110, 100, 0, 2)])
+    c2 = _comp("R2", x=200, y=100, pins=[_c_pin(190, 100, 180, 1), _c_pin(210, 100, 0, 2)])
+    def attach(net, comp, idx):
+        lab = {"id": f"l_{comp['designator']}_{idx}", "net": net, "x": comp["x"],
+               "y": comp["y"], "rotation": 0, "bbox": None, "parentId": None, "pinIndex": idx}
+        comp["attached"].append(lab)
+        return lab
+    labels = [attach("SIG", c1, 1), attach("SIG", c2, 0), attach("VCC3V3", c1, 0)]
+    pn, nets, _w = sl.resolve_pin_nets([c1, c2], labels, [], [])
+    assert pn[("R1", 1)] == "SIG" and pn[("R2", 0)] == "SIG", pn
+    assert {e["designator"] for e in nets["SIG"]} == {"R1", "R2"}
+    # 未命名导线连接两个引脚 → 自动生成网络名
+    c3 = _comp("R3", x=300, y=100, pins=[_c_pin(290, 100, 180, 1), _c_pin(310, 100, 0, 2)])
+    c4 = _comp("R4", x=400, y=100, pins=[_c_pin(390, 100, 180, 1), _c_pin(410, 100, 0, 2)])
+    wires = [{"id": "w1", "net": "", "line": [[310, 100], [390, 100]]}]
+    pn2, nets2, _w2 = sl.resolve_pin_nets([c3, c4], [], wires, [])
+    assert pn2.get(("R3", 1)) and pn2.get(("R3", 1)) == pn2.get(("R4", 0)), pn2
+    assert pn2[("R3", 1)].startswith("NET_"), pn2
+    # 电源符号直接贴在引脚端点
+    c5 = _comp("C1", x=500, y=100, pins=[_c_pin(490, 100, 180, 1), _c_pin(510, 100, 0, 2)])
+    flags = [{"id": "f1", "net": "GND", "x": 490, "y": 100, "rotation": 0, "bbox": None}]
+    pn3, nets3, _w3 = sl.resolve_pin_nets([c5], [], [], flags)
+    assert pn3.get(("C1", 0)) == "GND", pn3
+
+
+def _conn_fixture():
+    c1 = _comp("R1", x=100, y=100, pins=[_c_pin(90, 100, 180, 1), _c_pin(110, 100, 0, 2)])
+    c2 = _comp("R2", x=200, y=100, pins=[_c_pin(190, 100, 180, 1), _c_pin(210, 100, 0, 2)])
+    c3 = _comp("R3", x=300, y=100, pins=[_c_pin(290, 100, 180, 1), _c_pin(310, 100, 0, 2)])
+    def attach(net, comp, idx):
+        lab = {"id": f"l_{comp['designator']}_{idx}", "net": net, "x": comp["x"],
+               "y": comp["y"], "rotation": 0, "bbox": None, "parentId": None, "pinIndex": idx}
+        comp["attached"].append(lab)
+        return lab
+    labels = [attach("A", c1, 1), attach("A", c2, 0),
+              attach("VCC3V3", c1, 0), attach("GND", c2, 1)]
+    return [c1, c2, c3], labels
+
+
+def test_plan_connections_wire_first():
+    comps, labels = _conn_fixture()
+    pn, nets, _w = sl.resolve_pin_nets(comps, labels, [], [])
+    zones = [{"name": "电源", "members": ["R1", "R2", "R3"], "frame": [-20, -40, 340, 160]}]
+    conn = sl.plan_connections(comps, [], zones, pn, nets)
+    assert conn["labels"] == [], conn["labels"]
+    assert conn["stats"]["wire_nets"] == 1, conn["stats"]
+    route = [w for w in conn["wires"] if w.get("kind") == "route"]
+    assert len(route) == 1 and route[0]["net"] == "A", route
+    # 正交线段且端点命中两个引脚
+    seg = route[0]["line"]
+    assert seg[0][1] == seg[1][1] or seg[0][0] == seg[1][0]
+    assert seg[0] == [110.0, 100.0] and seg[1] == [190.0, 100.0], seg
+    types = {(f["net"], f["type"], f["rotation"]) for f in conn["flags"]}
+    assert ("VCC3V3", "Power", 0) in types and ("GND", "Ground", 0) in types, types
+    # 每个电源/地符号都通过短导线接到引脚
+    stub_nets = {w["net"] for w in conn["wires"] if w.get("kind") == "flag_stub"}
+    assert {"VCC3V3", "GND"} <= stub_nets
+    nc = {(n["designator"], n["pin"]) for n in conn["no_connects"] if n["noConnect"]}
+    assert ("R3", 1) in nc and ("R3", 2) in nc, nc
+    assert not any(d == "R1" or d == "R2" for d, _p in nc), nc
+
+
+def test_plan_connections_cross_zone_fallback():
+    comps, labels = _conn_fixture()
+    pn, nets, _w = sl.resolve_pin_nets(comps, labels, [], [])
+    zones = [{"name": "主控", "members": ["R1"], "frame": [0, 0, 150, 150]},
+             {"name": "接口", "members": ["R2", "R3"], "frame": [180, 0, 360, 150]}]
+    conn = sl.plan_connections(comps, [], zones, pn, nets)
+    assert conn["stats"]["wire_nets"] == 0, conn["stats"]
+    lab_pins = {(l["designator"], l["pin_index"]) for l in conn["labels"]}
+    assert ("R1", 1) in lab_pins and ("R2", 0) in lab_pins, conn["labels"]
+    assert all(l["net"] == "A" for l in conn["labels"])
+    # wire_first=False 时同区也退标签
+    zones1 = [{"name": "电源", "members": ["R1", "R2", "R3"], "frame": [-20, -40, 340, 160]}]
+    conn2 = sl.plan_connections(comps, [], zones1, pn, nets, wire_first=False)
+    assert conn2["stats"]["wire_nets"] == 0
+    assert {l["designator"] for l in conn2["labels"]} == {"R1", "R2"}
+
+
+def test_audit_unconnected_wire_and_flag_direction():
+    c = _comp("U1", x=100, y=100, pins=[_c_pin(90, 100, 180, 1), _c_pin(110, 100, 0, 2)])
+    c["body_rect"] = [-15, -10, 15, 10]
+    c["rect"] = c["body_rect"]
+    data = {
+        "wires": [{"id": "w1", "net": "SIG", "line": [[85, 100], [115, 100]]}],
+        "flags": [
+            {"id": "f1", "net": "VCC3V3", "x": 50, "y": 200, "rotation": 0,
+             "bbox": {"minX": 44, "minY": 204, "maxX": 56, "maxY": 210}},
+            {"id": "f2", "net": "GND", "x": 50, "y": 150, "rotation": 0,
+             "bbox": {"minX": 38, "minY": 130, "maxX": 62, "maxY": 140}},
+            {"id": "f3", "net": "GND", "x": 80, "y": 150, "rotation": 180,
+             "bbox": {"minX": 68, "minY": 130, "maxX": 92, "maxY": 140}},
+        ],
+    }
+    out = sl._audit_prepared([c], [], data)
+    assert out["counts"]["unconnected_pins"] == 2, out["counts"]
+    assert out["counts"]["wire_overlap"] >= 1, out["counts"]
+    assert out["counts"]["power_ground_direction"] == 1, out["counts"]
+    # 正确的导向不报错
+    data_ok = {"wires": [], "flags": data["flags"][:2]}
+    out2 = sl._audit_prepared([c], [], data_ok)
+    assert out2["counts"]["power_ground_direction"] == 0
+    assert out2["counts"]["unconnected_pins"] == 2
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:
