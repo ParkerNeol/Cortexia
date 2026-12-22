@@ -1735,6 +1735,20 @@ def _process_chat_inner(message: str, history: list | None = None,
     _prewarm_turn(message, bundle.memory_policy)
     context_block, cloud_result = _build_memory_context(
         message, history, bundle, session_id, stats=memory_stats)
+    # 上次会话之后空闲工作者完成的结果，每个会话只注入一次
+    worker_digest = ""
+    try:
+        import cortexia_worker as _worker_mod
+
+        worker_digest = _worker_mod.digest_context(
+            VAULT_DIR, session_id=session_id or "__global__")
+    except Exception:
+        worker_digest = ""
+    if worker_digest:
+        context_block = (
+            f"{context_block}\n\n{worker_digest}" if context_block else worker_digest
+        )
+        memory_stats["worker"] = True
     if emit is not None:
         bits = []
         if memory_stats.get("l0"):
@@ -1761,6 +1775,8 @@ def _process_chat_inner(message: str, history: list | None = None,
             bits.append(f"历史 {memory_stats['history']} 轮")
         if memory_stats.get("session_notes"):
             bits.append("会话笔记")
+        if memory_stats.get("worker"):
+            bits.append("后台调研")
         emit({
             "type": "phase",
             "phase": "memory",
@@ -2307,6 +2323,26 @@ async def status():
     return state
 
 
+@app.get("/activity")
+async def activity():
+    """运行中活动信号，供空闲后台工作者做门控判断。
+
+    active_jobs 只统计正在处理的对话任务；ws_connections 仅作参考，
+    不因为用户开着页面就阻塞后台工作。
+    """
+    with _sessions_lock:
+        active_jobs = sum(int(v or 0) for v in _SESSION_ACTIVE.values())
+        active_sessions = sum(1 for v in _SESSION_ACTIVE.values() if int(v or 0) > 0)
+    last_chat = proactive_outbox.last_chat_at(root=VAULT_DIR)
+    return {
+        "active_jobs": active_jobs,
+        "sessions_active": active_sessions,
+        "ws_connections": sum(len(v) for v in ws_connections.values()),
+        "last_chat": proactive_outbox.to_iso(last_chat) if last_chat else "",
+        "timestamp": datetime.now().isoformat(),
+    }
+
+
 def _store_request_attachments(req: ChatRequest, session_id: str) -> None:
     """把本轮附件复制到 附件/，并把 req.files 换成存储后的路径。"""
     files = getattr(req, "files", None) or []
@@ -2437,6 +2473,26 @@ def _suggest_skill_changes(session_id: str) -> None:
     except Exception as exc:  # noqa: BLE001 - 建议失败不影响对话
         print(f"  [skill-improve] {type(exc).__name__}: {exc}", flush=True)
 
+
+
+def _capture_worker_turn(message: str, response: str, session_id: str,
+                         history: list[dict]) -> None:
+    """聊天后置钩子：后台判断这一轮有没有值得空闲时段调研的未决问题。"""
+    try:
+        from cortexia_worker import capture_conversation_turn
+
+        cfg = cx.get_config()
+        if not cfg:
+            return
+        stats = capture_conversation_turn(
+            message, response, session_id=session_id, history=history,
+            call_llm=_background_call(cfg, "worker.capture"),
+            root=VAULT_DIR,
+        )
+        if stats.get("created"):
+            print(f"  [worker] 对话抽取任务 {stats.get('created_count', 0)} 条", flush=True)
+    except Exception as exc:  # noqa: BLE001 - 抽取失败不影响对话
+        print(f"  [worker] 对话抽取失败: {type(exc).__name__}: {exc}", flush=True)
 
 
 def _capture_schedule_turn(message: str, session_id: str,
@@ -2620,6 +2676,10 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
             pass
 
     _capture_schedule_turn(req.message, session_id, history_snapshot)
+    _spawn_background(
+        "worker-capture",
+        lambda: _capture_worker_turn(req.message, response, session_id, history_snapshot),
+    )
 
     main_cloud_name = ""
     notes_count = 0
@@ -2647,26 +2707,29 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
 async def chat(req: ChatRequest):
     """发送聊天消息，返回回答。"""
     session_id, history, mode, permission = _prepare_chat(req)
-
+    _mark_session_job(session_id, 1)
     try:
-        response, intent, cloud_result = await asyncio.to_thread(
-            _process_chat,
-            req.message,
-            history,
-            req.allow_tools,
-            mode,
-            permission,
-            session_id,
-            req.files,
-        )
-    except Exception as e:
-        traceback.print_exc()
-        PERMISSION_BROKER.reject_scope(session_id)
-        response = f"处理出错: {e}"
-        intent = {}
-        cloud_result = {}
+        try:
+            response, intent, cloud_result = await asyncio.to_thread(
+                _process_chat,
+                req.message,
+                history,
+                req.allow_tools,
+                mode,
+                permission,
+                session_id,
+                req.files,
+            )
+        except Exception as e:
+            traceback.print_exc()
+            PERMISSION_BROKER.reject_scope(session_id)
+            response = f"处理出错: {e}"
+            intent = {}
+            cloud_result = {}
 
-    return _finalize_chat(session_id, req, response, intent, cloud_result)
+        return _finalize_chat(session_id, req, response, intent, cloud_result)
+    finally:
+        _mark_session_job(session_id, -1)
 
 
 @app.post("/chat/stream")

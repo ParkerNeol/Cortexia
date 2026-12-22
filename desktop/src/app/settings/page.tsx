@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { Settings, Server, Puzzle, FolderTree, ChevronRight, Bot, KeyRound } from 'lucide-react';
+import { Settings, Server, Puzzle, FolderTree, ChevronRight, Bot, KeyRound, Cpu } from 'lucide-react';
 
 interface Category {
   href: string;
@@ -34,6 +34,12 @@ const CATEGORIES: Category[] = [
     title: '外部智能体',
     description: '配置其他智能体的 CLI / SDK（WorkBuddy 等），让 Cortexia 派发任务并监督验收',
     icon: Bot,
+  },
+  {
+    href: '/settings/worker',
+    title: '空闲后台工作者',
+    description: '空闲时自主搜索、阅读并整理研究笔记，审阅待确认草稿与预算',
+    icon: Cpu,
   },
   {
     href: '/settings/system',

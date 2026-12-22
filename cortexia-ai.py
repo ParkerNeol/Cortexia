@@ -1670,8 +1670,12 @@ def run_tool_loop(
     on_event=None,
     requires_vision: bool = False,
     task_id: str = "",
+    background: bool = False,
 ) -> tuple[str, list]:
     """模型自主调用工具的多轮循环。
+
+    background=True 时用于后台工作者：关掉对话交付门控和硬件设计流程
+    （不要求 write_file/apply_patch、不自动追加步数额度）。
 
     execute_tool(name, input) -> dict：执行一个工具（内部负责权限与路径校验）。
     on_event(event: dict)：可选进度回调，用于流式推送。事件类型：
@@ -1713,8 +1717,8 @@ def run_tool_loop(
         max_steps = int(loop_cfg["max_steps"])
     total_calls = 0
     budget_hit = False
-    requires_delivery = _requires_delivery(user_prompt)
-    hardware_flow = _is_hardware_design_task(user_prompt)
+    requires_delivery = (False if background else _requires_delivery(user_prompt))
+    hardware_flow = (False if background else _is_hardware_design_task(user_prompt))
     hw_continuations = 0
     hw_cont_limit = int(loop_cfg.get("hardware_continuations", HW_CONTINUATION_SLICES))
     if hardware_flow:
@@ -7960,6 +7964,13 @@ def cmd_privacy(args, vault_dir) -> None:
         sys.exit(0 if ok else 1)
 
 
+def cmd_worker(args, vault_dir: Path) -> None:
+    """空闲后台工作者 CLI（实现放在 cortexia_worker.py）。"""
+    import cortexia_worker
+
+    cortexia_worker.cmd_worker(args, vault_dir)
+
+
 def main() -> None:
     # Force UTF-8 output for piped/redirected stdout (fixes GBK UnicodeEncodeError on Windows)
     try:
@@ -8800,6 +8811,72 @@ def main() -> None:
     pro_p = pro_sub.add_parser("parse", help="只解析不落库（调试）")
     pro_p.add_argument("message", help="要解析的一句话")
     pro_p.set_defaults(func=cmd_proactive)
+
+    # ------------------------------------------------------------------
+    # worker — 空闲后台工作者（自主调研 / 整理）
+    # ------------------------------------------------------------------
+    wk = subparsers.add_parser(
+        "worker",
+        help="空闲后台工作者：自主搜索、阅读并写研究笔记",
+    )
+    wk_sub = wk.add_subparsers(dest="worker_command", help="worker 子命令")
+
+    wk_s = wk_sub.add_parser("status", help="查看任务池、预算与最近结果")
+    wk_s.add_argument("--json", action="store_true", help="JSON 输出")
+    wk_s.set_defaults(func=cmd_worker)
+
+    wk_l = wk_sub.add_parser("list", help="列出任务")
+    wk_l.add_argument("--status", default=None,
+                      choices=["queued", "running", "done", "needs_review",
+                               "failed", "cancelled"], help="按状态筛选")
+    wk_l.add_argument("--json", action="store_true", help="JSON 输出")
+    wk_l.set_defaults(func=cmd_worker)
+
+    wk_a = wk_sub.add_parser("add", help="手工添加一个调研/整理任务")
+    wk_a.add_argument("title", nargs="+", help="任务标题")
+    wk_a.add_argument("--goal", default="", help="更具体的目标说明")
+    wk_a.add_argument("--kind", default="research",
+                      choices=["research", "organize", "maintain"])
+    wk_a.add_argument("--priority", type=int, default=50)
+    wk_a.add_argument("--json", action="store_true", help="JSON 输出")
+    wk_a.set_defaults(func=cmd_worker)
+
+    wk_scan = wk_sub.add_parser("scan", help="只扫描信号生成任务，不执行")
+    wk_scan.add_argument("--dry-run", action="store_true", help="只列出候选，不写任务")
+    wk_scan.set_defaults(func=cmd_worker)
+
+    wk_r = wk_sub.add_parser("run", help="立即跑一轮（默认受空闲门控限制）")
+    wk_r.add_argument("task_id", nargs="?", default=None, help="只跑指定任务")
+    wk_r.add_argument("--dry-run", action="store_true", help="只检查门控不执行")
+    wk_r.add_argument("--force", action="store_true", help="忽略门控立即执行")
+    wk_r.add_argument("--no-generate", action="store_true", help="本轮不扫描新任务")
+    wk_r.add_argument("--json", action="store_true", help="JSON 输出")
+    wk_r.set_defaults(func=cmd_worker)
+
+    wk_acc = wk_sub.add_parser("accept", help="确认待审草稿：移入 知识/研究/ 并挂链图")
+    wk_acc.add_argument("task_id")
+    wk_acc.set_defaults(func=cmd_worker)
+
+    wk_dis = wk_sub.add_parser("dismiss", help="丢弃待审结果并降低来源权重")
+    wk_dis.add_argument("task_id")
+    wk_dis.add_argument("--note", default="")
+    wk_dis.set_defaults(func=cmd_worker)
+
+    wk_fb = wk_sub.add_parser("feedback", help="反馈结果好坏（调整来源优先级）")
+    wk_fb.add_argument("task_id")
+    wk_fb.add_argument("vote", choices=["up", "down"])
+    wk_fb.add_argument("--note", default="")
+    wk_fb.set_defaults(func=cmd_worker)
+
+    wk_pause = wk_sub.add_parser("pause", help="暂停后台工作者")
+    wk_pause.set_defaults(func=cmd_worker)
+
+    wk_resume = wk_sub.add_parser("resume", help="恢复后台工作者")
+    wk_resume.set_defaults(func=cmd_worker)
+
+    wk_cfg = wk_sub.add_parser("config", help="查看或保存工作者配置（JSON）")
+    wk_cfg.add_argument("--json", default=None, help='要保存的配置 JSON，如 \'{"enabled":true}\'')
+    wk_cfg.set_defaults(func=cmd_worker)
 
     args = parser.parse_args()
     if not args.command:

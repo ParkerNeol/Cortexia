@@ -166,6 +166,18 @@ OPERATIONS: list[dict[str, Any]] = [
         "deadline_seconds": 40,
     },
     {
+        "key": "worker.capture",
+        "label": "对话未决问题抽取",
+        "group": "主动式",
+        "description": "对话结束后从这一轮里找出值得空闲时段自主调研的问题，生成后台任务。",
+        "recommend": "basic",
+        "recommend_text": "只做短对话判断和 JSON 抽取，基础模型足够；后台跑，可慢。",
+        "modality": "chat",
+        "latency_sensitive": False,
+        "hedge_seconds": 8,
+        "deadline_seconds": 30,
+    },
+    {
         "key": "experience.review",
         "label": "经验归纳",
         "group": "主动式",

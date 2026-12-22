@@ -271,6 +271,24 @@ function startPython(): void {
   });
 }
 
+function startDaemon(): void {
+  // 主动守护进程（含空闲后台工作者）；单实例锁在 daemon.lock，重复启动会自行退出
+  const env: Record<string, string> = { CORTEXIA_HOME: DATA_DIR };
+  if (PACKAGED) {
+    spawnChild(BACKEND_EXE, ['daemon'], {
+      cwd: DATA_DIR,
+      label: 'daemon',
+      env,
+    });
+  } else {
+    spawnChild(process.env.CORTEXIA_PYTHON || 'python', ['-u', 'cortexia_proactive_daemon.py'], {
+      cwd: ROOT_DIR,
+      label: 'daemon',
+      env,
+    });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 窗口
 // ---------------------------------------------------------------------------
@@ -564,6 +582,7 @@ app.whenReady().then(async () => {
     seedUserData();
     registerIpc();
     startPython();
+    startDaemon();
     try {
       await startNext();
     } catch (error) {
