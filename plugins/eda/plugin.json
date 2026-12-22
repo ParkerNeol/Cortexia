@@ -1,6 +1,6 @@
 {
   "name": "eda",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件、导出 BOM/Gerber/坐标文件",
   "entry": "tools.py",
   "enabled": true,
@@ -416,6 +416,33 @@
         "required": [
           "session_id"
         ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_recreate",
+      "description": "在已有板子下重建一块空 PCB（实测可用封装，别再用 eda_invoke 手试 createPcb/createBoard）：删掉该板旧 PCB → createPcb() 建游离 PCB → createBoard(原理图实体 UUID, PCB UUID) 建归属 → 自动改回原板名 → 回读 parentBoardName 校验。EDA 公开 API 没有「给已有 Board 直接挂新 PCB」的路径（createPcb({boardName}) 无效）。用于「把项目里这块板子删掉重新画」或 PCB 丢失后重建；重建后是空板，接着 pcb_sync_schematic 导入器件再布局布线。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string",
+            "description": "目标板子名，如 Board2；不填则要求工程里只有一块带原理图的板子"
+          },
+          "delete_existing": {
+            "type": "boolean",
+            "description": "板子已有 PCB 时先删掉再重建，默认 true；设 false 时已有 PCB 会直接报错"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 120000"
+          }
+        },
+        "required": []
       },
       "risk": "high"
     },
@@ -1575,13 +1602,13 @@
     },
     {
       "name": "pcb_export",
-      "description": "导出制造数据（走扩展）：Gerber/BOM/坐标/PDF/网表/STEP 写到绝对目录（用 / 分隔），默认 gerber+bom+pickplace。目录不存在会自动建。",
+      "description": "导出制造数据（走扩展）：Gerber/BOM/坐标/PDF/网表/STEP 写到绝对目录（用 / 分隔），默认 gerber+bom+pickplace。目录不存在会自动建。硬件设计项目导出目录传 D:/Desktop/Cortexia/workspace/项目/<项目名>/，不要写 workspace/exports/。",
       "input_schema": {
         "type": "object",
         "properties": {
           "dir": {
             "type": "string",
-            "description": "绝对目录路径，如 D:/out/board"
+            "description": "绝对目录路径，如 D:/Desktop/Cortexia/workspace/项目/<项目名>/"
           },
           "baseName": {
             "type": "string",

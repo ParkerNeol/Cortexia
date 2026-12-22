@@ -210,6 +210,38 @@ def test_new_pcb_text_and_mech_tools_wiring():
     print("  [OK] 新增 PCB 文字/脚位/位号/挖槽/安装孔工具接线")
 
 
+def test_pcb_recreate_wiring():
+    seen = {}
+
+    def fake_invoke(root, sid, code, invoke_args=None, timeout_ms=60000):
+        seen["code"] = code
+        seen["args"] = invoke_args
+        seen["timeout"] = timeout_ms
+        return {"ok": True, "value": {
+            "board": "Board2",
+            "pcb": {"uuid": "p1", "name": "PCB1", "parentBoardName": "Board2"},
+            "deleted_pcb": {"uuid": "old", "name": "PCB1"},
+            "renamed": True,
+        }}
+
+    orig_p = ed._prefer_visible
+    orig_i = ed._invoke_code
+    ed._prefer_visible = lambda root, a: ("SID", None)
+    ed._invoke_code = fake_invoke
+    try:
+        r = ed.execute("pcb_recreate", {"board": "Board2", "delete_existing": False}, CTX)
+    finally:
+        ed._prefer_visible = orig_p
+        ed._invoke_code = orig_i
+    assert r["ok"] and r["session"] == "SID" and r["board"] == "Board2", r
+    assert r["pcb"]["parentBoardName"] == "Board2", r
+    assert seen["args"] == {"board": "Board2", "delete_existing": False}, seen["args"]
+    assert seen["timeout"] == 120000, seen["timeout"]
+    assert "createPcb()" in seen["code"] and "createBoard(schUuid, pcbUuid)" in seen["code"]
+    assert "waitForReady" in seen["code"] and "modifyBoardName" in seen["code"]
+    print("  [OK] pcb_recreate 封装调用与参数透传")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0
