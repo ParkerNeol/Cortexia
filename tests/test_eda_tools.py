@@ -576,6 +576,7 @@ def test_extra_eda_tools_dispatch_all():
         "eda_markers": ({"markers": [{"type": "point", "x": 1, "y": 2}]}, "generateIndicatorMarkers"),
         "eda_select": ({"action": "select", "ids": ["c1"]}, "doSelectPrimitives"),
         "eda_zoom": ({"action": "region", "rect": {"x": 0, "y": 0, "w": 100, "h": 100}}, "zoomToRegion"),
+        "eda_dialog": ({"action": "list"}, "lc_modal_dialog_"),
     }
     # 所有扩展 spec 都必须在样本里
     import importlib.util
@@ -591,6 +592,22 @@ def test_extra_eda_tools_dispatch_all():
         assert payload.get("session_id") is None, (tool, payload)
         assert timeout >= 1000, (tool, timeout)
     print(f"  [OK] {len(samples)} 个新增 EDA 工具分发与 API 调用")
+
+
+def test_eda_dialog_tool_wiring():
+    r, calls = _run_extra("eda_dialog", {
+        "action": "confirm", "title": "确认导入信息", "button": "应用修改"})
+    assert r["ok"] and calls, r
+    sid, code, payload, timeout = calls[-1]
+    assert "globalThis.document" in code
+    assert "lc_modal_dialog_" in code and "lc-tips-modal_" in code
+    assert "应用修改" in code and "取消" in code and "elementFromPoint" in code
+    assert "dlgBtn.el.click()" in code
+    assert payload["action"] == "confirm" and payload["title"] == "确认导入信息"
+    assert payload["button"] == "应用修改" and timeout >= 1000
+    r2, calls2 = _run_extra("eda_dialog", {"action": "list"})
+    assert r2["ok"] and calls2 and "dlgAction" in calls2[-1][1]
+    print("  [OK] eda_dialog 弹窗枚举/确认/取消/点击接线")
 
 
 def test_extra_eda_tools_validation_and_confirm():

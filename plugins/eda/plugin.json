@@ -1,7 +1,7 @@
 {
   "name": "eda",
-  "version": "0.9.0",
-  "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件；原理图/PCB 布局审计布线、增量编辑、铺铜/禁布/规则/网络类/差分对、库与工程管理、多格式制造数据导出。",
+  "version": "0.10.0",
+  "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件；原理图/PCB 布局审计布线、增量编辑、铺铜/禁布/规则/网络类/差分对、库与工程管理、多格式制造数据导出、界面确认弹窗处理。",
   "entry": "tools.py",
   "enabled": true,
   "tools": [
@@ -4216,6 +4216,55 @@
         "required": []
       },
       "risk": "readonly"
+    },
+    {
+      "name": "eda_dialog",
+      "description": "处理编辑器里弹出的确认/警告/提示弹窗（如「确认导入信息」「导入更新」、内层警告、删除确认等）：action=list 列出当前弹窗（标题、正文、按钮、是否置顶）；action=confirm 点击确认类按钮（优先匹配 应用修改/确定/确认/是/保存/继续 等）；action=cancel 点击取消/关闭；action=click 按 button 文本点击任意按钮。可用 title/match/dialog_id/index 限定目标，默认操作置顶弹窗；先 list 看清内容，涉及覆盖/删除/导入的写操作不要擅自点确认。仅在可见会话可用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "confirm",
+              "cancel",
+              "click"
+            ],
+            "description": "list 列出 / confirm 点确认 / cancel 点取消 / click 按文本点按钮，默认 list"
+          },
+          "title": {
+            "type": "string",
+            "description": "只匹配标题包含该文字的弹窗"
+          },
+          "match": {
+            "type": "string",
+            "description": "只匹配标题或正文包含该文字的弹窗"
+          },
+          "dialog_id": {
+            "type": "string",
+            "description": "弹窗 DOM id（如 dlgShowImportChanges_dialog_box）"
+          },
+          "button": {
+            "type": "string",
+            "description": "要点击的按钮文字；click 必填，confirm/cancel 可覆盖默认按钮"
+          },
+          "index": {
+            "type": "integer",
+            "description": "list 返回的弹窗序号，默认取置顶弹窗"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
     }
   ]
 }

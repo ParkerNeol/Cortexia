@@ -1935,6 +1935,144 @@ if (![left, top, right, bottom].every(Number.isFinite) || right <= left || botto
 return { action, ok: !!(await ec.zoomToRegion(left, right, top, bottom, tab)) };
 """
 
+EDA_DIALOG = r"""
+const dlgDoc = globalThis.document;
+if (!dlgDoc) throw new Error('当前会话没有可访问的编辑器 DOM（弹窗操作需要可见会话）');
+const dlgNorm = (s) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+const dlgVis = (el) => {
+  try {
+    const st = globalThis.getComputedStyle(el);
+    if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  } catch (e) { return false; }
+};
+const dlgPart = (el) => {
+  const cls = String(el.className || '');
+  if (/lc_modal_dialog_box_/i.test(cls)) return false;
+  return /(header|body|footer|title|content|mask)/i.test(cls);
+};
+let dlgCand = Array.from(dlgDoc.querySelectorAll(
+  '[class*="lc_modal_dialog_"], [class*="lc-tips-modal_"], [role="dialog"], [role="alertdialog"]'
+)).filter(el => dlgVis(el) && !dlgPart(el) && String(el.innerText || '').trim().length > 0);
+// 只保留最外层容器，去掉 dialog_box / 内层 wrapper / footer 重复项
+dlgCand = dlgCand.filter(el => !dlgCand.some(o => o !== el && o.contains(el)));
+
+const dlgList = dlgCand.map((el, idx) => {
+  const btnPool = Array.from(el.querySelectorAll('button, [role="button"], [class*="lc_btn_"]')).filter(dlgVis);
+  const btnEls = btnPool.filter(b => !btnPool.some(o => o !== b && b.contains(o)));
+  const buttons = [];
+  for (const b of btnEls) {
+    const txt = dlgNorm(b.innerText || b.textContent || '');
+    if (!txt) continue;
+    const br = b.getBoundingClientRect();
+    const cls = String(b.className || '');
+    buttons.push({
+      el: b, text: txt,
+      primary: /primary/i.test(cls),
+      disabled: !!(b.disabled || b.getAttribute('aria-disabled') === 'true' || /btn__disabled|_disabled_/i.test(cls)),
+      x: Math.round(br.x + br.width / 2), y: Math.round(br.y + br.height / 2)
+    });
+  }
+  const rawText = String(el.innerText || el.textContent || '').trim();
+  let title = '';
+  const titleEl = el.querySelector('.dialog-title, [class*="dialog-title"], [class*="dialog_title"], [class*="header_left_title"]');
+  if (titleEl) title = dlgNorm(titleEl.innerText || titleEl.textContent || '');
+  if (!title) {
+    const first = rawText.split(/\r?\n/).map(dlgNorm).filter(Boolean)[0] || '';
+    if (first && first.length <= 30 && !buttons.some(b => b.text === first)) title = first;
+  }
+  const id = el.id || ((el.querySelector('[id$="_dialog_box"]') || {}).id) || '';
+  const rr = el.getBoundingClientRect();
+  const rect = { x: Math.round(rr.x), y: Math.round(rr.y), w: Math.round(rr.width), h: Math.round(rr.height) };
+  const pts = [[rr.x + rr.width / 2, rr.y + rr.height / 2]];
+  for (const b of buttons) pts.push([b.x, b.y]);
+  let topmost = false;
+  for (const pt of pts) {
+    if (pt[0] < 0 || pt[1] < 0) continue;
+    try {
+      const hit = dlgDoc.elementFromPoint(pt[0], pt[1]);
+      if (hit && (el.contains(hit) || hit.contains(el))) { topmost = true; break; }
+    } catch (e) {}
+  }
+  return { el, idx, id, title, rawText, rect, buttons, topmost,
+    mention: (title + ' ' + rawText).toLowerCase() };
+});
+if (dlgList.length && !dlgList.some(d => d.topmost)) dlgList[dlgList.length - 1].topmost = true;
+
+const dlgPub = (d) => ({
+  index: d.idx, id: d.id, title: d.title, topmost: d.topmost, rect: d.rect,
+  text: d.rawText.length > 4000 ? d.rawText.slice(0, 4000) + '…' : d.rawText,
+  truncated: d.rawText.length > 4000,
+  buttons: d.buttons.map((b, i) => ({ index: i, text: b.text, primary: b.primary, disabled: b.disabled }))
+});
+const dlgAction = dlgNorm(a.action || 'list').toLowerCase();
+let dlgTopIndex = null;
+for (const d of dlgList) if (d.topmost) dlgTopIndex = d.idx;
+if (dlgAction === 'list' || dlgAction === 'inspect') {
+  return { count: dlgList.length, topmost: dlgTopIndex, dialogs: dlgList.map(dlgPub) };
+}
+if (!['confirm', 'cancel', 'click'].includes(dlgAction)) {
+  throw new Error('未知 action: ' + dlgAction + '（可选 list/confirm/cancel/click）');
+}
+
+let dlgPool = dlgList.slice();
+const wantId = String(a.dialog_id || a.id || '').trim();
+const wantTitle = dlgNorm(a.title || a.dialog_title || '').toLowerCase();
+const wantMatch = dlgNorm(a.match || '').toLowerCase();
+if (wantId) dlgPool = dlgPool.filter(d => d.id === wantId || d.el.id === wantId);
+if (wantTitle) dlgPool = dlgPool.filter(d => d.title.toLowerCase().includes(wantTitle));
+if (wantMatch) dlgPool = dlgPool.filter(d => d.mention.includes(wantMatch));
+if (a.index !== undefined && a.index !== null && a.index !== '') {
+  const wantIndex = Number(a.index);
+  dlgPool = dlgPool.filter(d => d.idx === wantIndex);
+}
+if (!dlgPool.length) {
+  const desc = [wantId ? 'id=' + wantId : '', wantTitle ? 'title~' + wantTitle : '',
+    wantMatch ? 'match~' + wantMatch : '', a.index != null ? 'index=' + a.index : '']
+    .filter(Boolean).join(' ');
+  throw new Error('没有匹配的弹窗' + (desc ? '（' + desc + '）' : '') +
+    '；当前打开 ' + dlgList.length + ' 个' +
+    (dlgList.length ? '：' + dlgList.map(d => (d.title || d.id || '未命名')).join(' / ') : ''));
+}
+const dlgTarget = dlgPool.filter(d => d.topmost).pop() || dlgPool[dlgPool.length - 1];
+const dlgLabel = dlgTarget.title || dlgTarget.id || '未命名弹窗';
+const explicit = dlgNorm(a.button || '').toLowerCase();
+const confirmLabels = ['应用修改', '确定', '确认', '是', '好的', '好', '继续', '导入', '更新', '保存', '同意', '应用',
+  'OK', 'Yes', 'Apply', 'Confirm', 'Save', 'Continue'];
+const cancelLabels = ['取消', '关闭', '否', '不保存', '放弃', '暂不', '不', 'Cancel', 'No', 'Close', 'Dismiss', 'Discard'];
+let dlgBtn = null;
+if (dlgAction === 'click' && !explicit) throw new Error('click 需要 button 参数（要点击的按钮文字）');
+if (explicit) {
+  dlgBtn = dlgTarget.buttons.find(b => !b.disabled && b.text.toLowerCase() === explicit) ||
+    dlgTarget.buttons.find(b => !b.disabled && b.text.toLowerCase().includes(explicit));
+  if (!dlgBtn) {
+    const dis = dlgTarget.buttons.find(b => b.text.toLowerCase() === explicit || b.text.toLowerCase().includes(explicit));
+    if (dis) throw new Error('弹窗「' + dlgLabel + '」的按钮「' + dis.text + '」当前禁用');
+  }
+} else {
+  const labels = dlgAction === 'confirm' ? confirmLabels : cancelLabels;
+  for (const w of labels) {
+    const lo = w.toLowerCase();
+    if (!dlgBtn) dlgBtn = dlgTarget.buttons.find(b => !b.disabled && b.text.toLowerCase() === lo);
+  }
+  for (const w of labels) {
+    if (dlgBtn) break;
+    const lo = w.toLowerCase();
+    if (lo.length < 2 && /[\u4e00-\u9fff]/.test(lo)) continue;
+    dlgBtn = dlgTarget.buttons.find(b => !b.disabled && b.text.toLowerCase().includes(lo));
+  }
+}
+if (!dlgBtn) {
+  throw new Error('弹窗「' + dlgLabel + '」里没有找到' +
+    (explicit ? '按钮「' + dlgNorm(a.button) + '」' : (dlgAction === 'confirm' ? '确认类按钮' : '取消类按钮')) +
+    '；可用按钮: ' + (dlgTarget.buttons.length ? dlgTarget.buttons.map(b => b.text + (b.disabled ? '(禁用)' : '')).join(' / ') : '无'));
+}
+dlgBtn.el.click();
+return { clicked: true, action: dlgAction, button: dlgBtn.text,
+  dialog: dlgPub(dlgTarget), open_dialogs_before: dlgList.length };
+"""
+
 PCB_EXPORT_EXT = r"""
 const dir = String(a.dir || '').replace(/\\/g, '/').replace(/\/+$/, '');
 if (!dir) throw new Error('缺少 dir（绝对目录路径）');
@@ -2060,6 +2198,7 @@ SPECS: dict[str, tuple[str, str, list[str] | None, bool]] = {
     "eda_markers": ("visible", EDA_MARKERS, ["action", "markers", "issues"], False),
     "eda_select": ("visible", EDA_SELECT, ["action", "ids"], False),
     "eda_zoom": ("visible", EDA_ZOOM, ["action", "region", "rect", "x"], False),
+    "eda_dialog": ("visible", EDA_DIALOG, None, False),
 }
 
 # Actions that are read-only even though tool tagged write; skip PCB activation when pure read action

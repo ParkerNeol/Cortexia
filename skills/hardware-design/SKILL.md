@@ -109,6 +109,7 @@ enables:
   - eda_markers
   - eda_select
   - eda_zoom
+  - eda_dialog
   - ch_search
   - ch_low_stock
 ---
@@ -192,13 +193,13 @@ enables:
 - `pcb_route` 直接在会话里下线段和过孔，没有作业模型；铺铜严格贴板框中心线，过孔选位避让丝印与所有焊盘（含同网，按铜皮半径），结束时自动统一文字方向；整体重布先 `clear_existing=true`，否则旧走线会被当成障碍。改已有板子/局部重布用增量：`pcb_route(nets=[...], ripup_nets=[...])` 只拆/只布指定网络，已有异网走线过孔当障碍、同网已连通铜皮不重铺；`pcb_baseline`/`pcb_diff`/`pcb_rollback` 做基线/差异审计/回滚。只清走线/过孔（保留器件、板框、铺铜）用 `pcb_clear_routing`（可传 `nets` 只清指定网络），不要翻 `eda_doc_api` 手拼 `clearRouting`。默认两层：GND 焊盘打过孔接底层/表层 GND 铺铜，电源网在顶层拉 20~40mil 宽线直连；两层布不通才自动升四层（内层 GND 平面 + 主电源平面，电源/地 SMD 焊盘打短线+过孔接平面），也可 `layers=2/4` 强制。无网络/机械焊盘也参与障碍避让，过孔和宽线按实际铜半径留异网间距，45 度切角若会切进异网焊盘/禁布区自动退回直角折线。布不通时默认自动小幅平移牵涉失败网络的器件（连接器/电感/晶振不动，可用 `layout_fixed` 锁定、`auto_adjust_layout=false` 关闭、`layout_rounds` 控轮数）后重试；改坏会自动回退。板内挖槽/安装孔下方自动禁布。编辑器自带的自动布线效果差，不用。任务被取消时布线/插件调用会及时中止，前端显示「已中断当前操作」。空工程直接调 `pcb_ManufactureData.getBomFile` 会挂住，先导入器件再导出。官方面板工具少，以下封装好的扩展工具优先用：`pcb_resize_pads` 改焊盘铜皮（保留形状/孔径，通孔守环宽，支持 width/height/scale/delta，apply=false 预览）、`pcb_remove_texts` 删丝印文字（按 ids/texts 或 `connector_power_labels=true` 清连接器电源地误标，只删 PrimitiveString 不动位号）、`pcb_remove_vias` 删过孔（按 ids 或 `on_pad=true` 清压焊盘过孔）。
 - `pcb_check_drc` 的 `items[].message` 已填好对象类型/编号/网络（`pos_mil` 是位置），按它修：`Board Outline : eN to SMD Pad (...): Cx_y distance is 0mil` 表示器件挂出板框，`pcb_move` 挪回板内或 `pcb_set_outline` 扩板框后重布；`SMD Pad (GND): U1_1 is disconnected` / `Via (GND): eN is disconnected` 是焊盘/过孔没接到同网铜（焊盘出板框铺铜盖不到、stub 过孔不在平面铜里或平面被切开），先把器件挪回板内，再用 `pcb_route(clear_existing=true)` 整体重布并 `pcb_check_drc` 复核；别手删 Teardrop/Region 图元，删泪滴只会把一条 DRC 换成另一条。器件出板框、丝印压焊盘（`pcb_audit` 的 `silkscreen_on_pad`，如 `attr:C1×F1.2` 是 C1 位号字压到 F1 焊盘，用 `pcb_move_text` 挪 C1 位号字）要在 `pcb_review(stage=during)` 阶段就修，别带着这类失败项去布线。`saveFileToFileSystem` 不覆盖已有文件，子目录先 `createDirectoryInFileSystem`；下单 API 只返回 URL，不要自动打开，先问用户。
 
-## 扩展工具速查（v0.9.0 新增，均走 `eda` 插件）
+## 扩展工具速查（v0.9.0+，均走 `eda` 插件）
 
 - 原理图校验/导出/编辑：`sch_drc`（`sch_Drc.check` 详细条目）、`sch_verify_netlist`（原理图网表 vs PCB 网表，返回 missing/extra/pin_differences，空网表会报错不会假通过）、`sch_export`、`sch_update_texts`、`sch_update_wires`、`sch_add_buses`、`sch_add_graphics`、`sch_add_ports`、`sch_insert_cbb`、`sch_function_groups`、`sch_rect_edit`。矩形/圆/多边形走 Source 接口（`sch_PrimitiveRectangle` 无画布 modify/delete），删改前先重建；`sch_update_wires`/`sch_add_buses` 用 `items` 数组批量，写后自动保存。
 - PCB 查询与编辑：`pcb_query`（`action=net/query/point/region/id/type`，按网络/坐标/区域/图元 ID 查）、`pcb_net_info`（net/all/info/primitives/length/highlight）、`pcb_modify_tracks`、`pcb_remove_components`、`pcb_modify_vias`、`pcb_update_pads`、`pcb_update_components`、`pcb_add_keepout`、`pcb_pour`、`pcb_fanout`、`pcb_add_shapes`、`pcb_add_fill`、`pcb_add_image`、`pcb_add_dimensions`。写操作走命令组，失败自动回滚；删器件等破坏性动作要 `confirm=true`。只读 action（list/get/stackup 等）不会激活 PCB 文档，可在原理图会话直接查。
 - PCB 规则/层/渲染：`pcb_drc_config`（get/list_configs/save/overwrite 等，直接读写当前 DRC 规则配置）、`pcb_netclass`、`pcb_diff_pair`、`pcb_equal_length`、`pcb_pad_pair_group`（list/create/delete/rename/add_*/remove_*）、`pcb_layers`（list/stackup/show/hide/lock/unlock/select/color/transparency/add_custom/remove/modify/set_type）、`pcb_render_3d`（camera_get/camera_set/image）、`pcb_dfm`（availability/rules/check；非私有化构建会返回不可用，属正常）。
 - 库/工程/文档：`eda_lib_search`（device/symbol/footprint/cbb/model3d/panel，支持 `list_libraries`、`lcsc_ids`、`properties`、`batch`）、`eda_lib_get`（详情/几何/渲染图）、`eda_lib_manage`（create/modify/copy/delete）、`eda_lib_wizard`、`eda_lib_import`（altium/disa 转 EDA 库）、`eda_project_manage`（list/current/info/tree/open/create/copy/delete/rename/describe/move/folders/create_folder/rename_folder/delete_folder）、`eda_boards`（list/info/current/create/copy/rename/delete/rename_board/delete_board）、`eda_panel`（list/info/create/copy/rename/delete/save）、`eda_schematic_pages`（list/create_page/rename_page/copy_page/delete_page/reorder_pages/delete_schematic/rename_schematic/title_block）、`eda_document_control`（save/activate/open/close/ready_state/wait_ready/current/info）、`eda_design_compare`（netlist/schematic/pcb 对比）。
-- 视图/交互：`eda_render_view`（当前可见画布截图到 `path`，可传 `region`/`tab_id`/`wait_ms`）、`eda_markers`（在画布标出问题点，`action=add/markers/remove/clear`）、`eda_select`、`eda_zoom`（board/all/selected/point/region）。这些工具在 headless 会话会重定向到同工程可见会话，没有可见会话时先 `eda_open(headless=false)`。`eda_render_view` 已实测可出 PNG。
+- 视图/交互：`eda_render_view`（当前可见画布截图到 `path`，可传 `region`/`tab_id`/`wait_ms`）、`eda_markers`（在画布标出问题点，`action=add/markers/remove/clear`）、`eda_select`、`eda_zoom`（board/all/selected/point/region）、`eda_dialog`（操作编辑器确认/警告弹窗：`action=list` 看当前弹窗和按钮，`confirm` 点「应用修改/确定/确认」等，`cancel` 点取消，`click` 按 `button` 文字点任意按钮；可用 `title`/`match`/`dialog_id`/`index` 限定，默认置顶弹窗，先 list 再动手）。这些工具在 headless 会话会重定向到同工程可见会话，没有可见会话时先 `eda_open(headless=false)`。`eda_render_view` 已实测可出 PNG。
 
 ## 原理图模板
 
