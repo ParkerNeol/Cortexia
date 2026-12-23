@@ -263,21 +263,66 @@ def test_plan_connections_wire_first():
     assert not any(d == "R1" or d == "R2" for d, _p in nc), nc
 
 
-def test_plan_connections_cross_zone_fallback():
+def test_plan_connections_cross_zone_still_wire_first():
     comps, labels = _conn_fixture()
     pn, nets, _w = sl.resolve_pin_nets(comps, labels, [], [])
     zones = [{"name": "主控", "members": ["R1"], "frame": [0, 0, 150, 150]},
              {"name": "接口", "members": ["R2", "R3"], "frame": [180, 0, 360, 150]}]
     conn = sl.plan_connections(comps, [], zones, pn, nets)
-    assert conn["stats"]["wire_nets"] == 0, conn["stats"]
-    lab_pins = {(l["designator"], l["pin_index"]) for l in conn["labels"]}
-    assert ("R1", 1) in lab_pins and ("R2", 0) in lab_pins, conn["labels"]
-    assert all(l["net"] == "A" for l in conn["labels"])
+    # 跨区不再强制退标签：全局路由能布通就用导线
+    assert conn["stats"]["wire_nets"] == 1, conn["stats"]
+    assert conn["stats"]["labels"] == 0, conn["labels"]
+    route = [w for w in conn["wires"] if w.get("kind") == "route"]
+    assert len(route) == 1 and route[0]["net"] == "A", route
+    assert route[0]["line"][0] == [110.0, 100.0] and route[0]["line"][-1] == [190.0, 100.0], route
     # wire_first=False 时同区也退标签
     zones1 = [{"name": "电源", "members": ["R1", "R2", "R3"], "frame": [-20, -40, 340, 160]}]
     conn2 = sl.plan_connections(comps, [], zones1, pn, nets, wire_first=False)
     assert conn2["stats"]["wire_nets"] == 0
     assert {l["designator"] for l in conn2["labels"]} == {"R1", "R2"}
+
+
+def test_layout_frame_detection_and_title_cleanup():
+    frame = {"id": "r1", "x": 0, "y": 0, "w": 100, "h": 80, "color": "#1E88E5", "stroke_width": 6}
+    user_rect = {"id": "r2", "x": 0, "y": 0, "w": 100, "h": 80, "color": "#000000", "stroke_width": 2}
+    assert sl.rectangle_is_layout_frame(frame)
+    assert not sl.rectangle_is_layout_frame(user_rect)
+    data = {
+        "rectangles": [frame, user_rect],
+        "texts": [
+            {"id": "t1", "text": "电源", "x": 10, "y": 10},
+            {"id": "t2", "text": "备注", "x": 10, "y": 10},
+            {"id": "t3", "text": "主控", "x": 500, "y": 500},
+        ],
+    }
+    ids = sl._layout_frame_ids(data, {"frames": []})
+    assert ids == ["r1"], ids
+    tids = sl._layout_title_ids(data, {"titles": []}, ids)
+    assert tids == ["t1"], tids
+
+
+def test_audit_wire_priority_checks():
+    comps, labels = _conn_fixture()
+    for c in comps:
+        c["rect"] = [-8, -4, 8, 4]
+        c["body_rect"] = c["rect"]
+    # 信号网 A 只有标签（无导线）-> label_only_signal；电源/地只有标签无符号
+    out = sl._audit_prepared(comps, labels, {"wires": [], "flags": []})
+    assert out["counts"]["label_only_signal"] == 1, out["counts"]
+    assert out["counts"]["power_ground_flags_missing"] == 2, out["counts"]
+    # 补上真正导线和电源/地符号后两项清零
+    data = {
+        "wires": [{"id": "w1", "net": "A", "line": [[110, 100], [190, 100]]}],
+        "flags": [
+            {"id": "f1", "net": "VCC3V3", "x": 80, "y": 100, "rotation": 0,
+             "bbox": {"minX": 74, "minY": 104, "maxX": 86, "maxY": 112}},
+            {"id": "f2", "net": "GND", "x": 230, "y": 100, "rotation": 0,
+             "bbox": {"minX": 224, "minY": 84, "maxX": 236, "maxY": 94}},
+        ],
+    }
+    out2 = sl._audit_prepared(comps, labels, data)
+    assert out2["counts"]["label_only_signal"] == 0, out2["counts"]
+    assert out2["counts"]["power_ground_flags_missing"] == 0, out2["counts"]
 
 
 def test_audit_unconnected_wire_and_flag_direction():

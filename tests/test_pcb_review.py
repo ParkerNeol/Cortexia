@@ -710,6 +710,151 @@ def test_nudge_layout_for_failed_net_moves_closer():
     print("  [OK] 布线失败时自动小幅调整相关器件位置")
 
 
+def test_audit_via_copper_radius_overlap():
+    d = _base_data()
+    # 焊盘 U1.1 在 (500,150)，默认 20x20；过孔圆心在焊盘外 8mil，但铜皮半径 12 已压进焊盘
+    d["vias"].append({"id": "v2", "net": "GND", "x": 518, "y": 150, "dia": 24})
+    rules = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d))
+    assert not rules["via_on_pad"]["ok"], rules["via_on_pad"]
+    hit = rules["via_on_pad"]["items"][0]
+    assert hit["via"]["id"] == "v2" and hit["via"]["dia"] == 24.0, hit
+    assert hit["pad"]["designator"] == "U1", hit
+    # 圆心离焊盘 20mil > 过孔半径，才算不压
+    d2 = _base_data()
+    d2["vias"].append({"id": "v3", "net": "GND", "x": 530, "y": 150, "dia": 24})
+    rules2 = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d2))
+    assert rules2["via_on_pad"]["ok"], rules2["via_on_pad"]
+    print("  [OK] 过孔压焊盘按铜皮圆半径判定")
+
+
+def test_connector_labels_skip_power_and_ground():
+    d = {
+        "components": [
+            _comp("J1", 500, 250, 160, 120, _comp_pads([
+                ("1", "TXD", 470, 230), ("2", "GND", 500, 230),
+                ("3", "VCC3V3", 530, 230), ("4", "VBAT", 530, 270)])),
+        ],
+        "lines": [], "vias": [], "pours": [], "regions": [], "silk": [], "layers": [],
+    }
+    res = _with_stubs(lambda: pcb.label_connector_pins("sid", data=d, apply=False), d)
+    assert {p["net"] for p in res["planned"]} == {"TXD"}, res["planned"]
+    # audit 也不要求连接器电源/地焊盘标丝印：J1 只剩 GND 没标也应通过
+    d_audit = _base_data()
+    d_audit["silk"] = [s for s in d_audit["silk"] if s["id"] != "lb2"]  # 删 J2 的 GND 标
+    rules = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d_audit))
+    assert rules["connector_pin_labels"]["ok"], rules["connector_pin_labels"]
+    print("  [OK] 连接器电源/地焊盘不生成也不要求网络名丝印")
+
+
+def test_ca_board_balance_prefers_centered_envelope():
+    box = BOX
+    skew = {"designator": "U1", "x": 100, "y": 100,
+            "bbox": {"minX": 80, "minY": 80, "maxX": 120, "maxY": 120}, "pads": []}
+    center = {"designator": "U1", "x": 500, "y": 250,
+              "bbox": {"minX": 480, "minY": 230, "maxX": 520, "maxY": 270}, "pads": []}
+    cost_skew = pcb._ca_board_cost([skew], {}, set(), box)
+    cost_center = pcb._ca_board_cost([center], {}, set(), box)
+    assert cost_skew > 100 and cost_center < 1e-6, (cost_skew, cost_center)
+    # ca_place 真实势能会把偏在左下角的单器件往板中心拉
+    d = {"components": [_comp("R1", 100, 100, 40, 40, [])],
+         "lines": [], "vias": [], "pours": [], "regions": [], "silk": [], "layers": []}
+    res = _with_stubs(lambda: pcb.ca_place("sid", grid_step=200, stride=200, iterations=0), d)
+    assert "board_balance" in res["score"]["baseline"], res["score"]
+    assert res["score"]["planned"]["board_balance"] < res["score"]["baseline"]["board_balance"], res["score"]
+    assert res["planned"], res
+    print("  [OK] CA 布局含整板填充/居中势能")
+
+
+def test_pcb_resize_pads_planning_and_apply():
+    d = {
+        "components": [_comp("J1", 300, 200, 100, 60, [
+            {"number": "1", "net": "TXD", "x": 260, "y": 200, "layer": 1,
+             "pad": ["RECT", 40, 20, 4], "hole": 0, "id": "p1"},
+            {"number": "2", "net": "GND", "x": 260, "y": 230, "layer": 1,
+             "pad": ["ELLIPSE", 40, 40], "hole": ["ROUND", 20], "id": "p2"},
+        ])],
+        "lines": [], "vias": [], "pours": [], "regions": [], "silk": [], "layers": [],
+    }
+    res = _with_stubs(lambda: pcb.resize_pads(
+        "sid", items=[{"designator": "J1", "numbers": ["1"], "width": 30}], apply=False), d)
+    assert len(res["planned"]) == 1 and res["changed"] == 1, res
+    assert (res["planned"][0]["width"], res["planned"][0]["height"]) == (30.0, 20.0), res
+    # 通孔 20mil，目标 20x20 不满足 20+2*6 环宽 -> 跳过不改
+    bad = _with_stubs(lambda: pcb.resize_pads(
+        "sid", designator="J1", numbers=["2"], width=20, apply=False), d)
+    assert not bad["planned"] and bad["skipped"], bad
+    assert "环宽" in bad["skipped"][0]["error"] or "通孔" in bad["skipped"][0]["error"], bad
+    # ELLIPSE 只给 width 按直径同时改高
+    good = _with_stubs(lambda: pcb.resize_pads(
+        "sid", designator="J1", numbers=["2"], width=36, apply=False), d)
+    assert (good["planned"][0]["width"], good["planned"][0]["height"]) == (36.0, 36.0), good
+    # apply=true 才调用 EDA 修改并回读
+    calls = []
+    orig_inv, orig_snap = pcb._invoke, pcb.snapshot
+    def fake(sid, code, timeout=None):
+        calls.append((sid, code, timeout))
+        return [{"ok": True, "id": "p1", "pad": ["RECT", 30, 20, 4]}]
+    pcb._invoke = fake
+    pcb.snapshot = lambda sid: copy.deepcopy(d)
+    try:
+        applied = pcb.resize_pads("sid", designator="J1", numbers=["1"], width=30, apply=True)
+    finally:
+        pcb._invoke = orig_inv
+        pcb.snapshot = orig_snap
+    assert applied["applied"] and calls, applied
+    assert "pcb_PrimitivePad.modify" in calls[0][1] and "pcb_Document.save" in calls[0][1], calls[0]
+    print("  [OK] pcb_resize_pads 计算/环宽保护/回读调用")
+
+
+def test_pcb_remove_texts_and_vias():
+    d = _base_data()
+    d["components"][2]["pads"][0]["x"] = 100
+    # J1 是连接器，焊盘 net=TXD（信号）不删；J2 是连接器 GND，旁边 GND 标要删
+    res = _with_stubs(lambda: pcb.remove_texts("sid", connector_power_labels=True, apply=False), d)
+    assert [m["id"] for m in res["matched"]] == ["lb2"], res["matched"]
+    assert res["matched"][0]["reason"] == "connector_power_label", res
+    # 按文本删除只匹配 kind=text，不动位号属性
+    res2 = _with_stubs(lambda: pcb.remove_texts("sid", texts=["U1"], apply=False), d)
+    assert [m["id"] for m in res2["matched"]] == ["s1"], res2["matched"]
+    # 过孔删除：按铜皮半径命中焊盘
+    d2 = _base_data()
+    d2["vias"].append({"id": "v2", "net": "GND", "x": 518, "y": 150, "dia": 24})
+    d2["vias"].append({"id": "v3", "net": "GND", "x": 530, "y": 150, "dia": 24})
+    rv = _with_stubs(lambda: pcb.remove_vias("sid", on_pad=True, apply=False), d2)
+    assert {m["id"] for m in rv["matched"]} == {"v2"}, rv["matched"]
+    # apply=True 走 delete 并保存
+    calls = []
+    orig_inv, orig_snap = pcb._invoke, pcb.snapshot
+    def fake(sid, code, timeout=None):
+        calls.append(code)
+        return {"removed": ["lb2"], "failed": []}
+    pcb._invoke = fake
+    pcb.snapshot = lambda sid: copy.deepcopy(d)
+    try:
+        out = pcb.remove_texts("sid", ids=["lb2"])
+    finally:
+        pcb._invoke = orig_inv
+        pcb.snapshot = orig_snap
+    assert out["removed"] == ["lb2"] and calls, out
+    assert "pcb_PrimitiveString.delete" in calls[0] and "pcb_Document.save" in calls[0], calls[0]
+    print("  [OK] pcb_remove_texts / pcb_remove_vias 筛选与删除调用")
+
+
+def test_power_stubs_avoid_same_net_neighbor_pads():
+    pads = [
+        {"net": "GND", "th": False, "w": 20, "h": 20, "x": 100, "y": 100, "layer": 1},
+        {"net": "GND", "th": False, "w": 20, "h": 20, "x": 100, "y": 134, "layer": 1},
+    ]
+    stubs, vias = pcb._power_stubs(pads, {
+        "plane_nets": ["GND"], "box": {"minX": 0, "minY": 0, "maxX": 500, "maxY": 500}})
+    assert stubs and vias, (stubs, vias)
+    x, y = vias[0]["x"], vias[0]["y"]
+    assert abs(x - 100) > 20 or abs(y - 134) > 20, (x, y)
+    assert all(not (abs(v["x"] - o["x"]) < 10 + 12 + 4 and abs(v["y"] - o["y"]) < 10 + 12 + 4)
+               for v in vias for o in pads), vias
+    print("  [OK] 电源短线过孔避开同网络相邻焊盘")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0

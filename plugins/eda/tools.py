@@ -660,6 +660,37 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 timeout_ms=timeout_ms)
             return result if isinstance(result, dict) else _fail("重布线返回格式异常")
 
+        if tool_name == "sch_rect_list":
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            res = sch_layout.list_rectangles(
+                sid, schematic=args.get("schematic"), page=args.get("page"),
+                layout_frames_only=bool(args.get("layout_frames_only", False)))
+            return res if isinstance(res, dict) else _fail("读取矩形返回格式异常")
+
+        if tool_name == "sch_rect_remove":
+            ids = args.get("ids")
+            if ids is not None and (not isinstance(ids, list) or not ids):
+                return _fail("ids 必须是非空列表，或改用 layout_frames_only=true")
+            if not ids and not bool(args.get("layout_frames_only", False)):
+                return _fail("缺少 ids 或 layout_frames_only=true")
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
+            sys.path.insert(0, str(root))
+            import cortexia_sch_layout as sch_layout
+            timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
+            res = sch_layout.remove_rectangles(
+                sid, ids=ids,
+                layout_frames_only=bool(args.get("layout_frames_only", False)),
+                remove_titles=bool(args.get("remove_titles", True)),
+                schematic=args.get("schematic"), page=args.get("page"),
+                timeout_ms=timeout_ms)
+            return res if isinstance(res, dict) else _fail("删除矩形返回格式异常")
+
         if tool_name == "pcb_review":
             sid = str(args.get("session_id") or "").strip()
             if not sid:
@@ -811,6 +842,76 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                 return _attach_backup(_ok(**pcb.add_cutout(
                     sid, rect=args.get("rect"), outline=args.get("outline"), **opts)), backup)
             return _attach_backup(_ok(**pcb.add_holes(sid, args.get("holes") or [])), backup)
+
+        if tool_name == "pcb_resize_pads":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            items = args.get("items")
+            if items is not None:
+                if not isinstance(items, list):
+                    return _fail("items 必须是列表")
+                if not items:
+                    return _fail("缺少非空的 items，或改用 designator")
+            if items is None and not args.get("designator"):
+                return _fail("缺少 items 或 designator")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            keys = ("items", "designator", "numbers", "width", "height", "scale",
+                    "delta_width", "delta_height", "apply", "min_ring", "min_size")
+            opts = {k: args[k] for k in keys if args.get(k) is not None}
+            try:
+                return _ok(**pcb.resize_pads(sid, **opts))
+            except ValueError as exc:
+                return _fail(str(exc))
+
+        if tool_name == "pcb_remove_texts":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            ids = args.get("ids")
+            texts = args.get("texts")
+            if ids is not None and (not isinstance(ids, list) or not ids):
+                return _fail("ids 必须是非空列表（缺少要删除的文字 id）")
+            if texts is not None and (not isinstance(texts, list) or not texts):
+                return _fail("texts 必须是非空列表（缺少要匹配的文字内容）")
+            if not ids and not texts and not bool(args.get("connector_power_labels", False)):
+                return _fail("缺少 ids / texts / connector_power_labels=true 之一")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            keys = ("ids", "texts", "layer", "connector_power_labels", "apply")
+            opts = {k: args[k] for k in keys if args.get(k) is not None}
+            try:
+                return _ok(**pcb.remove_texts(sid, **opts))
+            except ValueError as exc:
+                return _fail(str(exc))
+
+        if tool_name == "pcb_remove_vias":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            ids = args.get("ids")
+            if ids is not None and (not isinstance(ids, list) or not ids):
+                return _fail("ids 必须是非空列表（缺少要删除的过孔 id）")
+            if not ids and not bool(args.get("on_pad", False)):
+                return _fail("缺少 ids 或 on_pad=true")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            keys = ("ids", "on_pad", "apply")
+            opts = {k: args[k] for k in keys if args.get(k) is not None}
+            try:
+                return _ok(**pcb.remove_vias(sid, **opts))
+            except ValueError as exc:
+                return _fail(str(exc))
 
         if tool_name == "pcb_visualize":
             sid = str(args.get("session_id") or "").strip()

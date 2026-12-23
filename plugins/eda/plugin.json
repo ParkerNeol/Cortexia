@@ -238,7 +238,7 @@
     },
     {
       "name": "sch_layout",
-      "description": "原理图功能分区重排 + 自动连线（导线优先）：按功能把器件分区（电源/主控/时钟/复位/调试/USB/LED/接口），分区从左到右按信号流排布，区内器件成行不重叠，每区画矩形框写功能名。默认 wire_first=true：同一分区内的信号网络自动正交布线（避开器件、标签和已有导线），跨区/超长/无法绕开的网络退为命名网络标签；电源和地网络用电源符号（朝上）/地符号（朝下）表示；所有悬空引脚自动标为非连接（打叉）。不给 groups 时按网络自动分区；给了 groups 就按指定分区。返回成员、框坐标、连线统计和执行错误。",
+      "description": "原理图功能分区重排 + 自动连线（导线优先）：按功能把器件分区（电源/主控/时钟/复位/调试/USB/LED/接口），分区从左到右按信号流排布，区内器件成行不重叠，每区画矩形框写功能名。画框前会清理旧分区框/孤立框和框内标题，避免重复画两套边框。默认 wire_first=true：所有能布通的信号网络（含跨分区）统一在全局路由网格上正交布线，避开器件、标签和已有导线；只有绕不开时才退为命名网络标签；电源和地网络用电源符号（朝上）/地符号（朝下）表示；所有悬空引脚自动标为非连接（打叉）。不给 groups 时按网络自动分区；给了 groups 就按指定分区。返回成员、框坐标、连线统计和执行错误。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -310,11 +310,11 @@
           },
           "clean_orphans": {
             "type": "boolean",
-            "description": "兼容旧参数（当前 sch_layout 会按网络整体重建标签/导线/符号，默认 true）"
+            "description": "清理旧分区框/孤立框及框内分区标题后再重画，默认 true"
           },
           "wire_first": {
             "type": "boolean",
-            "description": "导线优先：同区信号网络走导线，跨区等退为标签；false 时全部用网络标签，默认 true"
+            "description": "导线优先：能布通的信号网络（含跨区）都走导线，绕不开才退标签；false 时全部用网络标签，默认 true"
           },
           "auto_nc": {
             "type": "boolean",
@@ -327,7 +327,7 @@
     },
     {
       "name": "sch_audit",
-      "description": "审计原理图：器件重叠、网络标签互相压住、标签压器件、位号/值文字重叠、未连接且未打叉的引脚（unconnected_pins）、导线压器件/压标签/重复叠线（wire_overlap）、电源符号朝上/地符号朝下（power_ground_direction）。只读，返回逐条问题、计数和导线/标签/符号统计。重排或重布线后用它验收。",
+      "description": "审计原理图：器件重叠、网络标签互相压住、标签压器件、位号/值文字重叠、未连接且未打叉的引脚（unconnected_pins）、导线压器件/压标签/重复叠线（wire_overlap）、电源符号朝上/地符号朝下（power_ground_direction）、多个引脚的信号网络只贴标签没走导线（label_only_signal）、电源/地网络没有电源/地符号（power_ground_flags_missing）。只读，返回逐条问题、计数和导线/标签/符号统计。重排或重布线后用它验收。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -509,7 +509,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认自动小幅调整牵涉失败网络的器件位置（可传 layout_fixed 锁定器件、auto_adjust_layout=false 关闭）后重试，再决定是否升四层。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）每个焊盘加网络名丝印、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认自动小幅调整牵涉失败网络的器件位置（可传 layout_fixed 锁定器件、auto_adjust_layout=false 关闭）后重试，再决定是否升四层。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）信号焊盘加网络名丝印（电源/地焊盘不标）、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -595,7 +595,7 @@
     },
     {
       "name": "pcb_audit",
-      "description": "按基本规则审计当前 PCB：丝印不出板框、丝印不压焊盘、丝印之间不重叠（文字/位号之间，含位号压自身器件外框；不同器件的外框轮廓之间也查）、designator_near_component（位号离所属器件外框不超过 60mil）、connector_pin_labels（连接器每个焊盘旁要有网络名丝印，如 VIN_IN/GND/3V3）、过孔不压焊盘、过孔不打在丝印上、电感/磁珠下方禁布区（不铺铜、不走线、不过孔）、铺铜外沿严格贴板框线、同网过孔落在铺铜铜区内、文字方向统一（仅 0°/90°）、routing_complete（未布通的网，含电源/地及底层/内层铜皮，不再整网跳过）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值；失败项带 items：丝印/焊盘的图元 id、锚点 x/y、rotation、bbox，方便用 pcb_move_text / pcb_place_designators / pcb_label_pins 修正。只读。",
+      "description": "按基本规则审计当前 PCB：丝印不出板框、丝印不压焊盘、丝印之间不重叠（文字/位号之间，含位号压自身器件外框；不同器件的外框轮廓之间也查）、designator_near_component（位号离所属器件外框不超过 60mil）、connector_pin_labels（连接器信号焊盘旁要有网络名丝印，电源/地焊盘不要求标）、过孔不压焊盘（按过孔铜皮圆半径与焊盘矩形真实重叠判定，不只看圆心）、过孔不打在丝印上、电感/磁珠下方禁布区（不铺铜、不走线、不过孔）、铺铜外沿严格贴板框线、同网过孔落在铺铜铜区内、文字方向统一（仅 0°/90°）、routing_complete（未布通的网，含电源/地及底层/内层铜皮，不再整网跳过）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值；失败项带 items：丝印/焊盘的图元 id、锚点 x/y、rotation、bbox，方便用 pcb_move_text / pcb_place_designators / pcb_label_pins / pcb_remove_texts / pcb_resize_pads 修正。只读。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -920,7 +920,7 @@
     },
     {
       "name": "pcb_label_pins",
-      "description": "给连接器（位号前缀 J/CN/P/USB/CON/HDR/XH）的每个有网络焊盘旁自动加网络名丝印文字（如 VIN_IN/GND/3V3），方便打板后辨认针脚。已有同名且靠近焊盘/落在连接器外框内的文字不重复加；新文字自动找不压焊盘/丝印线/已有文字/器件外框且不出板框的位置。默认 apply=true 直接创建并保存。",
+      "description": "给连接器（位号前缀 J/CN/P/USB/CON/HDR/XH）的信号焊盘旁自动加网络名丝印文字（如 TXD/CC2/RESET），方便打板后辨认针脚。电源/地焊盘（VCC/VDD/VBUS/VBAT/GND 等）不标丝印：电源地走平面，连接器旁再标一堆 VCC/GND 只会挤占丝印。已有同名且靠近焊盘/落在连接器外框内的文字不重复加；新文字自动找不压焊盘/丝印线/已有文字/器件外框且不出板框的位置。默认 apply=true 直接创建并保存。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1063,7 +1063,7 @@
     },
     {
       "name": "pcb_layout",
-      "description": "列出板框与所有 PCB 器件的位置和占位（位号、x/y、旋转、外框 minX/minY/maxX/maxY、宽高、焊盘坐标与 bbox，单位 mil），以及 texts：丝印文字/位号字（id、kind=attr|text、text、key、锚点 x/y、rotation、bbox、parent）、cutouts（板框层内闭合轮廓=挖槽，带 bbox）、holes（独立安装孔/定位孔，带坐标和孔径）。挪器件/位号字前用它拿坐标，不要自己读 pad 属性。只读。",
+      "description": "列出板框与所有 PCB 器件的位置和占位（位号、x/y、旋转、外框 minX/minY/maxX/maxY、宽高、焊盘坐标、bbox、id、pad 形状和孔径，单位 mil），以及 texts：丝印文字/位号字（id、kind、text、key、layer、锚点 x/y、rotation、bbox）、cutouts 挖槽、holes 安装孔。挪器件/文字、改焊盘尺寸前先用它拿坐标和焊盘 id。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1109,7 +1109,7 @@
     },
     {
       "name": "pcb_ca_place",
-      "description": "PCB 候选布局：基于信号网连线代价优化器件位置；可传 groups（从原理图功能分区整理）和 relations（分区间软相对关系），同区靠近/区间方向只影响评分、不设硬距离。连接器（J/CN/P/USB 等）自动约束贴到板边外沿，并按焊盘重心推断插口朝外（Type-C 等接口开口朝板外）。默认不改板（apply=false）；先看 planned、score 与冲突再决定是否 apply=true。fixed 只用于用户明确要求不动的器件；不再默认核心居中或去耦距离约束。",
+      "description": "PCB 候选布局：基于信号网连线代价优化器件位置，并加入整板填充/居中势能（惩罚器件包络四边留白失衡与中心偏移，避免板框一角大片留空）；可传 groups（从原理图功能分区整理）和 relations（分区间软相对关系），同区靠近/区间方向只影响评分、不设硬距离。连接器（J/CN/P/USB 等）自动约束贴到板边外沿，并按焊盘重心推断插口朝外（Type-C 等接口开口朝板外）。默认不改板（apply=false）；先看 planned、score（含 board_balance）与冲突再决定是否 apply=true。fixed 只用于用户明确要求不动的器件；不再默认核心居中或去耦距离约束。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2011,6 +2011,258 @@
         ]
       },
       "risk": "readonly"
+    },
+    {
+      "name": "sch_rect_list",
+      "description": "列出当前原理图的矩形图元（id、左上角坐标、宽高、颜色、线宽、bbox），并用 is_layout_frame 标出哪些像分区框（颜色同分区色或线宽≈6）。排查分区框重复/孤立框时先调它，再把 id 交给 sch_rect_remove 删除。只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "layout_frames_only": {
+            "type": "boolean",
+            "description": "只返回疑似分区框的矩形，默认 false 返回全部矩形"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "sch_rect_remove",
+      "description": "删除原理图矩形图元（eda.sch_PrimitiveRectangle.delete，一次落盘），可按 ids 精确删，或 layout_frames_only=true 清理所有疑似分区框（重复画的边框、改版残留的孤立框）及框内分区标题文字（remove_titles，默认 true）。画框前由 sch_layout 自动调用同套逻辑；单独清理旧图时用它。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "要删除的矩形 primitiveId 列表（来自 sch_rect_list）"
+          },
+          "layout_frames_only": {
+            "type": "boolean",
+            "description": "true 时删除所有疑似分区框；与 ids 至少给一个"
+          },
+          "remove_titles": {
+            "type": "boolean",
+            "description": "同时删除被删框内的分区标题文字，默认 true"
+          },
+          "schematic": {
+            "type": "string",
+            "description": "原理图名称，默认当前板卡的原理图"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，默认第一页"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 120000"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_resize_pads",
+      "description": "调整 PCB 焊盘铜皮尺寸（pcb_PrimitivePad.modify 改 pad 形状，保留形状类型/孔径/旋转并回读保存）：用于把连接器焊盘适当缩小给过孔让位，或改大焊盘方便焊接。可按 items=[{id? 或 designator+numbers?, width?, height?, scale?, delta_width?, delta_height?}] 精确指定，也可顶层给 designator/numbers/width/height。ELLIPSE 只给 width 按直径同时改高；通孔焊盘强制保留环宽（新尺寸 ≥ 孔径+2*min_ring），SMD 不小于 min_size，不满足的进 skipped；多边形焊盘不支持自动改。apply=false 可先预览。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "items": {
+            "type": "array",
+            "description": "批量焊盘调整列表，每项给 id 或 designator（+numbers），以及 width/height 或 scale 或 delta_width/delta_height",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "焊盘 primitiveId（来自 pcb_layout）"
+                },
+                "designator": {
+                  "type": "string",
+                  "description": "器件位号，如 J1"
+                },
+                "numbers": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "焊盘号列表；省略=该器件所有焊盘"
+                },
+                "width": {
+                  "type": "number",
+                  "description": "目标宽/直径 mil"
+                },
+                "height": {
+                  "type": "number",
+                  "description": "目标高 mil"
+                },
+                "scale": {
+                  "type": "number",
+                  "description": "等比缩放系数，如 0.8"
+                },
+                "delta_width": {
+                  "type": "number",
+                  "description": "宽增量 mil（负数为缩小）"
+                },
+                "delta_height": {
+                  "type": "number",
+                  "description": "高增量 mil"
+                }
+              }
+            }
+          },
+          "designator": {
+            "type": "string",
+            "description": "单器件快捷方式：位号（与 items 二选一）"
+          },
+          "numbers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "配合 designator：焊盘号列表"
+          },
+          "width": {
+            "type": "number",
+            "description": "配合 designator/numbers：目标宽/直径 mil"
+          },
+          "height": {
+            "type": "number",
+            "description": "配合 designator/numbers：目标高 mil"
+          },
+          "scale": {
+            "type": "number",
+            "description": "配合 designator/numbers：等比缩放系数"
+          },
+          "delta_width": {
+            "type": "number",
+            "description": "配合 designator/numbers：宽增量 mil"
+          },
+          "delta_height": {
+            "type": "number",
+            "description": "配合 designator/numbers：高增量 mil"
+          },
+          "min_ring": {
+            "type": "number",
+            "description": "通孔最小环宽 mil，默认 6"
+          },
+          "min_size": {
+            "type": "number",
+            "description": "焊盘最小边长 mil，默认 6"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接修改并保存，false 只返回计划，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_remove_texts",
+      "description": "删除 PCB 丝印文字（只删 pcb_PrimitiveString，不动位号/属性字），用于清理重复标注、旧版连接器电源/地误标丝印等。可按 ids 精确删，texts 按文字内容匹配（可配 layer=3/4），或 connector_power_labels=true 自动找连接器电源/地焊盘旁的网络名丝印一并删。先 apply=false 预览 matched。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "丝印文字 primitiveId 列表（来自 pcb_layout texts）"
+          },
+          "texts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "按文字内容匹配，如 [\"GND\",\"VCC3V3\"]"
+          },
+          "layer": {
+            "type": "integer",
+            "enum": [
+              3,
+              4
+            ],
+            "description": "限定丝印层：3 顶层 / 4 底层，不填两层都匹配"
+          },
+          "connector_power_labels": {
+            "type": "boolean",
+            "description": "true 时额外删除连接器电源/地焊盘旁误标的网络名丝印"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接删除并保存，false 只返回匹配列表，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_remove_vias",
+      "description": "删除 PCB 过孔（pcb_PrimitiveVia.delete 并保存）：按 ids 精确删，或 on_pad=true 删除所有过孔铜皮圆压到任一焊盘（含同网络焊盘）的过孔，用于清理旧布线后重布。只删过孔本身，残留线段请配合 pcb_clear_routing/pcb_route 处理；先 apply=false 可预览 matched。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "过孔 primitiveId 列表"
+          },
+          "on_pad": {
+            "type": "boolean",
+            "description": "true 删除所有铜皮压到焊盘的过孔"
+          },
+          "apply": {
+            "type": "boolean",
+            "description": "true 直接删除并保存，false 只返回匹配列表，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high"
     }
   ]
 }
