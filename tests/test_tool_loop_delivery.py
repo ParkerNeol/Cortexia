@@ -152,6 +152,62 @@ def test_hardware_flow_nudges_until_done():
     print("  [OK] 硬件长流程中途停下会被推着做完")
 
 
+def test_hardware_unresolved_audit_nudged_until_clean():
+    queue = [
+        ("", [{"id": "a1", "name": "sch_layout", "input": {}}], ""),
+        ("完成：原理图排好了。", [], ""),  # 审计仍未通过 → 拉回继续修
+        ("", [{"id": "a2", "name": "sch_layout", "input": {"redo": 1}}], ""),
+        ("", [{"id": "p1", "name": "pcb_audit", "input": {}}], ""),
+        ("完成：剩下 connector_pin_labels 没修。", [], ""),  # PCB 审计未过 → 拉回
+        ("", [{"id": "p2", "name": "pcb_label_pins", "input": {}}], ""),
+        ("", [{"id": "p3", "name": "pcb_audit", "input": {}}], ""),
+        ("完成：原理图和 PCB 审计全部通过。", [], ""),
+    ]
+    ctx = {"sch": 0, "pcb": 0}
+    calls_seen = []
+
+    def fake_execute(name, tool_input):
+        calls_seen.append(name)
+        if name == "sch_layout":
+            ctx["sch"] += 1
+            if ctx["sch"] == 1:
+                return {"ok": True, "check": {"counts": {"wire_overlap": 3, "text_on_wire": 1}}}
+            return {"ok": True, "check": {"counts": {"wire_overlap": 0, "text_on_wire": 0}}}
+        if name == "pcb_audit":
+            ctx["pcb"] += 1
+            if ctx["pcb"] == 1:
+                return {"ok": True, "rules": [{"rule": "connector_pin_labels", "ok": False}]}
+            return {"ok": True, "rules": [{"rule": "connector_pin_labels", "ok": True}]}
+        return {"ok": True}
+
+    responses = list(queue)
+    seen_msgs = []
+
+    def fake_llm(cfg_, system_prompt, messages, tools, requires_vision=False, **kwargs):
+        seen_msgs.append(messages[-1]["content"] if messages else "")
+        if not responses:
+            return "没有更多脚本", [], ""
+        return responses.pop(0)
+
+    original_llm = cx.call_llm_with_tools
+    cx.call_llm_with_tools = fake_llm
+    try:
+        text, trace = cx.run_tool_loop(
+            {"tool_loop": {"hardware_max_tool_calls": 100}},
+            "system", "用户消息：帮我设计一个555方波脉冲发生器电路板", [{"name": "dummy"}],
+            fake_execute, max_steps=20,
+        )
+    finally:
+        cx.call_llm_with_tools = original_llm
+    assert calls_seen == ["sch_layout", "sch_layout", "pcb_audit", "pcb_label_pins", "pcb_audit"], calls_seen
+    nudge_texts = [m for m in seen_msgs if "审计还有未通过" in str(m)]
+    assert any("wire_overlap=3" in t for t in nudge_texts), nudge_texts
+    assert any("connector_pin_labels" in t for t in nudge_texts), nudge_texts
+    assert any("可固化方法" in t for t in nudge_texts), nudge_texts
+    assert "全部通过" in text, text
+    print("  [OK] 审计未通过时不允许收尾，拉回继续修")
+
+
 def test_hardware_spec_question_not_nudged():
     responses = [("5V 侧要多少安？隔离吗？", [], "")]
     text, trace, calls = _run(

@@ -2480,12 +2480,12 @@ def remove_vias(session_id: str, ids: list | None = None, on_pad: bool = False,
 
 
 def label_connector_pins(session_id: str, data: dict | None = None, apply: bool = True) -> dict:
-    """给连接器（J/CN/P/USB/CON/HDR/XH 前缀）的信号焊盘加网络名丝印，方便打板后辨针脚。
+    """给连接器（J/CN/P/USB/CON/HDR/XH 前缀）的所有网络焊盘加网络名丝印。
 
-    电源/地焊盘（VCC/VDD/VBUS/VBAT/GND 等）不标丝印：电源地走平面，连接器旁再标
-    一堆 VCC/GND 只会挤占丝印。已有同名、同层、靠近该焊盘或落在连接器外框内的文字
-    不重复加。新文字选在焊盘或连接器外框旁的空位（不压焊盘/丝印线/已有文字、不出
-    板框），默认字号 25。
+    包括电源/地焊盘（VCC/VDD/VBUS/VBAT/GND 等）：排针的 GND 脚也要标出来，
+    使用者才能一眼看出这个排针每个脚是电源、地还是信号、排针整体怎么接。
+    已有同名、同层、靠近该焊盘或落在连接器外框内的文字不重复加。新文字选在焊盘
+    或连接器外框旁的空位（不压焊盘/丝印线/已有文字、不出板框），默认字号 25。
     """
     data = data or snapshot(session_id)
     if not isinstance(data, dict) or not data.get("components"):
@@ -2522,8 +2522,7 @@ def label_connector_pins(session_id: str, data: dict | None = None, apply: bool 
         cbox = c.get("bbox")
         if not cbox:
             continue
-        for p in [q for q in c.get("pads", [])
-                  if q.get("net") and not _is_power_or_ground_net(q.get("net"))]:
+        for p in [q for q in c.get("pads", []) if q.get("net")]:
             net = str(p["net"])
             pra = _pad_rect_util(p)
             try:
@@ -4522,8 +4521,6 @@ def audit_board(session_id: str) -> dict:
         conn_checked += 1
         for p in net_pads:
             net = str(p["net"])
-            if _is_power_or_ground_net(net):
-                continue
             want = net.strip().lower()
             try:
                 pl = int(p.get("layer") or 1)
@@ -4543,9 +4540,9 @@ def audit_board(session_id: str) -> dict:
                 pin_missing.append({"designator": des, "pad": _pad_info(p, des), "net": net,
                                     "expect_text": net})
     add("connector_pin_labels", not pin_missing,
-        (("连接器信号焊盘都有网络名丝印" if conn_checked else "板上没有连接器")
+        (("连接器所有网络焊盘（含电源/地）都有网络名丝印" if conn_checked else "板上没有连接器")
          if not pin_missing else
-         f"{len(pin_missing)} 个连接器信号焊盘缺少网络名丝印（电源/地焊盘不需要标）："
+         f"{len(pin_missing)} 个连接器焊盘缺少网络名丝印（含 GND/VCC 等电源地脚）："
          + "，".join(f"{it['designator']}.{it['pad']['number']}={it['net']}"
                      for it in pin_missing[:6])),
         len(pin_missing), pin_missing)

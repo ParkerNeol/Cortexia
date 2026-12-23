@@ -727,7 +727,7 @@ def test_audit_via_copper_radius_overlap():
     print("  [OK] 过孔压焊盘按铜皮圆半径判定")
 
 
-def test_connector_labels_skip_power_and_ground():
+def test_connector_labels_include_power_and_ground():
     d = {
         "components": [
             _comp("J1", 500, 250, 160, 120, _comp_pads([
@@ -737,13 +737,15 @@ def test_connector_labels_skip_power_and_ground():
         "lines": [], "vias": [], "pours": [], "regions": [], "silk": [], "layers": [],
     }
     res = _with_stubs(lambda: pcb.label_connector_pins("sid", data=d, apply=False), d)
-    assert {p["net"] for p in res["planned"]} == {"TXD"}, res["planned"]
-    # audit 也不要求连接器电源/地焊盘标丝印：J1 只剩 GND 没标也应通过
+    # 排针 GND / 电源脚也要标网络名丝印
+    assert {p["net"] for p in res["planned"]} == {"TXD", "GND", "VCC3V3", "VBAT"}, res["planned"]
+    # audit 同样要求 GND/VCC 焊盘有丝印：删 J2 的 GND 标必须报缺
     d_audit = _base_data()
-    d_audit["silk"] = [s for s in d_audit["silk"] if s["id"] != "lb2"]  # 删 J2 的 GND 标
+    d_audit["silk"] = [s for s in d_audit["silk"] if s["id"] != "lb2"]
     rules = _rules(_with_stubs(lambda: pcb.audit_board("sid"), d_audit))
-    assert rules["connector_pin_labels"]["ok"], rules["connector_pin_labels"]
-    print("  [OK] 连接器电源/地焊盘不生成也不要求网络名丝印")
+    assert not rules["connector_pin_labels"]["ok"], rules["connector_pin_labels"]
+    assert any(it["net"] == "GND" for it in rules["connector_pin_labels"]["items"])
+    print("  [OK] 连接器 GND/电源焊盘也生成并要求网络名丝印")
 
 
 def test_ca_board_balance_prefers_centered_envelope():

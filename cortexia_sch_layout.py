@@ -412,6 +412,30 @@ def _points_from_line(line) -> list[tuple[float, float]]:
     return out
 
 
+def _same_pt(a, b, tol: float = 0.6) -> bool:
+    return abs(float(a[0]) - float(b[0])) <= tol and abs(float(a[1]) - float(b[1])) <= tol
+
+
+def _line_segments(line) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """把 EDA 导线 line 还原成真实几何线段。
+
+    EDA 回读多段导线的 line 不是折线顶点序列，而是成对的线段端点：
+    ``[p1, p0, p2, p1, p3, p2]`` 表示 p0-p1、p1-p2、p2-p3。若按折线顺序取
+    相邻点会凭空多出 p0-p2、p1-p3 这类斜向假线段，审计会误报导线压器件。
+    写入时我们仍传折线顶点，_apply_js 原样写入即可。这里两种格式都兼容。
+    """
+    pts = _points_from_line(line)
+    if len(pts) < 2:
+        return []
+    if len(pts) == 2:
+        return [(pts[0], pts[1])]
+    n_pairs = len(pts) // 2
+    if len(pts) % 2 == 0 and n_pairs > 1 and all(
+            _same_pt(pts[2 * i + 1], pts[2 * i - 2]) for i in range(1, n_pairs)):
+        return [(pts[2 * i], pts[2 * i + 1]) for i in range(n_pairs)]
+    return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+
+
 def _pt_on_segment(pt, a, b, tol: float = 0.6) -> bool:
     x, y = float(pt[0]), float(pt[1])
     ax, ay = float(a[0]), float(a[1])
@@ -586,50 +610,42 @@ def resolve_pin_nets(components, labels, wires, flags):
         entry = wires_by_id.setdefault(wid, {"id": wid, "net": str(w.get("net") or "").strip(), "lines": []})
         if not entry["net"] and w.get("net"):
             entry["net"] = str(w.get("net")).strip()
-        pts = _points_from_line(w.get("line"))
-        if pts:
-            entry["lines"].append(pts)
+        segs = _line_segments(w.get("line"))
+        if segs:
+            entry["lines"].append(segs)
     wire_nodes = []
     for wid, entry in wires_by_id.items():
         node = ("wire", wid)
         uf.add(node)
         wire_nodes.append((node, entry))
-        allpts = [p for line in entry["lines"] for p in line]
+        allpts = [p for segs in entry["lines"] for seg in segs for p in seg]
         hit_pins = set()
         for px, py in allpts:
             for k in pins_at(px, py):
+                uf.union(node, k)
+                hit_pins.add(k)
+        # 引脚落在导线线段中段（T 型连接）也算连上
+        for k, _des, _idx, pin in pin_refs:
+            if k in hit_pins:
+                continue
+            pt = (float(pin.get("x") or 0), float(pin.get("y") or 0))
+            if any(_pt_on_segment(pt, a, b, 0.6)
+                   for segs in entry["lines"] for a, b in segs):
                 uf.union(node, k)
                 hit_pins.add(k)
 
     # 导线-导线：一条导线的顶点落在另一条线段（含端点）上即连通
     for i in range(len(wire_nodes)):
         node_a, entry_a = wire_nodes[i]
-        pts_a = [p for line in entry_a["lines"] for p in line]
+        pts_a = [p for segs in entry_a["lines"] for seg in segs for p in seg]
+        segs_a = [seg for segs in entry_a["lines"] for seg in segs]
         for j in range(i + 1, len(wire_nodes)):
             node_b, entry_b = wire_nodes[j]
-            pts_b = [p for line in entry_b["lines"] for p in line]
-            hit = False
-            for p in pts_a:
-                for line in entry_b["lines"]:
-                    for t in range(len(line) - 1):
-                        if _pt_on_segment(p, line[t], line[t + 1], 0.6):
-                            hit = True
-                            break
-                    if hit:
-                        break
-                if hit:
-                    break
+            pts_b = [p for segs in entry_b["lines"] for seg in segs for p in seg]
+            segs_b = [seg for segs in entry_b["lines"] for seg in segs]
+            hit = any(_pt_on_segment(p, a, b, 0.6) for p in pts_a for a, b in segs_b)
             if not hit:
-                for p in pts_b:
-                    for line in entry_a["lines"]:
-                        for t in range(len(line) - 1):
-                            if _pt_on_segment(p, line[t], line[t + 1], 0.6):
-                                hit = True
-                                break
-                        if hit:
-                            break
-                    if hit:
-                        break
+                hit = any(_pt_on_segment(p, a, b, 0.6) for p in pts_b for a, b in segs_a)
             if hit:
                 uf.union(node_a, node_b)
 
@@ -666,9 +682,9 @@ def resolve_pin_nets(components, labels, wires, flags):
         for k in pins_at(fx, fy, 0.8):
             uf.union(node, k)
         for wn, entry in wire_nodes:
-            for line in entry["lines"]:
-                if any(abs(p[0] - fx) <= 0.6 and abs(p[1] - fy) <= 0.6 for p in line):
-                    uf.union(node, wn)
+            if any(_pt_on_segment((fx, fy), a, b, 0.6)
+                   for segs in entry["lines"] for a, b in segs):
+                uf.union(node, wn)
 
     # 汇总名称候选：标签/网络符号优先于导线自动网络名
     root_names = {}
@@ -775,10 +791,45 @@ def _final_components(components, moves) -> list[dict]:
 
 
 def _flag_rect(flag) -> list[float]:
+    """网络符号的包围盒，跟 rotation 一致（实测：Power 0 朝上、90 朝左、180 朝下、270 朝右；
+    Ground 0 朝下、90 朝右、180 朝上、270 朝左）。"""
     x, y = float(flag.get("x") or 0), float(flag.get("y") or 0)
+    try:
+        rot = int(round(float(flag.get("rotation") or 0))) % 360
+    except (TypeError, ValueError):
+        rot = 0
     if flag.get("type") == "Power":
-        return [x - 7.0, y + 2.0, x + 7.0, y + 12.0]
-    return [x - 12.0, y - 20.0, x + 12.0, y - 7.0]
+        # Power 符号本体沿 rotation 方向伸出（0=上）
+        if rot == 0:
+            return [x - 7.0, y + 4.0, x + 7.0, y + 14.0]
+        if rot == 90:
+            return [x - 14.0, y - 7.0, x - 4.0, y + 7.0]
+        if rot == 180:
+            return [x - 7.0, y - 14.0, x + 7.0, y - 4.0]
+        return [x + 4.0, y - 7.0, x + 14.0, y + 7.0]
+    # Ground / AnalogGround / ProtectGround：0 朝下
+    if rot == 0:
+        return [x - 12.0, y - 20.0, x + 12.0, y - 7.0]
+    if rot == 90:
+        return [x + 7.0, y - 12.0, x + 20.0, y + 12.0]
+    if rot == 180:
+        return [x - 12.0, y + 7.0, x + 12.0, y + 20.0]
+    return [x - 20.0, y - 12.0, x - 7.0, y + 12.0]
+
+
+def _flag_rotation_for_pin(kind: str, pin_rotation) -> int:
+    """让符号本体沿引脚朝外的方向伸出。
+
+    实测 addNetFlag 的 rotation 与本体方向：Power 0 朝上、每 +90 逆时针转；
+    Ground 0 朝下、每 +90 逆时针转。引脚 rotation 约定 0 右 / 90 上 / 180 左 / 270 下。
+    """
+    try:
+        pro = int(round(float(pin_rotation or 0))) % 360
+    except (TypeError, ValueError):
+        pro = 0
+    if kind == "power":
+        return (pro - 90) % 360
+    return (pro + 90) % 360
 
 
 def _build_labels(reqs):
@@ -1052,7 +1103,7 @@ def plan_connections(components, moves, zones, pin_nets, nets,
                 "AnalogGround" if "AGND" in net.upper() else "Ground")
             flags.append({
                 "type": ftype, "net": net, "x": ax, "y": ay,
-                "rotation": 0, "mirror": False,
+                "rotation": _flag_rotation_for_pin(kind, rot), "mirror": False,
                 "designator": des, "pin_index": int(e["pin_index"]),
             })
             wires.append({"net": net, "line": [[round(px, 3), round(py, 3)], [ax, ay]],
@@ -1083,7 +1134,11 @@ def plan_connections(components, moves, zones, pin_nets, nets,
         xs = [float(p[3]["x"]) for p in pins]
         ys = [float(p[3]["y"]) for p in pins]
         span = (max(xs) - min(xs)) + (max(ys) - min(ys))
-        if wire_first:
+        # 跨分区网络一律用命名网络标签：不同分区之间不拉长导线，版面更干净，
+        # 每一端就近贴标签靠网络名连通（EDA 同名标签自动同网）。
+        zset = {zone_by_des.get(str(des)) for _n, des, _i, _p in pins}
+        cross_zone = len(zset) > 1
+        if wire_first and not cross_zone:
             wire_candidates.append((span, net, pins))
         else:
             label_reqs.extend(pins)
@@ -1100,6 +1155,14 @@ def plan_connections(components, moves, zones, pin_nets, nets,
         if bb:
             all_obs.append([bb[0] - ROUTE_CLEARANCE, bb[1] - ROUTE_CLEARANCE,
                             bb[2] + ROUTE_CLEARANCE, bb[3] + ROUTE_CLEARANCE])
+        # 位号/值文字占位也当障碍，导线不能压着器件名字走
+        base = comp.get("base_rect")
+        if base:
+            band = _text_band(base, comp.get("text_side") or "right",
+                              float(comp.get("text_width") or 20.0))
+            cx, cy = float(comp.get("x") or 0), float(comp.get("y") or 0)
+            all_obs.append([cx + band[0] - ROUTE_CLEARANCE, cy + band[1] - ROUTE_CLEARANCE,
+                            cx + band[2] + ROUTE_CLEARANCE, cy + band[3] + ROUTE_CLEARANCE])
     all_obs.extend(label_obs)
     for f in flags:
         all_obs.append(_flag_rect(f))
@@ -1607,10 +1670,13 @@ def layout_items(items: list[dict], max_width: float, gap: float = ITEM_GAP) -> 
 
 
 def pack_zones(zones: list[dict], max_width: float) -> None:
-    """把分区框按货架排开，保证互不重叠。就地写入 rect。"""
-    total = sum(_area(z["frame_local"]) for z in zones) or 1.0
+    """把分区框按货架排开，保证互不重叠。就地写入 rect。
+
+    max_width 是整张图允许的总宽度，放不下就换行（不能把所有分区横排成一行）。
+    未显式给上限时按 A4 可用宽度兜底，避免默认生成几千单位宽的假单行。
+    """
     if not max_width:
-        max_width = max(1200.0, min(4200.0, math.sqrt(total * 1.3)))
+        max_width = SHEET_SIZES["A4"][0] - 2 * SHEET_MARGIN
     x_cursor = 0.0
     y_top = 0.0
     row_h = 0.0
@@ -2118,26 +2184,21 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
 
     chosen_size = current_size
     plan = None
-    if origin is not None:
-        if page_size in SHEET_SIZES:
-            chosen_size = page_size
-        plan = plan_layout(components, groups, data, sheet_width=sheet_width,
-                           zone_width=zone_width, origin=origin)
+    candidates = ([page_size] if page_size in SHEET_SIZES
+                  else SHEET_ORDER[SHEET_ORDER.index(current_size):])
+    for size in candidates:
+        sw, sh = SHEET_SIZES[size]
+        cap = max(400.0, sw - 2 * SHEET_MARGIN)
+        usable_w = min(float(sheet_width), cap) if sheet_width else cap
+        org = origin if origin is not None else (SHEET_MARGIN, sh - SHEET_MARGIN)
+        candidate = plan_layout(components, groups, data, sheet_width=usable_w,
+                                zone_width=zone_width, origin=org)
+        plan = candidate
+        chosen_size = size
+        if _fits_sheet(candidate, size):
+            break
     else:
-        candidates = ([page_size] if page_size in SHEET_SIZES
-                      else SHEET_ORDER[SHEET_ORDER.index(current_size):])
-        for size in candidates:
-            sw, sh = SHEET_SIZES[size]
-            usable_w = sheet_width or max(400.0, sw - 2 * SHEET_MARGIN)
-            candidate = plan_layout(components, groups, data, sheet_width=usable_w,
-                                    zone_width=zone_width,
-                                    origin=(SHEET_MARGIN, sh - SHEET_MARGIN))
-            plan = candidate
-            chosen_size = size
-            if _fits_sheet(candidate, size):
-                break
-        else:
-            warnings.append(f"内容超出 {chosen_size} 图幅，可能需要拆页或继续缩小器件间距")
+        warnings.append(f"内容超出 {chosen_size} 图幅，可能需要拆页或继续缩小器件间距")
 
     if _fits_sheet(plan, chosen_size):
         warning_box = None
@@ -2389,17 +2450,62 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
             if inter == "overlap":
                 problems.append({"kind": "wire_overlap", "a": net_a, "b": net_b})
 
-    # 导线优先原则：多脚信号网不能只用标签短线（标签引线不算导线连接）；
-    # 电源/地网络应有电源/地符号，而不是全用命名标签。
+    # 位号/值文字不要碰导线或电源地符号
+    flag_rects = []
+    for fl in flags:
+        bb = fl.get("bbox")
+        if isinstance(bb, dict):
+            try:
+                flag_rects.append((str(fl.get("net") or fl.get("id") or ""),
+                                   [float(bb["minX"]), float(bb["minY"]),
+                                    float(bb["maxX"]), float(bb["maxY"])]))
+            except (KeyError, TypeError, ValueError):
+                pass
+        else:
+            flag_rects.append((str(fl.get("net") or fl.get("id") or ""), _flag_rect(fl)))
+    for t in texts:
+        trect = t["rect"]
+        for net, seg, _wid in wire_segs:
+            if _seg_intersects_rect(seg[0], seg[1], trect):
+                problems.append({"kind": "text_on_wire", "a": t["name"], "b": net})
+        for fnet, frect in flag_rects:
+            if _overlap(trect, frect, margin=0.5):
+                problems.append({"kind": "text_on_symbol", "a": t["name"], "b": fnet})
+
+    # 导线优先原则：同分区多脚信号网用导线；跨分区网络用同名网络标签连接，
+    # 不再拉跨区导线，所以跨分区网只贴标签不算问题。
     net_places = {}
     for (des, idx), net in pin_nets.items():
         if net:
             net_places.setdefault(str(net), set()).add(str(des))
     routed_wire_nets = {str(w.get("net") or "") for w in wires
                         if w.get("id") not in leader_ids and w.get("net")}
+    comp_by_des = {str(c.get("designator") or ""): c for c in components}
+    zone_frames = []
+    for rect in data.get("rectangles") or []:
+        if not rectangle_is_layout_frame(rect):
+            continue
+        bb = _rect_bbox(rect)
+        if bb:
+            zone_frames.append(bb)
+
+    def _comp_zone(comp):
+        if not zone_frames:
+            return None
+        x, y = float(comp.get("x") or 0), float(comp.get("y") or 0)
+        for zi, bb in enumerate(zone_frames):
+            if bb[0] - 2 <= x <= bb[2] + 2 and bb[1] - 2 <= y <= bb[3] + 2:
+                return zi
+        return None
+
     for net, places in sorted(net_places.items()):
         if len(places) < 2 or _net_kind(net) in ("power", "gnd"):
             continue
+        if zone_frames:
+            zs = {_comp_zone(comp_by_des[d]) for d in places if d in comp_by_des}
+            known = {z for z in zs if z is not None}
+            if len(known) > 1 or (known and None in zs):
+                continue
         if net not in routed_wire_nets:
             problems.append({"kind": "label_only_signal", "a": net, "b": len(places)})
     power_nets = sorted({str(n) for n in pin_nets.values()
@@ -2409,7 +2515,9 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
         if net not in flag_nets:
             problems.append({"kind": "power_ground_flags_missing", "a": net, "b": "flag"})
 
-    # 电源符号朝上 / 地符号朝下
+    # 电源/地符号方向：允许按所在引脚侧旋转（上/下/左/右都行），
+    # 只要符号本体朝 rotation 指定的方向伸出、不反向压在引脚/导线上即可。
+    _dir_table = {0: (0.0, 1.0), 90: (-1.0, 0.0), 180: (0.0, -1.0), 270: (1.0, 0.0)}
     for fl in flags:
         net = str(fl.get("net") or "")
         kind = _net_kind(net)
@@ -2420,16 +2528,21 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
             rot = int(round(float(fl.get("rotation") or 0))) % 360
         except (TypeError, ValueError):
             rot = 0
-        if rot != 0:
+        if rot not in _dir_table:
             bad = True
         bb = fl.get("bbox")
         if not bad and bb:
-            cy = (float(bb["minY"]) + float(bb["maxY"])) / 2.0
-            ay = float(fl.get("y") or 0)
-            if kind == "power" and cy <= ay:
-                bad = True
-            if kind == "gnd" and cy >= ay:
-                bad = True
+            try:
+                cx = (float(bb["minX"]) + float(bb["maxX"])) / 2.0
+                cy = (float(bb["minY"]) + float(bb["maxY"])) / 2.0
+                ax, ay = float(fl.get("x") or 0), float(fl.get("y") or 0)
+                ex, ey = _dir_table[rot]
+                if kind == "gnd":
+                    ex, ey = -ex, -ey
+                if (cx - ax) * ex + (cy - ay) * ey <= 0.0:
+                    bad = True
+            except (KeyError, TypeError, ValueError):
+                pass
         if bad:
             problems.append({"kind": "power_ground_direction", "a": net,
                              "b": fl.get("id")})
@@ -2462,6 +2575,8 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
             "label_on_component": sum(1 for p in problems if p["kind"] == "label_on_component"),
             "text_overlap": sum(1 for p in problems if p["kind"] == "text_overlap"),
             "text_on_component": sum(1 for p in problems if p["kind"] == "text_on_component"),
+            "text_on_wire": sum(1 for p in problems if p["kind"] == "text_on_wire"),
+            "text_on_symbol": sum(1 for p in problems if p["kind"] == "text_on_symbol"),
             "unconnected_pins": sum(1 for p in problems if p["kind"] == "unconnected_pin"),
             "wire_overlap": sum(1 for p in problems if p["kind"] == "wire_overlap"),
             "power_ground_direction": sum(1 for p in problems if p["kind"] == "power_ground_direction"),
@@ -2475,8 +2590,7 @@ def _audit_prepared(components: list[dict], labels: list[dict], data: dict) -> d
 
 
 def _wire_segments(line) -> list[tuple[tuple[float, float], tuple[float, float]]]:
-    pts = _points_from_line(line)
-    return [(pts[i], pts[i + 1]) for i in range(len(pts) - 1)]
+    return _line_segments(line)
 
 
 def _label_bbox(label: dict) -> list[float] | None:

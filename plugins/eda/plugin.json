@@ -238,7 +238,7 @@
     },
     {
       "name": "sch_layout",
-      "description": "原理图功能分区重排 + 自动连线（导线优先）：按功能把器件分区（电源/主控/时钟/复位/调试/USB/LED/接口），分区从左到右按信号流排布，区内器件成行不重叠，每区画矩形框写功能名。画框前会清理旧分区框/孤立框和框内标题，避免重复画两套边框。默认 wire_first=true：所有能布通的信号网络（含跨分区）统一在全局路由网格上正交布线，避开器件、标签和已有导线；只有绕不开时才退为命名网络标签；电源和地网络用电源符号（朝上）/地符号（朝下）表示；所有悬空引脚自动标为非连接（打叉）。不给 groups 时按网络自动分区；给了 groups 就按指定分区。返回成员、框坐标、连线统计和执行错误。",
+      "description": "原理图功能分区重排 + 自动连线（导线优先）：按功能把器件分区（电源/主控/时钟/复位/调试/USB/LED/接口），分区从左到右按信号流排布，区内器件成行不重叠，每区画矩形框写功能名。画框前会清理旧分区框/孤立框和框内标题，避免重复画两套边框。默认 wire_first=true：同分区能布通的信号网络在全局路由网格上正交布线，避开器件、位号/值文字、标签和已有导线；跨分区信号网络一律改用命名网络标签；电源和地网络按引脚方向旋转符号朝外（不强制朝上/朝下）；所有悬空引脚自动标为非连接（打叉）。分区宽度受图幅约束，放不下自动换行并升图幅。不给 groups 时按网络自动分区；给了 groups 就按指定分区。返回成员、框坐标、连线统计和执行错误。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -314,7 +314,7 @@
           },
           "wire_first": {
             "type": "boolean",
-            "description": "导线优先：能布通的信号网络（含跨区）都走导线，绕不开才退标签；false 时全部用网络标签，默认 true"
+            "description": "导线优先：同区信号网络走导线，跨区信号网络改用标签；false 时全部用网络标签，默认 true"
           },
           "auto_nc": {
             "type": "boolean",
@@ -327,7 +327,7 @@
     },
     {
       "name": "sch_audit",
-      "description": "审计原理图：器件重叠、网络标签互相压住、标签压器件、位号/值文字重叠、未连接且未打叉的引脚（unconnected_pins）、导线压器件/压标签/重复叠线（wire_overlap）、电源符号朝上/地符号朝下（power_ground_direction）、多个引脚的信号网络只贴标签没走导线（label_only_signal）、电源/地网络没有电源/地符号（power_ground_flags_missing）。只读，返回逐条问题、计数和导线/标签/符号统计。重排或重布线后用它验收。",
+      "description": "审计原理图：器件重叠、网络标签互相压住、标签压器件、位号/值文字重叠（text_overlap/text_on_component）、文字压导线（text_on_wire）/压器件符号（text_on_symbol）、未连接且未打叉的引脚（unconnected_pins）、导线压器件/压标签/重复叠线（wire_overlap）、电源/地符号方向（power_ground_direction，四方向均可，只报反向/非法角度）、同分区多脚信号网络只贴标签没走导线（label_only_signal，跨分区仅标签允许）、电源/地网络没有电源/地符号（power_ground_flags_missing）。只读，返回逐条问题、计数和导线/标签/符号统计。重排或重布线后用它验收。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -403,7 +403,7 @@
     },
     {
       "name": "sch_add_net_flags",
-      "description": "批量放置电源/地网络符号（Source API addNetFlag）。flags=[{type?, net, x, y, rotation?, mirror?}]，type 支持 Power/Ground/AnalogGround/ProtectGround，省略时按网络名推断；rotation=0 时电源符号朝上、地符号朝下。注意符号引脚要与导线端点或引脚相连，避免直接压在其他引脚上。",
+      "description": "批量放置电源/地网络符号（Source API addNetFlag）。flags=[{type?, net, x, y, rotation?, mirror?}]，type 支持 Power/Ground/AnalogGround/ProtectGround，省略时按网络名推断；rotation 语义：Power 0 朝上、90 朝左、180 朝下、270 朝右；Ground 0 朝下、90 朝右、180 朝上、270 朝左，可按引脚方向旋转。注意符号引脚要与导线端点或引脚相连，避免直接压在其他引脚上。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -467,7 +467,7 @@
     },
     {
       "name": "sch_route_nets",
-      "description": "按现有网络重新自动连线（不移动器件）：清理旧标签/导线/网络符号后，同区信号网络用正交导线连接，跨区或单脚网络用命名标签，电源/地用电源/地符号（上/下），悬空脚自动打叉。适合零件已经摆好、只想把手动连线换成导线优先的场景；整体重排请用 sch_layout。",
+      "description": "按现有网络重新自动连线（不移动器件）：清理旧标签/导线/网络符号后，同区信号网络用正交导线连接，跨区或单脚网络用命名标签，电源/地用电源/地符号（按引脚方向旋转朝外），悬空脚自动打叉。适合零件已经摆好、只想把手动连线换成导线优先的场景；整体重排请用 sch_layout。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -509,7 +509,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认自动小幅调整牵涉失败网络的器件位置（可传 layout_fixed 锁定器件、auto_adjust_layout=false 关闭）后重试，再决定是否升四层。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）信号焊盘加网络名丝印（电源/地焊盘不标）、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认自动小幅调整牵涉失败网络的器件位置（可传 layout_fixed 锁定器件、auto_adjust_layout=false 关闭）后重试，再决定是否升四层。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）所有网络焊盘（含 GND/VCC 等电源地脚）加网络名丝印、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -595,7 +595,7 @@
     },
     {
       "name": "pcb_audit",
-      "description": "按基本规则审计当前 PCB：丝印不出板框、丝印不压焊盘、丝印之间不重叠（文字/位号之间，含位号压自身器件外框；不同器件的外框轮廓之间也查）、designator_near_component（位号离所属器件外框不超过 60mil）、connector_pin_labels（连接器信号焊盘旁要有网络名丝印，电源/地焊盘不要求标）、过孔不压焊盘（按过孔铜皮圆半径与焊盘矩形真实重叠判定，不只看圆心）、过孔不打在丝印上、电感/磁珠下方禁布区（不铺铜、不走线、不过孔）、铺铜外沿严格贴板框线、同网过孔落在铺铜铜区内、文字方向统一（仅 0°/90°）、routing_complete（未布通的网，含电源/地及底层/内层铜皮，不再整网跳过）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值；失败项带 items：丝印/焊盘的图元 id、锚点 x/y、rotation、bbox，方便用 pcb_move_text / pcb_place_designators / pcb_label_pins / pcb_remove_texts / pcb_resize_pads 修正。只读。",
+      "description": "按基本规则审计当前 PCB：丝印不出板框、丝印不压焊盘、丝印之间不重叠（文字/位号之间，含位号压自身器件外框；不同器件的外框轮廓之间也查）、designator_near_component（位号离所属器件外框不超过 60mil）、connector_pin_labels（连接器所有网络焊盘含电源/地旁都要有网络名丝印）、过孔不压焊盘（按过孔铜皮圆半径与焊盘矩形真实重叠判定，不只看圆心）、过孔不打在丝印上、电感/磁珠下方禁布区（不铺铜、不走线、不过孔）、铺铜外沿严格贴板框线、同网过孔落在铺铜铜区内、文字方向统一（仅 0°/90°）、routing_complete（未布通的网，含电源/地及底层/内层铜皮，不再整网跳过）、pad_short（异网焊盘重叠）、component_overlap（两轴都超 30mil 的外框重叠）。返回逐条 ok/测量值；失败项带 items：丝印/焊盘的图元 id、锚点 x/y、rotation、bbox，方便用 pcb_move_text / pcb_place_designators / pcb_label_pins / pcb_remove_texts / pcb_resize_pads 修正。只读。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -920,7 +920,7 @@
     },
     {
       "name": "pcb_label_pins",
-      "description": "给连接器（位号前缀 J/CN/P/USB/CON/HDR/XH）的信号焊盘旁自动加网络名丝印文字（如 TXD/CC2/RESET），方便打板后辨认针脚。电源/地焊盘（VCC/VDD/VBUS/VBAT/GND 等）不标丝印：电源地走平面，连接器旁再标一堆 VCC/GND 只会挤占丝印。已有同名且靠近焊盘/落在连接器外框内的文字不重复加；新文字自动找不压焊盘/丝印线/已有文字/器件外框且不出板框的位置。默认 apply=true 直接创建并保存。",
+      "description": "给连接器（位号前缀 J/CN/P/USB/CON/HDR/XH）的所有网络焊盘（含 VCC/VDD/VBUS/VBAT/GND 等电源/地脚）旁自动加网络名丝印文字（如 TXD/CC2/RESET/GND），方便打板后辨认针脚功能。已有同名且靠近焊盘/落在连接器外框内的文字不重复加；新文字自动找不压焊盘/丝印线/已有文字/器件外框且不出板框的位置。默认 apply=true 直接创建并保存。",
       "input_schema": {
         "type": "object",
         "properties": {

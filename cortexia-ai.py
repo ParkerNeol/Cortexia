@@ -1171,15 +1171,68 @@ def _is_hardware_design_task(text: str) -> bool:
 
 
 def _stalled_hardware(text: str) -> bool:
-    """模型在硬件流程中途停下：承诺下一步、要用户给料号、问要不要继续。"""
+    """模型在硬件流程中途停下：承诺下一步、要用户给料号、问要不要继续，或自报未解决项。"""
     text = text or ""
     if re.search(r"(下一轮|下一步|接下来|随后|这一轮没做完|这轮没做完|本轮没做完)", text):
+        return True
+    if re.search(r"(未解决项|残留.{0,10}(问题|项)|还有.{0,10}未解决|仍有.{0,10}(未通过|问题))", text):
         return True
     return bool(re.search(
         r"(卡点|缺.{0,6}(编号|料号|型号|器件)|请.{0,4}(提供|给)|先生给|"
         r"要不要|还是先|先.{0,6}再继续)",
         text,
     ))
+
+
+def _audit_failure_from_tool(name: str, result) -> tuple[str | None, str | None]:
+    """从 sch/pcb 审计类工具结果里提取未通过项。
+
+    返回 (scope, detail)：scope 为 "sch"/"pcb"；detail 为空串表示已通过（清除未解决状态），
+    非空表示仍未解决的项摘要；None 表示这个工具结果不携带审计状态。
+    """
+    if not isinstance(result, dict):
+        return None, None
+    if name in ("sch_audit", "sch_layout", "sch_route_nets"):
+        check = result if name == "sch_audit" else (result.get("check") or {})
+        if not isinstance(check, dict):
+            return None, None
+        counts = check.get("counts")
+        if not isinstance(counts, dict):
+            return None, None
+        bad = {}
+        for k, v in counts.items():
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                continue
+            if n > 0:
+                bad[k] = n
+        if bad:
+            detail = ", ".join(f"{k}={v}" for k, v in sorted(bad.items()))
+            return "sch", detail
+        return "sch", ""
+    if name == "pcb_audit":
+        rules = result.get("rules")
+        if isinstance(rules, list) and rules:
+            failed = [r for r in rules if isinstance(r, dict) and not r.get("ok")]
+            if failed:
+                detail = ", ".join(str(r.get("rule") or "?") for r in failed[:8])
+                return "pcb", detail
+            return "pcb", ""
+        return None, None
+    if name == "pcb_review":
+        audit = result.get("audit")
+        if isinstance(audit, dict) and isinstance(audit.get("failed"), list):
+            failed = audit.get("failed") or []
+            if failed:
+                detail = ", ".join(
+                    str(x.get("rule") or "?") if isinstance(x, dict) else str(x)
+                    for x in failed[:8])
+                return "pcb", detail
+            if isinstance(audit.get("passed"), int) and isinstance(audit.get("total"), int):
+                return "pcb", ""
+        return None, None
+    return None, None
 
 
 _DELIVERY_NUDGE = (
@@ -1207,6 +1260,16 @@ _HW_CONTINUATION_NUDGE = (
 _VERIFY_NUDGE = (
     "写入工具已成功返回。现在必须回读改动点：用 read_file / grep_search，"
     "或用 execute_command 跑 git diff，确认内容真的落盘，再回答用户。"
+)
+_HW_UNRESOLVED_NUDGE = (
+    "审计还有未通过的项：{detail}。不要带着未解决项交付。"
+    "继续找办法修：原理图问题优先重跑 sch_layout / sch_route_nets（跨分区信号改用网络标签、"
+    "同分区信号用导线、电源/地符号按引脚方向旋转、标签避让器件和导线），"
+    "PCB 按失败项用 pcb_place / pcb_move_text / pcb_label_pins / pcb_route 修完；"
+    "每次修改后重新跑 sch_audit / pcb_audit / pcb_review(stage=after)，直到 counts 全 0、"
+    "审计全过。现有工具覆盖不到而用手工 eda_invoke 或新逻辑解决时，最终汇报里单独加"
+    "「可固化方法」一节：写明问题 → 解决办法 → 建议固化到哪个工具。"
+    "只有证明确实是工具/EDA 做不到的硬约束才作为未解决项汇报，并列出已尝试过的办法。"
 )
 _HW_FLOW_NUDGE = (
     "这是硬件设计长流程，不要在中途停下汇报或问「要不要继续」。"
@@ -1734,6 +1797,8 @@ def run_tool_loop(
     fail_streak: dict[str, int] = {}
     strategy_blocked: set[str] = set()
     strategy_nudged: set[str] = set()
+    hw_audit_fail: dict[str, str] = {"sch": "", "pcb": ""}
+    hw_audit_nudges = 0
 
     step = 0
     while True:
@@ -1795,6 +1860,18 @@ def run_tool_loop(
                     continue
                 return _EMPTY_RESPONSE_FALLBACK.format(calls=total_calls), trace
             empty_retries = 0
+            # 硬件流程：审计还有未通过项时不能结束交付，拉回去继续修
+            if hardware_flow:
+                unresolved = [f"{scope}: {detail}"
+                              for scope, detail in hw_audit_fail.items() if detail]
+                if unresolved and hw_audit_nudges < HW_FLOW_NUDGE_LIMIT:
+                    hw_audit_nudges += 1
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({
+                        "role": "user",
+                        "content": _HW_UNRESOLVED_NUDGE.format(detail="；".join(unresolved)),
+                    })
+                    continue
             # 硬件设计长流程中途停下 → 拉回继续做，别把进度汇报当最终回答
             if (hardware_flow and hw_nudges < HW_FLOW_NUDGE_LIMIT
                     and _stalled_hardware(text)):
@@ -1862,6 +1939,10 @@ def run_tool_loop(
                 except Exception as exc:
                     result = {"error": f"{name} 执行失败: {exc}"}
             trace.append({"name": name, "input": tool_input, "result": result})
+            if hardware_flow:
+                scope, detail = _audit_failure_from_tool(name, result)
+                if scope and detail is not None:
+                    hw_audit_fail[scope] = detail
             if executed:
                 fail_streak[name] = (fail_streak.get(name, 0) + 1
                                      if _result_failed(result) else 0)

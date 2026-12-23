@@ -254,7 +254,14 @@ def test_plan_connections_wire_first():
     assert seg[0][1] == seg[1][1] or seg[0][0] == seg[1][0]
     assert seg[0] == [110.0, 100.0] and seg[1] == [190.0, 100.0], seg
     types = {(f["net"], f["type"], f["rotation"]) for f in conn["flags"]}
-    assert ("VCC3V3", "Power", 0) in types and ("GND", "Ground", 0) in types, types
+    # 符号按引脚朝外方向旋转：左引脚(180)的 Power 转 90 朝左，右引脚(0)的 Ground 转 90 朝右
+    assert ("VCC3V3", "Power", 90) in types and ("GND", "Ground", 90) in types, types
+    by_net = {f["net"]: f for f in conn["flags"]}
+    for net, outward in (("VCC3V3", -1), ("GND", 1)):
+        f = by_net[net]
+        r = sl._flag_rect(f)
+        acx = (r[0] + r[2]) / 2.0 - f["x"]
+        assert acx * outward > 0, (net, r, f)
     # 每个电源/地符号都通过短导线接到引脚
     stub_nets = {w["net"] for w in conn["wires"] if w.get("kind") == "flag_stub"}
     assert {"VCC3V3", "GND"} <= stub_nets
@@ -263,23 +270,26 @@ def test_plan_connections_wire_first():
     assert not any(d == "R1" or d == "R2" for d, _p in nc), nc
 
 
-def test_plan_connections_cross_zone_still_wire_first():
+def test_plan_connections_cross_zone_uses_labels():
     comps, labels = _conn_fixture()
     pn, nets, _w = sl.resolve_pin_nets(comps, labels, [], [])
     zones = [{"name": "主控", "members": ["R1"], "frame": [0, 0, 150, 150]},
              {"name": "接口", "members": ["R2", "R3"], "frame": [180, 0, 360, 150]}]
     conn = sl.plan_connections(comps, [], zones, pn, nets)
-    # 跨区不再强制退标签：全局路由能布通就用导线
-    assert conn["stats"]["wire_nets"] == 1, conn["stats"]
-    assert conn["stats"]["labels"] == 0, conn["labels"]
+    # 跨分区网络不拉跨区导线，两端各自贴同名网络标签
+    assert conn["stats"]["wire_nets"] == 0, conn["stats"]
+    assert conn["stats"]["label_nets"] == 1, conn["stats"]
     route = [w for w in conn["wires"] if w.get("kind") == "route"]
-    assert len(route) == 1 and route[0]["net"] == "A", route
-    assert route[0]["line"][0] == [110.0, 100.0] and route[0]["line"][-1] == [190.0, 100.0], route
-    # wire_first=False 时同区也退标签
+    assert route == [], route
+    assert {(l["designator"], l["net"]) for l in conn["labels"]} == {("R1", "A"), ("R2", "A")}
+    # 同区网络仍用导线
     zones1 = [{"name": "电源", "members": ["R1", "R2", "R3"], "frame": [-20, -40, 340, 160]}]
-    conn2 = sl.plan_connections(comps, [], zones1, pn, nets, wire_first=False)
-    assert conn2["stats"]["wire_nets"] == 0
-    assert {l["designator"] for l in conn2["labels"]} == {"R1", "R2"}
+    conn2 = sl.plan_connections(comps, [], zones1, pn, nets)
+    assert conn2["stats"]["wire_nets"] == 1 and conn2["stats"]["label_nets"] == 0, conn2["stats"]
+    # wire_first=False 时同区也退标签
+    conn3 = sl.plan_connections(comps, [], zones1, pn, nets, wire_first=False)
+    assert conn3["stats"]["wire_nets"] == 0
+    assert {l["designator"] for l in conn3["labels"]} == {"R1", "R2"}
 
 
 def test_layout_frame_detection_and_title_cleanup():
@@ -330,7 +340,7 @@ def test_audit_unconnected_wire_and_flag_direction():
     c["body_rect"] = [-15, -10, 15, 10]
     c["rect"] = c["body_rect"]
     data = {
-        "wires": [{"id": "w1", "net": "SIG", "line": [[85, 100], [115, 100]]}],
+        "wires": [{"id": "w1", "net": "SIG", "line": [[85, 103], [115, 103]]}],
         "flags": [
             {"id": "f1", "net": "VCC3V3", "x": 50, "y": 200, "rotation": 0,
              "bbox": {"minX": 44, "minY": 204, "maxX": 56, "maxY": 210}},
@@ -344,11 +354,76 @@ def test_audit_unconnected_wire_and_flag_direction():
     assert out["counts"]["unconnected_pins"] == 2, out["counts"]
     assert out["counts"]["wire_overlap"] >= 1, out["counts"]
     assert out["counts"]["power_ground_direction"] == 1, out["counts"]
-    # 正确的导向不报错
-    data_ok = {"wires": [], "flags": data["flags"][:2]}
+    # 正确的导向不报错；地符号旋转 180 朝上（本体在锚点上方）也合法
+    data_ok = {"wires": [], "flags": data["flags"][:2] + [
+        {"id": "f4", "net": "GND", "x": 120, "y": 150, "rotation": 180,
+         "bbox": {"minX": 108, "minY": 156, "maxX": 132, "maxY": 172}}]}
     out2 = sl._audit_prepared([c], [], data_ok)
-    assert out2["counts"]["power_ground_direction"] == 0
+    assert out2["counts"]["power_ground_direction"] == 0, out2["counts"]
     assert out2["counts"]["unconnected_pins"] == 2
+
+def test_pack_zones_wraps_within_sheet():
+    zones = []
+    for i, (w, h) in enumerate([(475, 140), (854, 177), (961, 300), (631, 152), (593, 167)]):
+        zones.append({"name": f"Z{i}", "frame_local": [0.0, 0.0, w, h]})
+    sl.pack_zones(zones, max_width=1090.0)
+    ys = set()
+    for z in zones:
+        r = z["frame"]
+        assert r[0] >= -1e-6 and r[2] <= 1090.0 + 1e-6, r
+        ys.add(round(r[1], 3))
+    assert len(ys) > 1, "分区应换行，不能全横排一行"
+    # 默认不传宽度时也按 A4 可用宽度兜底，不会排成几千单位宽
+    zones2 = [{"name": f"Z{i}", "frame_local": [0.0, 0.0, 800.0, 150.0]} for i in range(4)]
+    sl.pack_zones(zones2, max_width=0)
+    assert max(z["frame"][2] for z in zones2) <= sl.SHEET_SIZES["A4"][0]
+
+
+def test_line_segments_eda_segment_pairs():
+    # EDA 回读格式：[p1,p0, p2,p1, p3,p2] = 三段：p0-p1, p1-p2, p2-p3
+    line = [[10, 0], [0, 0], [10, 10], [10, 0], [20, 10], [10, 10]]
+    segs = sl._line_segments(line)
+    assert len(segs) == 3, segs
+    assert segs[0] == ((10.0, 0.0), (0.0, 0.0)), segs
+    assert segs[1] == ((10.0, 10.0), (10.0, 0.0)), segs
+    assert segs[2] == ((20.0, 10.0), (10.0, 10.0)), segs
+    # 普通折线格式仍兼容
+    assert len(sl._line_segments([[0, 0], [10, 0], [10, 10]])) == 2
+
+
+def test_audit_cross_zone_label_only_and_text_on_wire():
+    c1 = _comp("R1", x=100, y=100, pins=[_c_pin(90, 100, 180, 1), _c_pin(110, 100, 0, 2)])
+    c2 = _comp("R2", x=300, y=100, pins=[_c_pin(290, 100, 180, 1), _c_pin(310, 100, 0, 2)])
+    for c in (c1, c2):
+        c["body_rect"] = [-8, -4, 8, 4]
+        c["rect"] = c["body_rect"]
+    labels = [
+        {"id": "l1", "net": "SIG", "x": 130, "y": 100, "rotation": 0, "bbox": None, "parentId": None, "pinIndex": 1},
+        {"id": "l2", "net": "SIG", "x": 330, "y": 100, "rotation": 0, "bbox": None, "parentId": None, "pinIndex": 1},
+    ]
+    c1["attached"] = [labels[0]]
+    c2["attached"] = [labels[1]]
+    frames = {"rectangles": [
+        {"id": "r1", "x": 60, "y": 60, "w": 100, "h": 80, "color": "#6B7280", "stroke_width": 6,
+         "bbox": {"minX": 60, "minY": 60, "maxX": 160, "maxY": 140}},
+        {"id": "r2", "x": 260, "y": 60, "w": 100, "h": 80, "color": "#6B7280", "stroke_width": 6,
+         "bbox": {"minX": 260, "minY": 60, "maxX": 360, "maxY": 140}},
+    ]}
+    out = sl._audit_prepared([c1, c2], labels, {"wires": [], "flags": [], **frames})
+    assert out["counts"]["label_only_signal"] == 0, out["counts"]
+    # 两个器件在同一分区里只贴标签 -> 报 label_only_signal
+    out_same = sl._audit_prepared([c1, c2], labels, {
+        "wires": [], "flags": [], "rectangles": [
+            {"id": "r1", "x": 60, "y": 60, "w": 340, "h": 200, "color": "#6B7280",
+             "stroke_width": 6, "bbox": {"minX": 60, "minY": 60, "maxX": 400, "maxY": 260}}]})
+    assert out_same["counts"]["label_only_signal"] == 1, out_same["counts"]
+    # 位号文字压导线 -> text_on_wire
+    c1["designatorAttr"] = {"id": "a1", "value": "R1", "bbox": {"minX": 104, "minY": 50,
+                                                              "maxX": 120, "maxY": 58}}
+    out_tw = sl._audit_prepared([c1, c2], labels, {
+        "wires": [{"id": "w1", "net": "X", "line": [[100, 54], [200, 54]]}], "flags": []})
+    assert out_tw["counts"]["text_on_wire"] == 1, out_tw["counts"]
+
 
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
