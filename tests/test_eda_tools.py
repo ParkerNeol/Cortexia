@@ -123,7 +123,6 @@ def test_pcb_tools_wiring():
         ("pcb_add_vias", {"vias": [{"x": 50, "y": 50}]}, "pcbAddVias"),
         ("pcb_set_outline", {"rect": {"x": 0, "y": 0, "w": 1000, "h": 700}}, "pcbSetBoardOutline"),
         ("pcb_set_copper_layers", {"count": 4}, "pcbSetCopperLayers"),
-        ("pcb_export", {"dir": "D:/out/board"}, "pcbExport"),
         ("pcb_sync_schematic", {}, "pcbSyncSchematic"),
     ]
     for tool, args, api in cases:
@@ -487,6 +486,139 @@ def test_new_rect_and_pcb_edit_tools_wiring():
         ed._pcb_router = orig_router
         ed._ensure_pcb_active = orig_act
     print("  [OK] 原理图矩形 / PCB 焊盘改尺寸 / 删文字 / 删过孔工具接线")
+
+
+def _run_extra(tool, args):
+    calls = []
+    orig = {k: getattr(ed, k) for k in (
+        "_prefer_visible", "_any_session", "_invoke_code",
+        "_ensure_pcb_active", "_ensure_sch_active")}
+    ed._prefer_visible = lambda root, a: ("SID", None)
+    ed._any_session = lambda root, a: ("SID", None)
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True, "value": {"pcb": "PCB1"}}
+    ed._ensure_sch_active = lambda root, sid: {"ok": True, "value": {"page": "P1"}}
+    ed._invoke_code = lambda root, sid, code, invoke_args=None, timeout_ms=60000: (
+        calls.append((sid, code, invoke_args, timeout_ms)) or {"ok": True, "value": {"ok": True}})
+    try:
+        return ed.execute(tool, args, CTX), calls
+    finally:
+        for k, v in orig.items():
+            setattr(ed, k, v)
+
+
+def test_pcb_export_direct_and_extended_formats():
+    r, calls = _run_extra("pcb_export", {
+        "dir": "D:/out/board", "formats": ["dxf", "ipc_d356a", "odbpp", "ibom"],
+        "overwrite": True, "bom_type": "xlsx"})
+    assert r["ok"] and calls, r
+    sid, code, payload, timeout = calls[0]
+    assert "external.cortexia.pcbExport" not in code
+    for api in ("getDxfFile", "getIpcD356AFile", "getOpenDatabaseDoublePlusFile",
+                "getInteractiveBomFile", "writeFile"):
+        assert api in code, api
+    assert payload["dir"] == "D:/out/board" and payload["overwrite"] is True
+    assert payload["formats"] == ["dxf", "ipc_d356a", "odbpp", "ibom"]
+    assert timeout >= 1000
+    print("  [OK] pcb_export 直连多格式导出与覆盖写")
+
+
+def test_extra_eda_tools_dispatch_all():
+    samples = {
+        "pcb_export": ({"dir": "D:/out", "formats": ["dxf"]}, "getDxfFile"),
+        "sch_drc": ({"strict": True}, "sch_Drc.check"),
+        "sch_verify_netlist": ({"netlist_type": "JLCEDA"}, "sch_Netlist.getNetlist"),
+        "sch_export": ({"dir": "D:/out", "formats": ["bom", "svg"], "overwrite": True}, "sch_ManufactureData.getSvgFile"),
+        "sch_update_texts": ({"items": [{"primitiveId": "t1", "content": "X"}]}, "sch_PrimitiveText.modify"),
+        "sch_update_wires": ({"items": [{"id": "w1", "net": "N"}]}, "sch_PrimitiveWire.modify"),
+        "sch_add_buses": ({"items": [{"busName": "D", "line": [[0, 0], [10, 0]]}]}, "sch_PrimitiveBus.create"),
+        "sch_add_graphics": ({"items": [{"type": "arc", "startX": 0, "startY": 0, "referenceX": 1,
+                                         "referenceY": 1, "endX": 2, "endY": 0}]}, "sch_PrimitiveArc.create"),
+        "sch_add_ports": ({"items": [{"direction": "OUT", "net": "SIG", "x": 1, "y": 2}]}, "createNetPort"),
+        "sch_insert_cbb": ({"mode": "symbol", "source": "a.esch", "x": 1, "y": 2}, "addCbbSymbolFromFile"),
+        "sch_function_groups": ({"action": "list"}, "getFunctionGroups"),
+        "sch_rect_edit": ({"action": "add", "items": [{"x": 1, "y": 2, "width": 30, "height": 20}]}, "SourcePrimitiveRectangle.add"),
+        "pcb_modify_tracks": ({"items": [{"id": "tr1", "type": "line", "lineWidth": 12}]}, "pcb_PrimitiveLine"),
+        "pcb_remove_components": ({"designators": ["R9"]}, "pcb_PrimitiveComponent.delete"),
+        "pcb_add_keepout": ({"action": "create", "items": [{"rect": {"x": 0, "y": 0, "w": 10, "h": 10}, "ruleType": [5]}]}, "pcb_PrimitiveRegion.create"),
+        "pcb_pour": ({"action": "create", "items": [{"net": "GND", "layer": "top", "rect": {"x": 0, "y": 0, "w": 100, "h": 100}}]}, "pcb_PrimitivePour.create"),
+        "pcb_modify_vias": ({"items": [{"id": "v1", "diameter": 30}]}, "pcb_PrimitiveVia.modify"),
+        "pcb_update_pads": ({"items": [{"primitiveId": "p1", "rotation": 90}]}, "pcb_PrimitivePad.modify"),
+        "pcb_update_components": ({"items": [{"designator": "R1", "rotation": 90}]}, "pcb_PrimitiveComponent.modify"),
+        "pcb_query": ({"net": "GND"}, "pcb_Net.getAllPrimitivesByNet"),
+        "pcb_drc_config": ({"action": "get"}, "getCurrentRuleConfiguration"),
+        "pcb_netclass": ({"action": "create", "name": "PWR", "nets": ["VCC"]}, "createNetClass"),
+        "pcb_diff_pair": ({"action": "create", "name": "USB", "positive_net": "D+", "negative_net": "D-"}, "createDifferentialPair"),
+        "pcb_fanout": ({"designators": ["U1"], "options": {"fanoutType": 0}}, "pcb_Document.fanout"),
+        "pcb_add_shapes": ({"items": [{"type": "arc", "layer": "top", "startX": 0, "startY": 0,
+                                       "endX": 10, "endY": 10, "arcAngle": 90}]}, "pcb_PrimitiveArc.create"),
+        "pcb_add_fill": ({"items": [{"layer": "top", "net": "GND", "rect": {"x": 0, "y": 0, "w": 50, "h": 50}}]}, "pcb_PrimitiveFill.create"),
+        "pcb_add_image": ({"items": [{"type": "object", "binaryData": "AA==", "x": 0, "y": 0, "width": 10, "height": 10}]}, "pcb_PrimitiveObject.create"),
+        "pcb_add_dimensions": ({"items": [{"dimensionType": "LENGTH", "coordinateSet": {"x1": 0, "y1": 0, "x2": 100, "y2": 0}}]}, "pcb_PrimitiveDimension.create"),
+        "pcb_equal_length": ({"action": "create", "name": "BUS", "nets": ["D0", "D1"]}, "createEqualLengthNetGroup"),
+        "pcb_pad_pair_group": ({"action": "list"}, "getAllPadPairGroups"),
+        "pcb_layers": ({"action": "stackup"}, "pcb_Layer.getStackup"),
+        "pcb_render_3d": ({"action": "image", "path": "D:/out/3d.png"}, "pcb_RayTracerEngine.exportImage"),
+        "pcb_dfm": ({"action": "availability"}, "getDfmAvailability"),
+        "pcb_net_info": ({"action": "length", "net": "GND"}, "getNetLength"),
+        "eda_lib_search": ({"kind": "device", "key": "AMS1117"}, "lib_Device.search"),
+        "eda_lib_get": ({"kind": "footprint", "uuid": "fp1", "library_uuid": "lib1"}, "lib_Footprint.get"),
+        "eda_schematic_pages": ({"action": "list"}, "dmt_Schematic.getAllSchematicPagesInfo"),
+        "eda_document_control": ({"action": "save", "doc_type": "pcb"}, "pcb_Document.save"),
+        "eda_project_manage": ({"action": "list"}, "getAllProjectsUuid"),
+        "eda_boards": ({"action": "list"}, "dmt_Board.getAllBoardsInfo"),
+        "eda_lib_manage": ({"kind": "device", "action": "create", "library_uuid": "lib1", "name": "X"},
+                           "lib_Device.create"),
+        "eda_lib_wizard": ({"kind": "footprint", "params": {"type": "SOP8"}}, "generateFootprintByWizard"),
+        "eda_lib_import": ({"format": "altium", "path": "D:/a.SchLib", "dir": "D:/out"}, "convertAltiumDesignerLibraries"),
+        "eda_panel": ({"action": "list"}, "getAllPanelsInfo"),
+        "eda_design_compare": ({"action": "schematic", "schematic_uuid1": "s1", "schematic_uuid2": "s2"}, "schematicComparison"),
+        "eda_render_view": ({"path": "D:/out/view.png"}, "getCurrentRenderedAreaImage"),
+        "eda_markers": ({"markers": [{"type": "point", "x": 1, "y": 2}]}, "generateIndicatorMarkers"),
+        "eda_select": ({"action": "select", "ids": ["c1"]}, "doSelectPrimitives"),
+        "eda_zoom": ({"action": "region", "rect": {"x": 0, "y": 0, "w": 100, "h": 100}}, "zoomToRegion"),
+    }
+    # 所有扩展 spec 都必须在样本里
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("eda_extra_test", str(VAULT_DIR / "cortexia_eda_extra.py"))
+    extra = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(extra)
+    assert set(samples) == set(extra.SPECS), sorted(set(extra.SPECS) - set(samples))
+    for tool, (args, api) in samples.items():
+        r, calls = _run_extra(tool, args)
+        assert r["ok"] and calls, (tool, r)
+        sid, code, payload, timeout = calls[-1]
+        assert api in code, (tool, api)
+        assert payload.get("session_id") is None, (tool, payload)
+        assert timeout >= 1000, (tool, timeout)
+    print(f"  [OK] {len(samples)} 个新增 EDA 工具分发与 API 调用")
+
+
+def test_extra_eda_tools_validation_and_confirm():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("eda_extra_json", str(VAULT_DIR / "cortexia_eda_extra.py"))
+    extra = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(extra)
+    manifest = __import__("json").loads((VAULT_DIR / "plugins" / "eda" / "plugin.json").read_text(encoding="utf-8"))
+    names = {t["name"] for t in manifest["tools"]}
+    assert set(extra.SPECS) <= names, sorted(set(extra.SPECS) - names)
+    for tool, args in (
+        ("sch_add_ports", {"items": []}),
+        ("pcb_modify_tracks", {"items": []}),
+        ("pcb_remove_components", {"designators": []}),
+        ("pcb_update_pads", {"items": []}),
+        ("pcb_export", {}),
+    ):
+        r, calls = _run_extra(tool, args)
+        assert not r["ok"] and "缺少" in r["error"] and not calls, (tool, r)
+    for tool, args in (
+        ("eda_project_manage", {"action": "delete", "project_uuid": "p1"}),
+        ("eda_boards", {"action": "delete", "pcb_uuid": "p1"}),
+        ("eda_panel", {"action": "delete", "panel_uuid": "p1"}),
+        ("eda_lib_manage", {"kind": "device", "action": "delete", "library_uuid": "l1", "uuid": "d1"}),
+    ):
+        r, calls = _run_extra(tool, args)
+        assert not r["ok"] and "confirm" in r["error"] and not calls, (tool, r)
+    print("  [OK] 新增工具参数校验、删除确认和清单一致性")
 
 
 def main() -> int:

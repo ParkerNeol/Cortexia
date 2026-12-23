@@ -1,7 +1,7 @@
 {
   "name": "eda",
-  "version": "0.8.0",
-  "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件、导出 BOM/Gerber/坐标文件",
+  "version": "0.9.0",
+  "description": "嘉立创EDA专业版（lceda-pro）命令行封装：状态探测、会话管理、在编辑器里执行 JS 脚本、查 API 文档、校验 eprj3 文件；原理图/PCB 布局审计布线、增量编辑、铺铜/禁布/规则/网络类/差分对、库与工程管理、多格式制造数据导出。",
   "entry": "tools.py",
   "enabled": true,
   "tools": [
@@ -1896,7 +1896,7 @@
     },
     {
       "name": "pcb_export",
-      "description": "导出制造数据（走扩展）：Gerber/BOM/坐标/PDF/网表/STEP 写到绝对目录（用 / 分隔），默认 gerber+bom+pickplace。目录不存在会自动建。硬件设计项目导出目录传 D:/Desktop/Cortexia/workspace/项目/<项目名>/，不要写 workspace/exports/。",
+      "description": "导出制造数据（直连 pcb_ManufactureData，支持覆盖写）：默认 gerber+bom+pickplace；可选 gerber/bom/pickplace/pdf/netlist/step/3d_shell/dxf/ipc_d356a/ipc_2581c/odbpp/ibom/testpoint/flying_probe/altium/pads/idx/disa_footprint/pcb_info。输出目录传项目目录，同名文件默认覆盖；bom_type 支持 csv/xlsx，可传 template。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1910,10 +1910,10 @@
           },
           "formats": {
             "type": "array",
-            "description": "gerber/bom/pickplace/pdf/netlist/step",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "gerber/bom/pickplace/pdf/netlist/step/3d_shell/dxf/ipc_d356a/ipc_2581c/odbpp/ibom/testpoint/flying_probe/altium/pads/idx/disa_footprint/pcb_info"
           },
           "pcbName": {
             "type": "string",
@@ -1926,6 +1926,26 @@
           "timeout_ms": {
             "type": "integer",
             "description": "超时毫秒，默认 180000"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "是否覆盖同名文件，默认 true"
+          },
+          "export_timeout_ms": {
+            "type": "integer",
+            "description": "单次导出总预算毫秒，默认 90000；超时的格式记入 failed 并继续"
+          },
+          "bom_type": {
+            "type": "string",
+            "description": "BOM 格式 csv 或 xlsx"
+          },
+          "template": {
+            "type": "string",
+            "description": "BOM 模板名"
+          },
+          "step_type": {
+            "type": "string",
+            "description": "STEP 类型，默认 step"
           }
         },
         "required": [
@@ -2263,6 +2283,1939 @@
         ]
       },
       "risk": "high"
+    },
+    {
+      "name": "sch_drc",
+      "description": "调用编辑器原理图 DRC（SCH_Drc.check）。返回 passed 与问题条目；当前版本若方法为占位实现会明确报错，几何审计仍用 sch_audit。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "strict": {
+            "type": "boolean",
+            "description": "严格模式，默认 true"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "最多返回问题数，默认 100"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "sch_verify_netlist",
+      "description": "核对原理图网表与 PCB 网表（SCH_Netlist.getNetlist / PCB_Net.getNetlist），返回缺失网络、多余网络和引脚差异。只读，增量改板后用来验证原理图与 PCB 一致。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "netlist_type": {
+            "type": "string",
+            "description": "网表类型，如 JLCEDA/EasyEDA/Protel2"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "返回上限"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "sch_export",
+      "description": "导出原理图制造数据到目录：bom(csv/xlsx)、netlist、sim_netlist、png、svg、pdf、altium、disa、variants，默认 bom+netlist+png；同名默认覆盖。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "dir": {
+            "type": "string",
+            "description": "输出目录绝对路径"
+          },
+          "baseName": {
+            "type": "string",
+            "description": "文件名前缀，默认 schematic"
+          },
+          "formats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "bom/netlist/sim_netlist/png/svg/pdf/altium/disa/variants"
+          },
+          "bom_type": {
+            "type": "string",
+            "description": "csv 或 xlsx"
+          },
+          "template": {
+            "type": "string",
+            "description": "BOM 模板名"
+          },
+          "netlist_type": {
+            "type": "string",
+            "description": "JLCEDA/EasyEDA/Protel2/Allegro/PADS/DISA"
+          },
+          "sim_type": {
+            "type": "string",
+            "description": "NGSPICE"
+          },
+          "object": {
+            "type": "string",
+            "description": "All Schematic / Current Schematic / Current Schematic Page"
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "默认 true"
+          },
+          "export_timeout_ms": {
+            "type": "integer",
+            "description": "单次导出总预算毫秒，默认 90000；超时的格式记入 failed 并继续"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "dir"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_update_texts",
+      "description": "修改已有原理图文本内容/位置/字号/颜色/粗斜体（sch_PrimitiveText.modify）。items=[{primitiveId, content?, x?, y?, fontSize?, textColor?, bold?}]；也可用 match 按原文字内容批量替换。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "待修改文本项"
+          },
+          "match": {
+            "type": "string",
+            "description": "按原内容匹配要修改的文本"
+          },
+          "props": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_update_wires",
+      "description": "按 id 修改原理图导线的折点、网络、颜色、线宽、线型，或 action=delete 删除指定导线（sch_PrimitiveWire.modify/delete）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "modify 或 delete"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "net": {
+            "type": "string",
+            "description": "按网络删除导线时使用"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_add_buses",
+      "description": "创建、修改或删除原理图总线（SCH_PrimitiveBus），items=[{busName, line:[[x,y],...], color?, lineWidth?}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "create 或 delete"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_add_graphics",
+      "description": "添加或删除原理图图形：arc(圆弧)、circle(圆)、polygon(多边形)、rectangle(矩形)、object(内嵌对象)。items 每项带 type 及对应坐标参数。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "add 或 delete"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_add_ports",
+      "description": "批量放置原理图网络端口 IN/OUT/BI 或异网短接标记（createNetPort/createShortCircuitFlag），items=[{kind:port|short, direction, net, x, y, rotation?, mirror?}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_insert_cbb",
+      "description": "从文件或库插入 CBB 复用模块符号/电路（SourcePrimitiveComponent.addCbbSymbolFromFile / addCbbCircuitFromFile）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "symbol 或 circuit"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "symbolFile": {
+            "type": "string",
+            "description": "CBB 符号文件路径"
+          },
+          "file": {
+            "type": "string",
+            "description": "CBB 电路文件路径"
+          },
+          "source": {
+            "type": "string",
+            "description": "文件/库源"
+          },
+          "libraryUuid": {
+            "type": "string"
+          },
+          "cbbUuid": {
+            "type": "string"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_function_groups",
+      "description": "读取、整体平移/旋转或删除原理图功能组（SCH_SourceDocument.getFunctionGroups/transformFunctionGroup/removeFunctionGroup）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "list/transform/remove"
+          },
+          "group": {
+            "type": "object"
+          },
+          "options": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "sch_rect_edit",
+      "description": "增加、修改、删除原理图矩形框（SourcePrimitiveRectangle.add / PrimitiveRectangle.modify/delete）；矩形修改接口若当前版本不支持会提示删除重建。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "add/modify/delete"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_modify_tracks",
+      "description": "按 id 局部修改或删除 PCB 走线/折线/圆弧：可改线宽、层、端点、折点、网络，不必整网重布。items=[{id|primitiveId, type:line|polyline|arc, lineWidth?, layer?, points?, net?, startX?...}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "modify 或 delete"
+          },
+          "type": {
+            "type": "string",
+            "description": "line/polyline/arc，auto 按字段判断"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "net": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_remove_components",
+      "description": "按位号或 primitiveId 批量删除 PCB 器件（pcb_PrimitiveComponent.delete），走命令组事务。designators=[...] 或 ids=[...]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "designators": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "designator": {
+            "type": "string"
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_add_keepout",
+      "description": "管理 PCB 禁布/禁铺铜区域（pcb_PrimitiveRegion）：action=list/create/modify/delete；items=[{layer, rect|polygon|outline|points, ruleType:[5,6,7], regionName?, lineWidth?}]。规则数字 2 禁器件、5 禁布线、6 禁填充、7 禁铺铜、8 禁过孔。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "list/create/modify/delete"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_pour",
+      "description": "管理 PCB 铺铜边框（PCB_PrimitivePour）：action=list/create/modify/delete/rebuild；创建项 {net, layer, rect|polygon|outline|points, fillMethod:solid|45grid|90grid, pourName?, pourPriority?, preserveSilos?}；rebuild 可传 layer。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "list/create/modify/delete/rebuild"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "net": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_modify_vias",
+      "description": "修改或删除 PCB 过孔（pcb_PrimitiveVia.modify/delete）：items=[{id|primitiveId, diameter?, holeDiameter?, net?, viaType?, x?, y?}]；删除可按 ids 或 net。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "modify 或 delete"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "net": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_update_pads",
+      "description": "通用焊盘修改（pcb_PrimitivePad.modify）：items=[{primitiveId|id, 或 designator+padNumber, padNumber?, x?, y?, rotation?, pad?, hole?, net?, layer?, solderMaskAndPasteMaskExpansion?, heatWelding?}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_update_components",
+      "description": "修改 PCB 器件属性（pcb_PrimitiveComponent.modify）：x/y/rotation/layer 翻转/designator/componentName/footprintName/value/primitiveLock；items=[{designator 或 primitiveId, ...}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_query",
+      "description": "按网络、区域、点、id 或类型查询 PCB 图元（PCB_Primitive.findPrimitives / PCB_Document.getPrimitivesInRegion/getPrimitiveAtPoint / PCB_Net.getAllPrimitivesByNet）。只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "component/pad/line/polyline/arc/via/text/pour/region/fill 等"
+          },
+          "net": {
+            "type": "string"
+          },
+          "region": {
+            "type": "object"
+          },
+          "rect": {
+            "type": "object"
+          },
+          "point": {
+            "type": "object"
+          },
+          "query": {
+            "type": "object"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_drc_config",
+      "description": "读取/保存 PCB 设计规则配置、网络规则、网络对规则、区域规则（PCB_Drc）。action=get/list_configs/get_config/save_config/overwrite_current/set_net_rules/set_region_rules/rename_config/delete_config/set_default。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "操作类型"
+          },
+          "name": {
+            "type": "string"
+          },
+          "old_name": {
+            "type": "string"
+          },
+          "new_name": {
+            "type": "string"
+          },
+          "configuration": {
+            "type": "object"
+          },
+          "net_rules": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "net_by_net_rules": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "region_rules": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "allow_overwrite": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_netclass",
+      "description": "管理 PCB 网络类（PCB_Drc.createNetClass 等）：action=list/create/delete/rename/add_nets/remove_nets；nets 数组，color 可空。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "操作类型"
+          },
+          "name": {
+            "type": "string"
+          },
+          "old_name": {
+            "type": "string"
+          },
+          "new_name": {
+            "type": "string"
+          },
+          "nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "net": {
+            "type": "string"
+          },
+          "color": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_diff_pair",
+      "description": "管理 PCB 差分对（PCB_Drc.createDifferentialPair 等）：action=list/create/delete/rename/set_positive/set_negative。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "操作类型"
+          },
+          "name": {
+            "type": "string"
+          },
+          "old_name": {
+            "type": "string"
+          },
+          "new_name": {
+            "type": "string"
+          },
+          "positive_net": {
+            "type": "string"
+          },
+          "negative_net": {
+            "type": "string"
+          },
+          "net": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_fanout",
+      "description": "对 BGA/QFN 等器件批量扇出（PCB_Document.fanout）。可传 designators 或 options（componentIds、fanoutType、track、via 等）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "designators": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "designator": {
+            "type": "string"
+          },
+          "options": {
+            "type": "object"
+          },
+          "fanoutType": {
+            "type": "string"
+          },
+          "track": {
+            "type": "object"
+          },
+          "via": {
+            "type": "object"
+          },
+          "ignoreDRC": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_add_shapes",
+      "description": "在任意 PCB 层画线/折线/圆弧/矩形/圆/多边形（PCB_PrimitiveLine/Polyline/Arc + MathPolygon）。items=[{type:line|polyline|arc|rect|circle|polygon, layer, net?, points?|startX/endX/arcAngle|cx/cy/r, lineWidth?}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_add_fill",
+      "description": "创建实心/网格铜填充（PCB_PrimitiveFill）。items=[{layer, net?, rect|polygon|outline|points, fillMode:solid|mesh, lineWidth?}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_add_image",
+      "description": "创建 PCB 图像或二进制内嵌对象（PCB_PrimitiveImage / PCB_PrimitiveObject）。items=[{type:image|object, layer, x, y, polygon|rect|outline 或 binaryData, width?, height?}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_add_dimensions",
+      "description": "创建尺寸标注（PCB_PrimitiveDimension）。items=[{dimensionType:LENGTH|RADIUS|ANGLE, coordinateSet, layer?, unit?, lineWidth?, precision?}]。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "items"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "pcb_equal_length",
+      "description": "管理等长网络组（PCB_Drc.createEqualLengthNetGroup 等）：action=list/create/delete/rename/add_nets/remove_nets。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "old_name": {
+            "type": "string"
+          },
+          "new_name": {
+            "type": "string"
+          },
+          "nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "net": {
+            "type": "string"
+          },
+          "color": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_pad_pair_group",
+      "description": "管理焊盘对组（PCB_Drc.createPadPairGroup 等）：action=list/create/delete/rename/add_pairs/remove_pairs/min_wire_length。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "old_name": {
+            "type": "string"
+          },
+          "new_name": {
+            "type": "string"
+          },
+          "pad_pairs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "padPairs": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_layers",
+      "description": "读取叠层和层列表，控制层可见性/锁定/选择/颜色/非激活透明度/自定义层/PCB 类型（PCB_Layer）。action=list/stackup/show/hide/lock/unlock/select/color/transparency/add_custom/remove/modify/set_type。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "layer": {
+            "type": "string"
+          },
+          "color": {
+            "type": "string",
+            "description": "颜色值"
+          },
+          "value": {
+            "type": "number",
+            "description": "透明度"
+          },
+          "name": {
+            "type": "string",
+            "description": "自定义层名"
+          },
+          "props": {
+            "type": "object"
+          },
+          "pcb_type": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_render_3d",
+      "description": "3D 预览相机读取/设置或光追导出 PNG（PCB_3DPreview / PCB_RayTracerEngine）。action=image 时传 path、wait_ms、overwrite；action=camera_get/camera_set 传 camera。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "image/camera_get/camera_set"
+          },
+          "path": {
+            "type": "string",
+            "description": "PNG 输出路径"
+          },
+          "camera": {
+            "type": "object"
+          },
+          "wait_ms": {
+            "type": "integer",
+            "description": "等待首帧毫秒，默认 1200"
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "pcb_dfm",
+      "description": "探测并执行 PCB DFM 检查（PCB_Dfm.getDfmAvailability/getDfmRules/checkDfm）。仅私有化构建可用，普通版会返回 unavailable。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "availability/rules/check"
+          },
+          "options": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "pcb_net_info",
+      "description": "按网络查详情、长度、图元清单或高亮/取消高亮（PCB_Net）。action=all/info/length/primitives/highlight/unhighlight/unhighlight_all。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "net": {
+            "type": "string"
+          },
+          "nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "primitive_types": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_lib_search",
+      "description": "统一检索嘉立创EDA库：器件/符号/封装/CBB/3D模型/面板库；支持 list_libraries、lcsc_ids 批量查询、properties 属性检索、batch 批量检索。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "device/symbol/footprint/cbb/model3d/panel"
+          },
+          "key": {
+            "type": "string",
+            "description": "关键词"
+          },
+          "query": {
+            "type": "string",
+            "description": "关键词别名"
+          },
+          "library_uuid": {
+            "type": "string",
+            "description": "库 UUID，缺省系统库"
+          },
+          "lcsc_ids": {
+            "type": "string",
+            "description": "C 编号，逗号分隔或数组"
+          },
+          "properties": {
+            "type": "object"
+          },
+          "classification": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "symbol_type": {
+            "type": "integer"
+          },
+          "batch": {
+            "type": "object"
+          },
+          "list_libraries": {
+            "type": "boolean"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_lib_get",
+      "description": "读取器件/符号/封装/3D模型/CBB/面板库详情、几何信息，并可把符号或封装渲染图保存到 image_path。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "device/symbol/footprint/model3d/cbb/panel"
+          },
+          "uuid": {
+            "type": "string"
+          },
+          "library_uuid": {
+            "type": "string"
+          },
+          "geometry": {
+            "type": "boolean",
+            "description": "是否读取几何，默认 true"
+          },
+          "sub_part_name": {
+            "type": "string"
+          },
+          "image_path": {
+            "type": "string",
+            "description": "可选，渲染图输出 PNG 路径"
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "uuid"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_schematic_pages",
+      "description": "管理原理图与图页（DMT_Schematic）：action=list/create_schematic/create_page/rename_page/copy_page/delete_page/reorder_pages/rename_schematic/delete_schematic/title_block。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "schematic_uuid": {
+            "type": "string"
+          },
+          "schematic_name": {
+            "type": "string"
+          },
+          "page_uuid": {
+            "type": "string"
+          },
+          "page_name": {
+            "type": "string"
+          },
+          "board_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "show": {
+            "type": "boolean"
+          },
+          "title_block_data": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_document_control",
+      "description": "显式保存/激活/关闭/等待当前文档（DMT_EditorControl + 各 *_Document.save）。action=save/activate/close/ready_state/wait_ready/current。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "save/activate/close/ready_state/wait_ready/current"
+          },
+          "doc_type": {
+            "type": "string",
+            "description": "pcb/sch/panel；save 可空"
+          },
+          "uuid": {
+            "type": "string",
+            "description": "文档 uuid，activate/close 用"
+          },
+          "tab_id": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_project_manage",
+      "description": "管理工程和目录（DMT_Project/DMT_Folder/DMT_Workspace）：action=list/current/info/tree/open/create/copy/delete/rename/describe/move/folders/create_folder/rename_folder/delete_folder。删除需 confirm=true。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "project_uuid": {
+            "type": "string"
+          },
+          "friendly_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "team_uuid": {
+            "type": "string"
+          },
+          "folder_uuid": {
+            "type": "string"
+          },
+          "workspace_uuid": {
+            "type": "string"
+          },
+          "parent_uuid": {
+            "type": "string"
+          },
+          "info": {
+            "type": "boolean"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "eda_boards",
+      "description": "管理工程内的 PCB/板（DMT_Pcb/DMT_Board）：action=list/info/current/create/copy/rename/delete/rename_board/delete_board。删除需 confirm=true。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "board_uuid": {
+            "type": "string"
+          },
+          "pcb_uuid": {
+            "type": "string"
+          },
+          "board_name": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "eda_lib_manage",
+      "description": "在个人库/项目库创建、修改、复制、删除器件/符号/封装/CBB/3D模型/面板库（LIB_* 写接口）。高风险，删除需 confirm=true，操作前请确认 library_uuid。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "device/symbol/footprint/cbb/model3d/panel"
+          },
+          "action": {
+            "type": "string",
+            "description": "create/modify/copy/delete"
+          },
+          "library_uuid": {
+            "type": "string"
+          },
+          "target_library_uuid": {
+            "type": "string"
+          },
+          "uuid": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "classification": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "description": {
+            "type": "string"
+          },
+          "association": {
+            "type": "object"
+          },
+          "property": {
+            "type": "object"
+          },
+          "symbol_type": {
+            "type": "integer"
+          },
+          "model3d": {
+            "type": "object"
+          },
+          "path": {
+            "type": "string",
+            "description": "3D 模型文件路径"
+          },
+          "unit": {
+            "type": "string",
+            "description": "mm/cm/m/mil/inch"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "kind",
+          "action",
+          "library_uuid"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "eda_lib_wizard",
+      "description": "调用封装/符号向导生成（LIB_Footprint.generateFootprintByWizard / LIB_Symbol.generateSymbolByWizard），params 为向导参数对象。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "footprint 或 symbol"
+          },
+          "params": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "params"
+        ]
+      },
+      "risk": "high"
+    },
+    {
+      "name": "eda_lib_import",
+      "description": "导入并转换 Altium Designer 或 T/DISA 4001 库（SYS_FormatConversion），支持单文件/多文件输出，写入 dir。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "type": "string",
+            "description": "altium 或 disa"
+          },
+          "path": {
+            "type": "string",
+            "description": "输入库文件路径"
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "dir": {
+            "type": "string",
+            "description": "输出目录"
+          },
+          "multi": {
+            "type": "boolean",
+            "description": "是否拆成多个文件，默认 true"
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "format",
+          "dir"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_panel",
+      "description": "管理拼板工程（DMT_Panel / PNL_Document）：action=list/info/create/copy/rename/delete/save。删除需 confirm=true。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "panel_uuid": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "confirm": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_design_compare",
+      "description": "调用 EDA 自带对比工具（SYS_Tool）：action=netlist/schematic/pcb，输入网表字符串/文件、原理图 uuid 或 PCB 文件/对象。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "netlist/schematic/pcb"
+          },
+          "netlist1": {
+            "type": "string"
+          },
+          "netlist2": {
+            "type": "string"
+          },
+          "file1": {
+            "type": "string"
+          },
+          "file2": {
+            "type": "string"
+          },
+          "schematic_uuid1": {
+            "type": "string"
+          },
+          "schematic_uuid2": {
+            "type": "string"
+          },
+          "pcb1": {
+            "type": "string"
+          },
+          "pcb2": {
+            "type": "string"
+          },
+          "pcb_file1": {
+            "type": "string"
+          },
+          "pcb_file2": {
+            "type": "string"
+          },
+          "options": {
+            "type": "object"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_render_view",
+      "description": "把当前可见画布/指定区域渲染成 PNG 保存（DMT_EditorControl.getCurrentRenderedAreaImage），适用于原理图、PCB、3D 视图。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "PNG 输出路径"
+          },
+          "region": {
+            "type": "object"
+          },
+          "tab_id": {
+            "type": "string"
+          },
+          "wait_ms": {
+            "type": "integer"
+          },
+          "overwrite": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_markers",
+      "description": "在画布上生成或移除审计/DRC 指示标记（generateIndicatorMarkers/removeIndicatorMarkers）。markers 支持 point/circle/rectangle；也可传 issues 自动转换；action=remove 清除。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "add 或 remove"
+          },
+          "markers": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "color": {
+            "type": "object"
+          },
+          "line_width": {
+            "type": "number"
+          },
+          "zoom": {
+            "type": "boolean"
+          },
+          "tab_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "normal"
+    },
+    {
+      "name": "eda_select",
+      "description": "在 PCB 或原理图画布按 primitiveId 选择对象、清空选择或跨探针选择（SCH/PCB SelectControl）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "select/clear/cross_probe"
+          },
+          "scope": {
+            "type": "string",
+            "description": "pcb 或 sch"
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "components": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "pins": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "highlight": {
+            "type": "boolean"
+          },
+          "select": {
+            "type": "boolean"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
+    },
+    {
+      "name": "eda_zoom",
+      "description": "缩放画布到区域/点/全部图元/选中图元或板框（DMT_EditorControl / PCB_Document.zoomToBoardOutline）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "region/point/all/selected/board"
+          },
+          "region": {
+            "type": "object"
+          },
+          "rect": {
+            "type": "object"
+          },
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "scale": {
+            "type": "number"
+          },
+          "tab_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 180000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly"
     }
   ]
 }

@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 DEFAULT_EXE = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
 DEFAULT_TIMEOUT_MS = 60000
@@ -238,6 +239,24 @@ def _ensure_pcb_active(root: Path, sid: str) -> dict:
     return _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 60000)
 
 
+_SCH_ACTIVATE_JS = r"""
+const info = await eda.dmt_Project.getCurrentProjectInfo();
+if (!info) throw new Error('当前没有打开的工程');
+const board = (info.data || []).find(x => x.schematic && x.schematic.page && x.schematic.page.length);
+if (!board) throw new Error('工程里没有原理图');
+const page = board.schematic.page[0];
+const tab = await eda.dmt_EditorControl.openDocument(page.uuid);
+await eda.dmt_EditorControl.waitForDocumentReady(tab, 30000);
+try { await eda.dmt_EditorControl.activateDocument(tab); } catch (e) {}
+return { schematic: board.schematic.name, page: page.name, uuid: page.uuid, tabId: tab };
+"""
+
+
+def _ensure_sch_active(root: Path, sid: str) -> dict:
+    """扩展原理图工具需要激活画布；可见会话里先把首张图页打开。"""
+    return _invoke_code(root, sid, _SCH_ACTIVATE_JS, {}, 60000)
+
+
 # 在已有 Board 下重建/新建 PCB（v4.1.128 实测）：
 # EDA 公开 API 没有「给已有 Board 直接挂新 PCB」的路径——createPcb({boardName}) 无效，
 # 而 createBoard(原理图实体 UUID, PCB UUID) 会新建一块板并吃掉原原理图。所以固定流程是：
@@ -423,6 +442,20 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
     cortexia_abort.check(tid or None)
     token = _TASK_ID.set(tid)
     try:
+        extra = _fresh_module("cortexia_eda_extra", root)
+        bridge = SimpleNamespace(
+            ok=_ok,
+            fail=_fail,
+            prefer_visible=lambda a: _prefer_visible(root, a),
+            any_session=lambda a: _any_session(root, a),
+            ensure_pcb_active=lambda sid: _ensure_pcb_active(root, sid),
+            ensure_sch_active=lambda sid: _ensure_sch_active(root, sid),
+            invoke=lambda sid, code, payload, timeout_ms: _invoke_code(root, sid, code, payload, timeout_ms),
+        )
+        extra_result = extra.execute(tool_name, args, root, bridge)
+        if extra_result is not None:
+            return extra_result
+
         if tool_name == "eda_status":
             doctor = _run(root, ["doctor"])
             mode = _run(root, ["mode", "query"])
