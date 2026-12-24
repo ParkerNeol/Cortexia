@@ -509,7 +509,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认自动小幅调整牵涉失败网络的器件位置（可传 layout_fixed 锁定器件、auto_adjust_layout=false 关闭）后重试，再决定是否升四层。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）所有网络焊盘（含 GND/VCC 等电源地脚）加网络名丝印、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认不自动挪器件（布局是 AI 的职责）：需要执行器兜底小幅挪位时才显式传 auto_adjust_layout=true（可用 layout_fixed 锁定器件、layout_rounds 定轮数）。布线策略由 AI 下发给执行器照做：net_order 指定先布哪些网络、net_widths 按网络给线宽、power_net 指定电源平面网、allow_vias=false 禁止换层（纯单层）。布不通时 AI 应调整策略（改顺序/线宽/层数）或对关键网用 pcb_add_tracks / pcb_add_vias 手工给出几何再重跑，而不是让工具自己瞎挪器件。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）所有网络焊盘（含 GND/VCC 等电源地脚）加网络名丝印、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -547,7 +547,7 @@
           },
           "auto_adjust_layout": {
             "type": "boolean",
-            "description": "布不通时自动小幅调整相关器件位置后重试，默认 true"
+            "description": "布不通时是否让执行器自动小幅挪器件后重试，默认 false（布局是 AI 的职责；只有想兜底挪位时才设 true）"
           },
           "layout_rounds": {
             "type": "integer",
@@ -585,6 +585,28 @@
           "finish": {
             "type": "boolean",
             "description": "是否执行整板收尾（表层铺铜/缝合过孔/统一文字/连接器脚位丝印/位号摆放）；整板默认 true，增量模式默认 false"
+          },
+          "net_widths": {
+            "type": "object",
+            "description": "AI 指定的每网络线宽（网络名→mil），如 {\"VCC3V3\":20,\"VBUS5V\":20,\"USB_D+\":8}。优先级最高，覆盖内置电源/信号线宽兜底。",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "net_order": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "AI 指定的布线顺序（先布列表里的网，再按电源优先+跨度补其余）。给关键/难布网或时钟/敏感网优先。"
+          },
+          "allow_vias": {
+            "type": "boolean",
+            "description": "是否允许换层打过孔，默认 true。设 false 为纯单层布线（不换层、不打过孔）。"
+          },
+          "power_net": {
+            "type": "string",
+            "description": "AI 指定作为内层电源平面的网络名（四层模式用）；不传则由执行器按网络名推断。"
           }
         },
         "required": [
@@ -1080,7 +1102,7 @@
     },
     {
       "name": "pcb_place",
-      "description": "自动消解 PCB 摆放冲突：异网焊盘重叠和两轴都超过 30mil 的器件外框重叠。小件优先挪到最近空位，U1/X1/U2/复位键/连接器/晶振电容/CC 电阻不动，去耦电容位移上限 140mil。默认直接落到板上并保存，然后回读复核。",
+      "description": "消解 PCB 摆放冲突的通用几何兜底：异网焊盘重叠和两轴都超过 30mil 的器件外框重叠时，小件优先挪到最近空位。锁定哪些器件由 fixed 决定（不再内置某块板的位号），不传 fixed 则均可挪动。这是可选兜底，布局主决策仍由 AI 用 pcb_layout 读数 + pcb_move 完成。默认直接落到板上并保存，然后回读复核。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -1099,6 +1121,13 @@
           "apply": {
             "type": "boolean",
             "description": "true 直接挪并保存；false 只给方案不动板，默认 true"
+          },
+          "fixed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "锁定不挪的位号（如连接器、晶振、主控）。AI 决定锁哪些；不传则所有重叠器件都可挪。"
           }
         },
         "required": [

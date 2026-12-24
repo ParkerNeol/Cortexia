@@ -484,7 +484,11 @@ class Grid:
 
 
 def _net_width(name: str, opts: dict) -> float:
-    """网络走线宽度：配置优先；电源网未配置时用 POWER_TRACE（20~40mil），信号用 track。"""
+    """网络走线宽度。AI 下发的 net_widths 优先；其次 wide；再退回内置兜底（电源宽、信号 track）。
+    线宽是设计决策，应由 AI 按网络性质在 net_widths 里给；内置值只是未指定时的中性兜底。"""
+    net_widths = opts.get("net_widths") or {}
+    if name in net_widths:
+        return float(net_widths[name])
     wide = opts.get("wide") or {}
     if name in wide:
         return float(wide[name])
@@ -505,6 +509,11 @@ def _build_router(data, opts):
     only = opts.get("nets")
     only_set = {str(n) for n in only if str(n).strip()} if only else None
     keep_existing = bool(opts.get("keep_existing", True))
+    # AI 策略：是否允许换层打过孔；布线顺序（net_order）；显式电源平面网（power_net）。
+    # 这些都交由 AI 决定，执行器只照做；未给时退回中性行为。
+    allow_vias = bool(opts.get("allow_vias", True))
+    net_order_override = [str(n) for n in (opts.get("net_order") or []) if str(n).strip()]
+    power_net_opt = str(opts.get("power_net") or "").strip()
 
     pads = []
     obstacle_seq = 0
@@ -865,7 +874,7 @@ def _build_router(data, opts):
                 break
             i, j, li = st
             other = 1 - li
-            if (via_ok(net, i, j) and not via_blocked_by_existing(i, j, net)
+            if (allow_vias and via_ok(net, i, j) and not via_blocked_by_existing(i, j, net)
                     and not is_blocked(other, i, j, net, width)):
                 nst = (i, j, other)
                 nd = d + via_cost
@@ -1066,8 +1075,15 @@ def _build_router(data, opts):
     cand_nets = [n for n in nets if n not in skip]
     if only_set is not None:
         cand_nets = [n for n in cand_nets if n in only_set]
-    order = sorted(cand_nets,
-                   key=lambda n: (0 if (_is_power_net(n) and not _is_ground_net(n)) else 1, span(n)))
+    # 布线顺序：AI 下发的 net_order 优先（按给定次序先布这些网），其余再按"电源优先 + 跨度"补位。
+    if net_order_override:
+        guided = [n for n in net_order_override if n in cand_nets]
+        rest = [n for n in cand_nets if n not in guided]
+        rest.sort(key=lambda n: (0 if (_is_power_net(n) and not _is_ground_net(n)) else 1, span(n)))
+        order = guided + rest
+    else:
+        order = sorted(cand_nets,
+                       key=lambda n: (0 if (_is_power_net(n) and not _is_ground_net(n)) else 1, span(n)))
     route_map = {}
     stats = {}
     for name in order:
@@ -2975,12 +2991,13 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     use_4 = want_layers == 4
     power_plane = None
     upgraded = False
+    power_net_opt = str(opts.get("power_net") or "").strip()
 
     def _configure(use_four: bool):
         nonlocal power_plane
         if use_four:
             ensure_copper_layers(session_id, 4)
-            power_plane = _pick_power_plane_net(data)
+            power_plane = power_net_opt or _pick_power_plane_net(data)
             ensure_planes(session_id, board, power_net=power_plane)
             plane_nets = tuple(sorted(set(gnd_nets) | ({power_plane} if power_plane else set())))
         else:
@@ -3001,7 +3018,8 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     segs, vias, stats, pads, box = _build_router(data, opts)
     failed_nets = [n for n, s in stats.items() if not s["ok"]]
     layout_rounds = []
-    max_layout_rounds = 0 if (incremental or opts.get("auto_adjust_layout", True) is False) else int(opts.get("layout_rounds", 2))
+    # 布局是 AI 的职责：默认不自动挪器件。需要让执行器兜底挪位时，调用方显式传 auto_adjust_layout=True。
+    max_layout_rounds = 0 if (incremental or opts.get("auto_adjust_layout", False) is False) else int(opts.get("layout_rounds", 2))
     layout_fixed = set(opts.get("layout_fixed") or [])
     crystal_des = opts.get("crystal_designator", "X1")
 
@@ -3340,9 +3358,8 @@ def _component_overlaps(data, min_overlap: float = DEEP_OVERLAP):
     return sorted(out, key=lambda t: -t[2] * t[3])
 
 
-FROZEN_PARTS = ("U1", "X1", "U2", "SW1", "J1", "J2", "J3", "J4", "C9", "C10", "R4", "R5")
-# 挪动上限：晶振负载电容必须贴着晶振，去耦电容不能离开 VDD 引脚太远
-SHIFT_LIMIT = {"C9": 60.0, "C10": 60.0, "C1": 140.0, "C2": 140.0, "C3": 140.0, "C4": 140.0}
+# 早期这里内置了某块板子的位号（U1/J1/C9…）和挪动上限，属于把设计写死在代码里。
+# 现在改为由调用方决定锁定哪些器件（fixed 参数），执行器只做通用几何消解，不再绑定具体板子。
 
 
 def _comp_state(data):
@@ -3400,11 +3417,13 @@ def _inside(state, box, margin):
 
 
 def resolve_overlaps(session_id: str, margin: float = 30.0,
-                     max_radius: float = 400.0, apply: bool = True) -> dict:
-    """自动消解器件重叠：小件优先，沿最短方向挪到最近的无冲突空位。
+                     max_radius: float = 400.0, apply: bool = True,
+                     fixed: list[str] | None = None) -> dict:
+    """消解器件重叠的通用几何兜底：小件优先，沿最短方向挪到最近无冲突空位。
 
-    U1 / X1 / 连接器不动，晶振区外扩 60mil 当禁区。只算位置不改板，
-    apply=True 时用 pcb_PrimitiveComponent.modify 一次性挪完并保存。
+    哪些器件锁定不动由调用方通过 fixed 决定（AI 说了算），代码不再内置某块板的
+    位号或挪动上限。晶振 X1（若存在）周围外扩 60mil 作为禁区。只算位置不改板，
+    apply=True 时一次性挪完并保存。这是可选的兜底工具，布局主决策仍由 AI 完成。
     """
     data = snapshot(session_id)
     box = board_box(session_id)
@@ -3417,7 +3436,8 @@ def resolve_overlaps(session_id: str, margin: float = 30.0,
         bb = states[d]["bbox"]
         return (bb["maxX"] - bb["minX"]) * (bb["maxY"] - bb["minY"])
 
-    movable = [d for d in designators if d not in FROZEN_PARTS]
+    fixed_set = set(fixed or [])
+    movable = [d for d in designators if d not in fixed_set]
     movable.sort(key=area)
 
     # 晶振区当禁区，扩张后参与判定
@@ -3445,7 +3465,7 @@ def resolve_overlaps(session_id: str, margin: float = 30.0,
             continue
         base = states[d]
         placed = None
-        limit = min(SHIFT_LIMIT.get(d, max_radius), max_radius)
+        limit = max_radius
         r = 10.0
         while r <= limit and placed is None:
             for k in range(16):
@@ -3967,11 +3987,13 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
              stride: float = CA_STRIDE, apply: bool = False,
              groups: list[dict] | None = None, relations: list[dict] | None = None,
              fixed: list[str] | None = None, task_id: str | None = None) -> dict:
-    """Optimize component positions using net length and optional soft zone preferences.
+    """【可选·冷启动建议，不是默认布局路径】用网长+软区域偏好做确定性坐标优化。
 
-    Hard constraints are board bounds and component clearance. Groups and zone relations
-    affect the score only; omitted components are optimized without a fixed role template.
-    Connectors are constrained to board edges and oriented with their opening outward.
+    布局主决策应由 AI 完成：读 pcb_layout 的器件/焊盘数据 → AI 推理每颗器件该放哪
+    （去耦电容贴 VDD 脚、晶振靠 MCU、连接器靠板边等）→ pcb_move 分批落位 → pcb_review
+    /pcb_audit 回读校验。本函数只作为"AI 想要一个初始排布建议"时的冷启动工具，输出
+    候选坐标供 AI 决策，apply=False 预览。硬约束仅板框与器件间距；groups/relations 只影响
+    打分。不要把它当作默认设计大脑。
     """
     if task_id is not None:
         with _task_scope(task_id):

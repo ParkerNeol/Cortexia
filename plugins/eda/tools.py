@@ -757,7 +757,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
                              + str(act.get("error") or act.get("value") or ""))
             pcb = _pcb_router(_root(ctx))
             backup = _pcb_autobackup(root, pcb, act, sid, "pcb_place") if args.get("apply") is not False else None
-            opts = {k: args[k] for k in ("margin", "max_radius", "apply") if args.get(k) is not None}
+            opts = {k: args[k] for k in ("margin", "max_radius", "apply", "fixed") if args.get(k) is not None}
             return _attach_backup(_ok(**pcb.resolve_overlaps(sid, **opts)), backup)
 
         if tool_name == "pcb_ca_place":
@@ -1018,7 +1018,8 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance",
                     "clear_existing", "chunk", "layers", "nets", "ripup_nets",
                     "keep_existing", "finish", "auto_adjust_layout",
-                    "layout_rounds", "layout_step", "layout_fixed")
+                    "layout_rounds", "layout_step", "layout_fixed",
+                    "net_widths", "net_order", "allow_vias", "power_net")
             opts = {k: args[k] for k in keys if args.get(k) is not None}
             if tid:
                 opts["task_id"] = tid

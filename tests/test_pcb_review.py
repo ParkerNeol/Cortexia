@@ -857,6 +857,106 @@ def test_power_stubs_avoid_same_net_neighbor_pads():
     print("  [OK] 电源短线过孔避开同网络相邻焊盘")
 
 
+def test_net_widths_override_builtin_fallbacks():
+    # AI 下发的 net_widths 优先于内置电源/信号线宽兜底
+    assert pcb._net_width("VCC3V3", {"net_widths": {"VCC3V3": 30.0}}) == 30.0
+    assert pcb._net_width("VBUS5V", {"net_widths": {"VBUS5V": 30.0}}) == 30.0
+    # 未指定时仍走内置兜底（电源宽、信号 track），不报错
+    assert pcb._net_width("SIG", {}) == 8.0
+    print("  [OK] net_widths 覆盖内置线宽兜底")
+
+
+def test_router_honors_net_order():
+    data = {
+        "components": [
+            _comp("U1", 100, 60, 20, 20, _comp_pads([("1", "SIGA", 100, 60)])),
+            _comp("U2", 300, 60, 20, 20, _comp_pads([("1", "SIGA", 300, 60)])),
+            _comp("U3", 100, 140, 20, 20, _comp_pads([("1", "SIGB", 100, 140)])),
+            _comp("U4", 300, 140, 20, 20, _comp_pads([("1", "SIGB", 300, 140)])),
+        ],
+        "lines": [], "vias": [], "silk": [],
+    }
+    box = {"minX": 0, "minY": 0, "maxX": 400, "maxY": 200}
+    segs, vias, stats, pads, _ = pcb._build_router(
+        data, {"box": box, "skip_nets": [], "net_order": ["SIGB", "SIGA"]})
+    assert list(stats.keys())[:2] == ["SIGB", "SIGA"], list(stats.keys())
+    print("  [OK] net_order 决定布线顺序")
+
+
+def test_auto_adjust_layout_default_off():
+    # 布局是 AI 的职责：默认不自动挪器件，失败也不重试挪位
+    data = {
+        "components": [
+            _comp("U1", 150, 150, 40, 40, _comp_pads([("1", "SIG", 150, 150)])),
+            _comp("U2", 750, 150, 40, 40, _comp_pads([("1", "SIG", 750, 150)])),
+        ],
+        "silk": [], "cutouts": [], "holes": [],
+    }
+    box = {"minX": 0, "minY": 0, "maxX": 1000, "maxY": 500}
+    names = ("board_box", "snapshot", "set_drc_clearance", "ensure_keepout_regions",
+             "ensure_copper_layers", "_build_router", "_power_stubs", "_emit",
+             "ensure_surface_pours", "_stitch_vias", "_rebuild", "normalize_text",
+             "label_connector_pins", "place_designators", "move_components")
+    saved = {n: getattr(pcb, n) for n in names}
+    build_calls = []
+    moved_seen = []
+
+    def fake_build(cur_data, opts):
+        build_calls.append(True)
+        stats = {"SIG": {"pads": 2, "edges": 0, "ok": False}}
+        return [], [], stats, [], box
+
+    try:
+        pcb.board_box = lambda sid: box
+        pcb.snapshot = lambda sid: copy.deepcopy(data)
+        pcb.set_drc_clearance = lambda *a, **k: None
+        pcb.ensure_keepout_regions = lambda *a, **k: None
+        pcb.ensure_copper_layers = lambda *a, **k: False
+        pcb._build_router = fake_build
+        pcb._power_stubs = lambda pads, opts, avoid_segs=(), avoid_vias=(): ([], [])
+        pcb._emit = lambda *a, **k: {"created": 0, "failed": 0, "errors": []}
+        pcb.ensure_surface_pours = lambda *a, **k: {}
+        pcb._stitch_vias = lambda *a, **k: []
+        pcb._rebuild = lambda sid: True
+        pcb.normalize_text = lambda *a, **k: {"count": 0}
+        pcb.label_connector_pins = lambda *a, **k: {"created": 0, "existing": 0, "planned": []}
+        pcb.place_designators = lambda *a, **k: {"count": 0, "skipped": 0, "unresolved": []}
+        pcb.move_components = lambda sid, moves, post_text=True: (
+            moved_seen.extend(moves) or {"moved": [], "failed": []})
+        res = pcb.route_board("sid", layers=2)
+    finally:
+        for n, v in saved.items():
+            setattr(pcb, n, v)
+    assert len(build_calls) == 1, build_calls
+    assert not moved_seen, "默认不应自动挪器件"
+    assert res["layout_adjustment"]["enabled"] is False, res["layout_adjustment"]
+    print("  [OK] auto_adjust_layout 默认关闭，不自动挪器件")
+
+
+def test_resolve_overlaps_fixed_locks_parts():
+    data = {
+        "components": [
+            _comp("C1", 100, 100, 40, 40, []),
+            _comp("C2", 110, 110, 40, 40, []),
+        ],
+        "silk": [], "cutouts": [], "holes": [],
+    }
+    box = {"minX": 0, "minY": 0, "maxX": 1000, "maxY": 500}
+    orig_snap, orig_box = pcb.snapshot, pcb.board_box
+    try:
+        pcb.snapshot = lambda sid: copy.deepcopy(data)
+        pcb.board_box = lambda sid: box
+        # 全部锁定 -> 不挪
+        res_fixed = pcb.resolve_overlaps("sid", apply=False, fixed=["C1", "C2"])
+        assert res_fixed["planned"] == [] and res_fixed["unresolved"] == [], res_fixed
+        # 不锁 -> 有重叠就会挪开一颗
+        res_free = pcb.resolve_overlaps("sid", apply=False)
+        assert res_free["planned"], res_free
+    finally:
+        pcb.snapshot, pcb.board_box = orig_snap, orig_box
+    print("  [OK] resolve_overlaps 用 fixed 决定锁定器件，不再是内置位号")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0
