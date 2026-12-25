@@ -46,9 +46,10 @@ python cortexia-ai.py proactive watch --dry-run
 ## 推送怎么走
 
 - 按 `interval_hours` 定期扫描，新条目经 LLM 按 `topics` 筛选后进 `pending`
-- 每天 `watch.digest_at`（默认 18:30）汇总成一条「信息摘要」进 outbox
-- 企业微信和桌面通知各自拉队列，去重键 `digest:<日期>`
-- 没有新内容就不发
+- 每日摘要默认关闭（`watch.digest_enabled`，默认 false）；打开后才在 `watch.digest_at`
+  （默认 18:30）汇总成一条「信息摘要」进 outbox，去重键 `digest:<日期>`
+- 关闭时新内容留在 `watch_state.json`，用 `watch_scan` 或 `proactive watch` 查看
+- 企业微信和桌面通知各自拉队列，互不影响
 
 ## 排查
 

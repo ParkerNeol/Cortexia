@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """cortexia_outbox — 主动消息的出站队列与防打扰策略。
 
-所有主动推送（日程提醒、天气预警、信息摘要、晨报）都先经过这里：
+所有主动推送（日程提醒、天气预警、晨报、信息摘要、想法回顾、空闲调研）都先经过这里：
 
 - 去重账本：稳定 dedupe_key，发过的不再生成
 - 静默时段：默认 23:00–07:30，消息挂起到次日
@@ -45,6 +45,7 @@ DEFAULT_CONFIG = {
     },
     "watch": {
         "digest_at": "18:30",
+        "digest_enabled": False,
         "default_interval_hours": 4,
         "max_items": 8,
         "max_per_source": 50,

@@ -15,7 +15,7 @@
     python cortexia_idea_review.py --once --at 2026-12-15T20:30
 
 配置（.cortexia/proactive.json 的 idea_review 段，全部可缺省）:
-    enabled       默认 true
+    enabled       默认 false，要开才推
     at            默认 "20:30"，当天这个点之后才推
     overdue_days  默认 3，last_reviewed 距今不足这么多天的不催
     max_items     默认 2，一条消息里最多列几篇
@@ -38,7 +38,7 @@ IDEA_ROOTS = ("memory/随笔", "知识")
 STATE_NAME = "idea_review.json"
 
 DEFAULT_CFG = {
-    "enabled": True,
+    "enabled": False,
     "at": "20:30",
     "overdue_days": 3,
     "max_items": 2,
@@ -202,7 +202,7 @@ def review(now: datetime | None = None, root: str | Path | None = None,
     now = now or outbox.now_cst()
     cfg = cfg or outbox.load_config(root)
     part = _cfg_part(cfg)
-    if not part.get("enabled", True):
+    if not part.get("enabled", False):
         return {"skipped": "disabled"}
     if not force and not _past_clock(now, str(part.get("at") or "20:30")):
         return {"skipped": "not_time"}

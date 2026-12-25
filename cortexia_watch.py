@@ -666,6 +666,10 @@ def scan_sources(sources: list[dict], state: dict,
 # 摘要
 # ---------------------------------------------------------------------------
 
+def _digest_enabled(cfg: dict) -> bool:
+    return bool((cfg.get("watch") or {}).get("digest_enabled", False))
+
+
 def _digest_due(now: datetime, cfg: dict) -> bool:
     at = str((cfg.get("watch") or {}).get("digest_at") or "18:30")
     return now.hour * 60 + now.minute >= _parse_hm(at)
@@ -759,7 +763,8 @@ def run(now: datetime | None = None, root: str | Path | None = None,
     stats = scan_sources(sources, state, now=now, root=root, cfg=cfg,
                          fetch=fetch, call_llm=call_llm)
     digest = None
-    if not dry_run and _digest_due(now, cfg) and not _digest_sent(now, root):
+    if (not dry_run and _digest_enabled(cfg) and _digest_due(now, cfg)
+            and not _digest_sent(now, root)):
         digest = build_digest(state, now=now, root=root, cfg=cfg)
     if not dry_run:
         save_state(state, root)

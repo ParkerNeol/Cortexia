@@ -130,7 +130,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             },
             summary=(f"已{'更新' if action == 'updated' else '登记'}信息源："
                      f"{saved.get('name')}（每 {saved.get('interval_hours')} 小时扫描，"
-                     f"新内容进每日信息摘要）"),
+                     f"需要时用 watch_scan 手动看新内容）"),
         )
 
     if tool_name == "watch_scan":
