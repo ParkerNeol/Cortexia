@@ -202,12 +202,17 @@ def test_model_variable_resolution():
         "llm_backends": [{"name": "alpha", "enabled": True, "models": [{"id": "m1"}, {"id": "m2"}]}],
         "llm_operations": {
             "chat.answer": {"model_variable": "强"},
-            "router.route": {"model_variable": "快", "fallback_model_variable": "备"},
+            "router.route": {
+                "model_variable": "快",
+                "fallback_model_variable": "备",
+                "backstop_model_variable": "兜",
+            },
         },
         "llm_model_variables": {
             "强": {"backend": "alpha", "model": "m2"},
             "快": {"backend": "alpha", "model": "m1"},
             "备": {"backend": "alpha", "model": "m2"},
+            "兜": {"backend": "beta", "model": "m3"},
         },
     }
     sel = ops.resolve("chat.answer", cfg)
@@ -219,6 +224,8 @@ def test_model_variable_resolution():
     assert fb["backend"] == "alpha" and fb["model"] == "m1", fb
     assert fb["fallback_backend"] == "alpha" and fb["fallback_model"] == "m2", fb
     assert fb["fallback_model_variable"] == "备"
+    assert fb["backstop_backend"] == "beta" and fb["backstop_model"] == "m3", fb
+    assert fb["backstop_model_variable"] == "兜"
 
 
 def test_model_variable_explicit_override_and_missing():

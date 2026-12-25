@@ -1236,6 +1236,11 @@ export interface LlmOperation {
   model_variable?: string;
   /** 引用的副模型变量名 */
   fallback_model_variable?: string;
+  /** 兜底模型：主、副都失败时使用 */
+  backstop_backend: string;
+  backstop_model: string;
+  /** 引用的兜底模型变量名 */
+  backstop_model_variable?: string;
 }
 
 /** 模型变量：给一组模型起别名，操作引用变量名，改变量指向时所有引用跟着变 */
@@ -1305,6 +1310,9 @@ export function saveLlmOperations(input: {
       fallback_model?: string;
       model_variable?: string;
       fallback_model_variable?: string;
+      backstop_backend?: string;
+      backstop_model?: string;
+      backstop_model_variable?: string;
     }
   >;
   modelVariables?: LlmModelVariable[];
@@ -1323,6 +1331,9 @@ export function saveLlmOperations(input: {
       fallback_model?: string;
       model_variable?: string;
       fallback_model_variable?: string;
+      backstop_backend?: string;
+      backstop_model?: string;
+      backstop_model_variable?: string;
       hedge_seconds?: number;
       deadline_seconds?: number;
     }
@@ -1336,6 +1347,9 @@ export function saveLlmOperations(input: {
       fallback_model?: string;
       model_variable?: string;
       fallback_model_variable?: string;
+      backstop_backend?: string;
+      backstop_model?: string;
+      backstop_model_variable?: string;
       hedge_seconds?: number;
       deadline_seconds?: number;
     } = {};
@@ -1346,6 +1360,9 @@ export function saveLlmOperations(input: {
       'fallback_model',
       'model_variable',
       'fallback_model_variable',
+      'backstop_backend',
+      'backstop_model',
+      'backstop_model_variable',
     ] as const) {
       const value = typeof sel?.[field] === 'string' ? (sel[field] as string).trim() : '';
       if (value) entry[field] = value;

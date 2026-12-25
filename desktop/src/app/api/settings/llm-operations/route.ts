@@ -49,6 +49,9 @@ export async function PUT(request: Request) {
           fallback_model?: string;
           model_variable?: string;
           fallback_model_variable?: string;
+          backstop_backend?: string;
+          backstop_model?: string;
+          backstop_model_variable?: string;
           tier?: string;
         }
       >,

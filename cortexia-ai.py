@@ -590,6 +590,16 @@ def call_llm_with_failover(
         backends = [b for b in backends if b.get("name") not in excluded]
     if requires_vision:
         backends = [b for b in backends if _backend_supports_vision(b)]
+    # 失败冷却中的后端排到最后，健康后端优先（稳定的，不改变原有优先级）
+    try:
+        import cortexia_llm_health as _llm_health
+
+        backends = _llm_health.healthy_first(
+            backends,
+            key=lambda b: (str(b.get("name") or ""), str(_backend_model(b) or "")),
+        )
+    except Exception:
+        pass
 
     if not backends:
         if requires_vision:
@@ -1323,6 +1333,130 @@ _STRATEGY_NUDGE = (
     "换工具 / 换参数 / 换会话模式（headless 打不开文档就用非 headless 会话）/ "
     "先确认前置条件，或把这个阻塞写清楚后继续能做的其它部分。"
 )
+
+# 原地打转看门狗：修改类/硬件流程里，连续多少步没有任何「有效进展」就提醒 / 中止。
+# 有效进展 = 非临时目录的写入成功、带撤销信息的写操作成功、审计/验证全部通过、
+# 或带修改语义的命令（--apply / write_text / pcb_pour 等）。
+# 只在修改类任务或硬件流程里启用，纯问答/调研任务不受影响。
+STALL_NUDGE_AT = 6
+STALL_WARN_AT = 10
+STALL_STOP_AT = 14
+# 同一族命令（数字归一后的骨架相同，例如 tmp/pour_probe15.py 和 pour_probe16.py）
+# 在近期窗口里重复到这些次数时提醒：这是在排查，不是在修复。
+PROBE_FAMILY_NUDGE_AT = 3
+PROBE_FAMILY_WARN_AT = 6
+PROBE_FAMILY_WINDOW = 16
+
+_PLUGIN_WRITE_TOOLS = {
+    "pcb_pour", "pcb_add_fill", "pcb_route", "pcb_place", "pcb_ca_place",
+    "pcb_layout", "pcb_move", "pcb_move_text", "pcb_clear_routing",
+    "pcb_add_components", "pcb_add_tracks", "pcb_add_vias", "pcb_set_outline",
+    "pcb_set_copper_layers", "pcb_export", "pcb_sync_schematic",
+    "sch_layout", "sch_place_components", "sch_add_net_labels", "sch_add_wires",
+    "sch_connect_pins", "sch_update_components", "sch_replace_components",
+    "sch_remove_primitives", "sch_add_texts", "sch_remove_pin_wires",
+    "sch_route_nets",
+}
+_AUDIT_TOOLS = {"pcb_audit", "pcb_review", "sch_audit", "pcb_check_drc", "sch_drc"}
+_MUTATING_COMMAND_PAT = re.compile(
+    r"(--apply\b|--write\b|--commit\b|apply_patch|\bwrite_text\b|\bwriteFile\b|"
+    r"saveFile|SaveFile|\.save\(|open\([^)\n]{0,80},\s*['\"]w|"
+    r"\b(pcb_pour|pcb_add_fill|pcb_route|pcb_place|pcb_ca_place|pcb_move|"
+    r"pcb_move_text|pcb_add_tracks|pcb_add_vias|pcb_set_outline|pcb_clear_routing|"
+    r"pcb_rollback|eda_invoke|sch_layout|sch_place_components|sch_add_net_labels|"
+    r"sch_add_wires|sch_connect_pins|sch_update_components|sch_remove_primitives)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_scratch_path(path: str) -> bool:
+    """临时/探测脚本路径：写到 tmp/ 下的文件不算任务进展。"""
+    p = str(path or "").replace("\\", "/").strip().lower()
+    while p.startswith("./"):
+        p = p[2:]
+    return (p.startswith("tmp/") or p.startswith("temp/")
+            or p.startswith("workspace/tmp/") or p.startswith("workspace/.spill/")
+            or "/tmp/" in p)
+
+
+def _tool_progress_signal(name: str, tool_input: dict, result) -> bool:
+    """这次工具调用是否算「有效进展」——看门狗用它决定是否清零停摆计数。"""
+    if _result_failed(result):
+        return False
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    if name in WRITE_TOOLS:
+        path = str(tool_input.get("file_path") or tool_input.get("path") or "")
+        return not _is_scratch_path(path)
+    if not isinstance(result, dict):
+        return False
+    meta = result.get("_meta")
+    if isinstance(meta, dict):
+        if meta.get("undo"):
+            return True
+        evidence = meta.get("evidence")
+        if isinstance(evidence, list) and evidence:
+            items = [e for e in evidence if isinstance(e, dict)]
+            if (items and any(e.get("ok") is True for e in items)
+                    and all(e.get("ok") is not False for e in items)):
+                return True
+    if name == "pcb_pour":
+        action = str(tool_input.get("action") or "").lower()
+        return action not in ("", "list", "get", "info", "show")
+    if name in _PLUGIN_WRITE_TOOLS:
+        return True
+    if name == "execute_command":
+        cmd = str(tool_input.get("command") or "")
+        return bool(_MUTATING_COMMAND_PAT.search(cmd))
+    if name in _AUDIT_TOOLS:
+        # 审计/DRC：证据里全部通过才算进展；未通过的审计不算（否则“审计失败→再审计”会清零停摆）
+        if isinstance(meta, dict) and isinstance(meta.get("evidence"), list) and meta.get("evidence"):
+            items = [e for e in meta["evidence"] if isinstance(e, dict)]
+            return bool(items) and all(e.get("ok") is True for e in items)
+        return True
+    return False
+
+
+def _call_family(tool_name: str, tool_input: dict) -> str:
+    """execute_command 的「命令骨架」：数字抹平成 #，用来识别换汤不换药的探测脚本。"""
+    if tool_name != "execute_command":
+        return ""
+    cmd = str((tool_input or {}).get("command") or "")
+    if not cmd.strip():
+        return ""
+    sig = re.sub(r"\d+", "#", cmd)
+    sig = re.sub(r"\s+", " ", sig).strip()
+    return sig[:160]
+
+
+_STALL_NUDGE = (
+    "已经连续 {steps} 步没有产生可验证的进展（本轮已用时 {minutes} 分钟、工具调用 {calls} 次）。"
+    "别再继续同类试探。先用一句话说清：目前确认了什么、还缺哪个决定性事实。"
+    "然后二选一：1) 直接做一次真实修改（写入/apply/pcb_* 修改类工具），再跑一次审计验证；"
+    "2) 如果确认是工具能力或 EDA 规则限制，停止排查，把已尝试的办法和证据如实汇报为阻塞。"
+)
+_STALL_WARN_NUDGE = (
+    "仍未取得进展（已连续 {steps} 步无有效改动，用时 {minutes} 分钟）。"
+    "再出现 {remain} 步无进展本轮会被强制中止。现在必须做出取舍："
+    "要么落一次真实修改并验证，要么直接收尾汇报现状。"
+)
+_STALL_ABORT_NOTE = (
+    "本轮已强制中止：连续 {steps} 步没有任何可验证的进展"
+    "（用时 {minutes} 分钟、工具调用 {calls} 次）。不要再调用工具，"
+    "基于已有结果直接回答：已经完成了什么、当前卡在哪、缺什么条件、建议下一步怎么做。"
+)
+_STALL_FOOTER = (
+    "\n\n[已中止本轮：连续 {steps} 步无有效进展，用时 {minutes} 分钟、调用 {calls} 次。"
+    "以上为中止时的阶段汇报。]"
+)
+_PROBE_FAMILY_NUDGE = (
+    "你已经用同一类命令重复探测 {count} 次（{family}），每次都要付出工具耗时和上下文。"
+    "重复同类探测不会自己得出结论：先写清「这次探测想验证哪个假设、如果结果为 A/B 分别怎么做」；"
+    "如果答案不改变下一步动作，就不要跑。"
+)
+_PROBE_FAMILY_WARN = (
+    "同类探测已经 {count} 次（{family}）。立刻停止继续写/跑探测脚本："
+    "把已知事实收敛成一次修改或一个阻塞结论；工具做不到的硬约束直接汇报。"
+)
 TOOL_RESULT_MAX_CHARS = 12_000
 # 429 限流重试：同后端最多再试 2 次，退避 3s / 6s
 TOOL_CALL_RETRIES = 2
@@ -1663,9 +1797,20 @@ def _select_call_backends(cfg: dict, requires_vision: bool = False,
                 if not (b.get("name") == chosen.get("name")
                         and b.get("model") == chosen.get("model"))
             ]
-    if not requires_vision:
-        return backends
-    return [b for b in backends if _backend_supports_vision(b)]
+    if requires_vision:
+        backends = [b for b in backends if _backend_supports_vision(b)]
+    # 失败冷却中的后端排到最后（工具循环选定的模型也一样，死了就让位给健康的）
+    try:
+        import cortexia_llm_health as _llm_health
+
+        backends = _llm_health.healthy_first(
+            backends,
+            key=lambda b: (str(b.get("name") or ""),
+                           str(b.get("model") or _backend_model(b) or "")),
+        )
+    except Exception:
+        pass
+    return backends
 
 
 def call_llm_with_tools(
@@ -1865,6 +2010,14 @@ def run_tool_loop(
     strategy_nudged: set[str] = set()
     hw_audit_fail: dict[str, str] = {"sch": "", "pcb": ""}
     hw_audit_nudges = 0
+    # 原地打转看门狗（可在 config.tool_loop 覆盖；设为 0 关闭对应档位）
+    stall_nudge_at = int(loop_cfg.get("stall_nudge_at", STALL_NUDGE_AT) or 0)
+    stall_warn_at = int(loop_cfg.get("stall_warn_at", STALL_WARN_AT) or 0)
+    stall_stop_at = int(loop_cfg.get("stall_stop_at", STALL_STOP_AT) or 0)
+    stall_steps = 0
+    stall_aborted = False
+    probe_window: list[str] = []
+    probe_nudge_level: dict[str, int] = {}
 
     step = 0
     while True:
@@ -2016,6 +2169,8 @@ def run_tool_loop(
         empty_retries = 0
 
         task_hints: list[str] = []
+        step_hints: list[str] = []
+        step_progress = False
         for call in calls:
             if total_calls >= max_calls:
                 budget_hit = True
@@ -2056,6 +2211,24 @@ def run_tool_loop(
                 except Exception as exc:
                     result = {"error": f"{name} 执行失败: {exc}"}
             trace.append({"name": name, "input": tool_input, "result": result})
+            if executed and _tool_progress_signal(name, tool_input, result):
+                step_progress = True
+            if executed:
+                family = _call_family(name, tool_input)
+                if family:
+                    probe_window.append(family)
+                    if len(probe_window) > PROBE_FAMILY_WINDOW:
+                        del probe_window[:len(probe_window) - PROBE_FAMILY_WINDOW]
+                    fam_count = probe_window.count(family)
+                    level = probe_nudge_level.get(family, 0)
+                    if fam_count >= PROBE_FAMILY_WARN_AT and level < 2:
+                        probe_nudge_level[family] = 2
+                        step_hints.append(_PROBE_FAMILY_WARN.format(
+                            count=fam_count, family=family[:120]))
+                    elif fam_count >= PROBE_FAMILY_NUDGE_AT and level < 1:
+                        probe_nudge_level[family] = 1
+                        step_hints.append(_PROBE_FAMILY_NUDGE.format(
+                            count=fam_count, family=family[:120]))
             if task_observe_fn is not None and isinstance(result, dict):
                 try:
                     directive = task_observe_fn(name, result) or {}
@@ -2162,6 +2335,41 @@ def run_tool_loop(
         # assistant(tool_calls) 和 tool 消息之间，破坏消息顺序。
         for hint in task_hints:
             messages.append({"role": "user", "content": hint})
+        for hint in step_hints:
+            messages.append({"role": "user", "content": hint})
+
+        # 原地打转看门狗：修改类任务 / 硬件流程里连续没有有效进展就提醒，直到强制中止。
+        # 「有效进展」见 _tool_progress_signal：写到 tmp/ 的探测脚本、只读命令、
+        # 失败/超时的工具都不算，所以反复试错不会把计数清零。
+        if (requires_delivery or hardware_flow or write_done) and not budget_hit:
+            if step_progress:
+                stall_steps = 0
+            else:
+                stall_steps += 1
+                stall_minutes = max(int((time.monotonic() - loop_started) / 60.0), 1)
+                if stall_stop_at and stall_steps >= stall_stop_at:
+                    stall_aborted = True
+                    messages.append({
+                        "role": "user",
+                        "content": _STALL_ABORT_NOTE.format(
+                            steps=stall_steps, minutes=stall_minutes,
+                            calls=total_calls),
+                    })
+                    break
+                if stall_warn_at and stall_steps == stall_warn_at:
+                    messages.append({
+                        "role": "user",
+                        "content": _STALL_WARN_NUDGE.format(
+                            steps=stall_steps, minutes=stall_minutes,
+                            remain=max(stall_stop_at - stall_steps, 1)),
+                    })
+                elif stall_nudge_at and stall_steps == stall_nudge_at:
+                    messages.append({
+                        "role": "user",
+                        "content": _STALL_NUDGE.format(
+                            steps=stall_steps, minutes=stall_minutes,
+                            calls=total_calls),
+                    })
 
         # 同一工具连续失败多次就强制换策略，不允许死磕同一条路
         strategy_hits = []
@@ -2213,11 +2421,19 @@ def run_tool_loop(
             })
             break
 
-    # 步数用尽：再请求一次，要求模型基于已有结果直接作答
-    messages.append({
-        "role": "user",
-        "content": "工具调用步数已用尽。请基于以上工具结果直接回答用户，不要再调用工具。",
-    })
+    # 看门狗强制中止时已经给过收尾指令，不再追加「步数用尽」提示（避免模型以为还能继续）
+    stall_footer = ""
+    if stall_aborted:
+        stall_footer = _STALL_FOOTER.format(
+            steps=stall_steps,
+            minutes=max(int((time.monotonic() - loop_started) / 60.0), 1),
+            calls=total_calls)
+    else:
+        # 步数用尽：再请求一次，要求模型基于已有结果直接作答
+        messages.append({
+            "role": "user",
+            "content": "工具调用步数已用尽。请基于以上工具结果直接回答用户，不要再调用工具。",
+        })
     final_system_prompt = system_prompt
     if task_brief_fn is not None:
         try:
@@ -2233,8 +2449,10 @@ def run_tool_loop(
         return f"ERROR: {error}", trace
     text = (text or "").strip()
     if not text:
-        return _EMPTY_RESPONSE_FALLBACK.format(calls=total_calls), trace
-    if requires_delivery and not write_done and not hardware_flow:
+        return _EMPTY_RESPONSE_FALLBACK.format(calls=total_calls) + stall_footer, trace
+    if stall_aborted:
+        text += stall_footer
+    elif requires_delivery and not write_done and not hardware_flow:
         text += ("\n\n[未完成实际修改：本轮没有调用写入工具，"
                  "以上只是说明，不是已落盘的改动。]")
     elif write_done and not read_after_write:
@@ -7552,6 +7770,11 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
                 if op.get("fallback_model"):
                     fb += f" / {op['fallback_model']}"
                 print(f"      副模型 → {fb}")
+            if op.get("backstop_backend") or op.get("backstop_model"):
+                bs = op.get("backstop_backend") or "默认"
+                if op.get("backstop_model"):
+                    bs += f" / {op['backstop_model']}"
+                print(f"      兜底模型 → {bs}")
         return
 
     if sub == "set":
@@ -7563,6 +7786,9 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
                 fallback_model=getattr(args, "fallback_model", "") or "",
                 model_variable=getattr(args, "model_variable", "") or "",
                 fallback_model_variable=getattr(args, "fallback_model_variable", "") or "",
+                backstop_backend=getattr(args, "backstop_backend", "") or "",
+                backstop_model=getattr(args, "backstop_model", "") or "",
+                backstop_model_variable=getattr(args, "backstop_model_variable", "") or "",
             )
         except KeyError as e:
             print(f"错误：{e}")
@@ -7578,6 +7804,11 @@ def cmd_llm_ops(args, vault_dir: Path) -> None:
             if result.get("fallback_model"):
                 fb += f" / {result['fallback_model']}"
             print(f"  副模型 → {fb}")
+        if result.get("backstop_backend") or result.get("backstop_model"):
+            bs = result.get("backstop_backend") or "默认"
+            if result.get("backstop_model"):
+                bs += f" / {result['backstop_model']}"
+            print(f"  兜底模型 → {bs}")
         return
 
     if sub in ("enable", "disable"):
@@ -8558,6 +8789,9 @@ def main() -> None:
     lo_set.add_argument("--fallback-model", default="", help="副模型名，留空=副后端默认模型")
     lo_set.add_argument("--model-variable", default="", help="引用的模型变量名（改变量指向时操作一起跟着变）")
     lo_set.add_argument("--fallback-model-variable", default="", help="引用的副模型变量名")
+    lo_set.add_argument("--backstop-backend", default="", help="兜底模型后端名（主、副都失败时）")
+    lo_set.add_argument("--backstop-model", default="", help="兜底模型名")
+    lo_set.add_argument("--backstop-model-variable", default="", help="引用的兜底模型变量名")
     lo_set.set_defaults(func=cmd_llm_ops)
     lo_en = lo_sub.add_parser("enable", help="启用 LLM 操作")
     lo_en.set_defaults(func=cmd_llm_ops)

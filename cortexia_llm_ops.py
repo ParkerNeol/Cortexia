@@ -682,9 +682,9 @@ def _selection(key: str, cfg: dict) -> dict:
 
 
 def resolve(key: str, cfg: Optional[dict] = None) -> dict:
-    """返回 {backend, model, fallback_backend, fallback_model} 的最终取值。
+    """返回主模型 / 副模型 / 兜底模型三级的最终取值。
 
-    条目里写了 model_variable 时，变量的 backend/model 作为基底，
+    条目里写了 *_model_variable 时，变量的 backend/model 作为基底，
     条目里显式写的 backend/model 覆盖变量（JSON 手改等场景）。
     """
     cfg = cfg if cfg is not None else get_config()
@@ -692,6 +692,7 @@ def resolve(key: str, cfg: Optional[dict] = None) -> dict:
     variables = _model_variables(cfg)
     var = variables.get(str(sel.get("model_variable") or "").strip(), {})
     fb_var = variables.get(str(sel.get("fallback_model_variable") or "").strip(), {})
+    bs_var = variables.get(str(sel.get("backstop_model_variable") or "").strip(), {})
     return {
         "key": key,
         "backend": str(sel.get("backend") or "").strip() or var.get("backend", ""),
@@ -700,8 +701,13 @@ def resolve(key: str, cfg: Optional[dict] = None) -> dict:
         or fb_var.get("backend", ""),
         "fallback_model": str(sel.get("fallback_model") or "").strip()
         or fb_var.get("model", ""),
+        "backstop_backend": str(sel.get("backstop_backend") or "").strip()
+        or bs_var.get("backend", ""),
+        "backstop_model": str(sel.get("backstop_model") or "").strip()
+        or bs_var.get("model", ""),
         "model_variable": str(sel.get("model_variable") or "").strip(),
         "fallback_model_variable": str(sel.get("fallback_model_variable") or "").strip(),
+        "backstop_model_variable": str(sel.get("backstop_model_variable") or "").strip(),
         "hedge_seconds": sel.get("hedge_seconds"),
         "deadline_seconds": sel.get("deadline_seconds"),
     }
@@ -816,14 +822,16 @@ def _call_backend(backend: dict, model: str, system: str, user) -> str:
         return ""
     btype = backend.get("type", "openai_compat")
     max_tokens = 0
+    item: Optional[dict] = None
     if hasattr(mod, "_provider_models"):
-        for item in mod._provider_models(backend):
-            if item.get("id") != model:
+        for candidate in mod._provider_models(backend):
+            if candidate.get("id") != model:
                 continue
-            if item.get("type"):
-                btype = item["type"]
+            item = candidate
+            if candidate.get("type"):
+                btype = candidate["type"]
             try:
-                max_tokens = int(item.get("max_tokens") or 0)
+                max_tokens = int(candidate.get("max_tokens") or 0)
             except (TypeError, ValueError):
                 max_tokens = 0
             break
@@ -832,10 +840,10 @@ def _call_backend(backend: dict, model: str, system: str, user) -> str:
     try:
         import cortexia_llm_config as llm_cfg
 
-        api = llm_cfg.resolve_api(backend, {"id": model})
+        api = llm_cfg.resolve_api(backend, item or {"id": model})
     except Exception:
         api = {}
-    if api.get("type"):
+    if api.get("type") and not (item and item.get("type")):
         btype = api["type"]
     endpoint = api.get("endpoint") or backend.get("endpoint", "")
     auth_header = api.get("auth_header") or backend.get("auth_header", "")
@@ -848,19 +856,29 @@ def _call_backend(backend: dict, model: str, system: str, user) -> str:
         except (TypeError, ValueError):
             max_tokens = 0
     extra = f"{endpoint}|{model}" if btype in ("openai", "openai_compat") else ""
-    return mod.call_llm(
-        system,
-        user,
-        backend.get("api_key", ""),
-        btype,
-        extra,
-        auth_header=auth_header,
-        auth_prefix=auth_prefix,
-        model_override=model,
-        endpoint_override=endpoint,
-        backend_name=backend.get("name", ""),
-        max_tokens_override=max_tokens,
-    )
+    try:
+        return mod.call_llm(
+            system,
+            user,
+            backend.get("api_key", ""),
+            btype,
+            extra,
+            auth_header=auth_header,
+            auth_prefix=auth_prefix,
+            model_override=model,
+            endpoint_override=endpoint,
+            backend_name=backend.get("name", ""),
+            max_tokens_override=max_tokens,
+        )
+    except Exception as exc:  # noqa: BLE001 - 调用失败记健康状态，按失败文本返回
+        try:
+            import cortexia_llm_health as _health
+
+            _health.record(backend.get("name", ""), model, False,
+                           error=str(exc))
+        except Exception:
+            pass
+        return f"ERROR: {exc}"
 
 
 # ---------------------------------------------------------------------------
@@ -869,15 +887,26 @@ def _call_backend(backend: dict, model: str, system: str, user) -> str:
 
 
 def _hedged_call(primary, fallback, hedge_seconds: float,
-                 deadline_seconds: float) -> str:
+                 deadline_seconds: float, extra_fallbacks: Optional[list] = None) -> str:
     """先跑主力；hedge 秒内没回来就并行跑备用，谁先出有效结果用谁。
 
-    fallback 为 None 时只等主力。到 deadline 仍无有效结果才返回空串，
-    调用方再退回确定性实现。这样慢模型只是慢，不会因为慢就被永久绕开。
+    fallback / extra_fallbacks 组成后备链：主力失败、或者某个后备失败，都立刻
+    启动链上的下一个候选，不会因为第一个备用死了就直接空手而归。
+    全部候选都失败、或到 deadline 仍无有效结果才返回空串。
     """
+    chain: list = []
+    if primary is not None:
+        chain.append(primary)
+    if fallback is not None:
+        chain.append(fallback)
+    for fn in extra_fallbacks or []:
+        if fn is not None:
+            chain.append(fn)
+    if not chain:
+        return ""
+
     results: queue.Queue = queue.Queue()
     started = time.monotonic()
-    fallback_started = fallback is None
     try:
         import cortexia_llm_meter as meter
         sink = meter.get_event_sink()
@@ -902,39 +931,46 @@ def _hedged_call(primary, fallback, hedge_seconds: float,
             value = ""
         results.put(str(value or ""))
 
-    threading.Thread(target=worker, args=(primary,), daemon=True).start()
-    pending = 1
+    state = {"started": 0, "pending": 0}
 
-    while pending:
+    def start_next() -> bool:
+        if state["started"] >= len(chain):
+            return False
+        fn = chain[state["started"]]
+        state["started"] += 1
+        state["pending"] += 1
+        threading.Thread(target=worker, args=(fn,), daemon=True).start()
+        return True
+
+    start_next()
+    fallback_armed = len(chain) <= 1
+
+    while state["pending"] > 0:
         elapsed = time.monotonic() - started
         remaining = deadline_seconds - elapsed
         if remaining <= 0:
             return ""
         wait = remaining
-        if not fallback_started:
+        if not fallback_armed:
             wait = min(wait, max(0.0, hedge_seconds - elapsed))
         if wait <= 0:
-            fallback_started = True
-            pending += 1
-            threading.Thread(target=worker, args=(fallback,), daemon=True).start()
+            fallback_armed = True
+            start_next()
             continue
         try:
             value = results.get(timeout=wait)
         except queue.Empty:
-            if fallback_started:
-                return ""
-            fallback_started = True
-            pending += 1
-            threading.Thread(target=worker, args=(fallback,), daemon=True).start()
+            if not fallback_armed and state["started"] < len(chain):
+                fallback_armed = True
+                start_next()
             continue
-        pending -= 1
+        state["pending"] -= 1
         if value and not value.startswith("ERROR:"):
             return value
-        # 主力直接失败也要立刻启用备用，不能只在超时时才启动
-        if not fallback_started and fallback is not None:
-            fallback_started = True
-            pending += 1
-            threading.Thread(target=worker, args=(fallback,), daemon=True).start()
+        # 这个候选失败了 → 立刻启动链上的下一个，不必等 hedge
+        if state["started"] < len(chain):
+            fallback_armed = True
+            start_next()
     return ""
 
 
@@ -943,13 +979,77 @@ def operation_configured(key: str, cfg: Optional[dict] = None) -> bool:
     cfg = cfg if cfg is not None else get_config()
     sel = resolve(key, cfg)
     if (sel.get("backend") or sel.get("model")
-            or sel.get("fallback_backend") or sel.get("fallback_model")):
+            or sel.get("fallback_backend") or sel.get("fallback_model")
+            or sel.get("backstop_backend") or sel.get("backstop_model")):
         return True
     variables = _model_variables(cfg)
     return bool(
         str(sel.get("model_variable") or "") in variables
         or str(sel.get("fallback_model_variable") or "") in variables
+        or str(sel.get("backstop_model_variable") or "") in variables
     )
+
+
+def _operation_candidates(cfg: dict, sel: dict, requirement: str) -> list[tuple[dict, str]]:
+    """操作候选链：配置的主模型 → 副模型 → 兜底模型 → 其它启用后端。
+
+    重复的（供应商, 模型）只留一次。最后按健康状态稳定排序：不在冷却中的
+    排前面（保持上面的顺序），冷却中的排后面；全都冷却时按原顺序兜底。
+    """
+    cands: list[tuple[dict, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(backend: Optional[dict], model: str) -> None:
+        if not backend or not model:
+            return
+        key = (str(backend.get("name") or ""), str(model))
+        if key in seen:
+            return
+        seen.add(key)
+        cands.append((backend, model))
+
+    backend = _find_backend(cfg, sel.get("backend", ""))
+    if backend:
+        model = _resolve_op_model(backend, sel.get("model", ""), requirement)
+        add(backend, model)
+    fallback_backend = _find_backend(cfg, sel.get("fallback_backend", ""))
+    if fallback_backend:
+        fb_model = _resolve_op_model(
+            fallback_backend, sel.get("fallback_model", ""), requirement)
+        add(fallback_backend, fb_model)
+    backstop_backend = _find_backend(cfg, sel.get("backstop_backend", ""))
+    if backstop_backend:
+        bs_model = _resolve_op_model(
+            backstop_backend, sel.get("backstop_model", ""), requirement)
+        add(backstop_backend, bs_model)
+
+    primary_name = str(cfg.get("primary_backend") or "")
+    others: list[tuple[dict, str, int]] = []
+    for index, provider in enumerate(cfg.get("llm_backends") or []):
+        if not isinstance(provider, dict) or provider.get("enabled", True) is False:
+            continue
+        model = _resolve_op_model(provider, "", requirement)
+        if not model:
+            continue
+        try:
+            prio = int(provider.get("priority", 99))
+        except (TypeError, ValueError):
+            prio = 99
+        is_primary = bool(primary_name and str(provider.get("name") or "") == primary_name)
+        others.append((provider, model, (0 if is_primary else 1, prio, index)))
+    others.sort(key=lambda item: item[2])
+    for provider, model, _index in others:
+        add(provider, model)
+
+    if not cands:
+        return []
+    try:
+        import cortexia_llm_health as health
+
+        return health.healthy_first(
+            cands, key=lambda item: (str(item[0].get("name") or ""), str(item[1] or "")))
+    except Exception:
+        return cands
 
 
 def call_operation(key: str, system: str, user,
@@ -958,6 +1058,9 @@ def call_operation(key: str, system: str, user,
 
     user 可以是字符串，也可以是 OpenAI 风格的 content parts（带图调用）。
     requires_vision=True 时，走默认模型的分支只会选视觉后端。
+
+    路由：主模型 → 显式副模型 → 显式兜底模型 → 其它启用后端（按优先级），健康的后端排前面；
+    任何一个失败就立刻启用链上的下一个，直到 deadline。
     """
     if not enabled():
         return ""
@@ -997,50 +1100,15 @@ def call_operation(key: str, system: str, user,
         if requires_vision and not requirement:
             requirement = "vision"
 
-        # 指定了后端 → 先用它；慢或失败时用副模型兜底
-        backend = _find_backend(cfg, sel["backend"])
-        fallback_backend = _find_backend(cfg, sel.get("fallback_backend", ""))
-        fb_model = ""
-        if fallback_backend:
-            fb_model = _resolve_op_model(
-                fallback_backend, sel.get("fallback_model", ""), requirement)
-        if backend:
-            model = _resolve_op_model(backend, sel["model"], requirement)
-            if not model:
-                backend = None
-        if backend:
-            same_as_primary = (
-                fallback_backend is not None
-                and fallback_backend.get("name") == backend.get("name")
-                and fb_model == model
-            )
-            fallback = None
-            if fallback_backend and fb_model and not same_as_primary:
-                fallback = lambda: _call_backend(
-                    fallback_backend, fb_model, system, user)
-            elif mod and hasattr(mod, "call_llm_with_failover"):
-                fallback = lambda: mod.call_llm_with_failover(
-                    cfg, system, user,
-                    exclude={backend.get("name", "")},
-                    requires_vision=requires_vision,
-                )
-            return _hedged_call(
-                lambda: _call_backend(backend, model, system, user),
-                fallback, hedge, deadline,
-            )
-
-        # 没指定主后端：走默认模型；显式配置了副模型时用它兜底
-        if not mod or not hasattr(mod, "call_llm_with_failover"):
+        plan = _operation_candidates(cfg, sel, requirement)
+        if not plan:
             return ""
-        fallback = None
-        if fallback_backend and fb_model:
-            fallback = lambda: _call_backend(
-                fallback_backend, fb_model, system, user)
-        return _hedged_call(
-            lambda: mod.call_llm_with_failover(
-                cfg, system, user, requires_vision=requires_vision),
-            fallback, hedge, deadline,
-        )
+        fns = [
+            (lambda b=backend, m=model: _call_backend(b, m, system, user))
+            for backend, model in plan
+        ]
+        # 第一候选是主模型，其余都作为后备链（含配置的副模型和兜底后端）
+        return _hedged_call(fns[0], None, hedge, deadline, extra_fallbacks=fns[1:])
     finally:
         if meter is not None:
             try:
@@ -1119,8 +1187,11 @@ def list_operations() -> list[dict]:
             "model": str(sel.get("model") or ""),
             "fallback_backend": str(sel.get("fallback_backend") or ""),
             "fallback_model": str(sel.get("fallback_model") or ""),
+            "backstop_backend": str(sel.get("backstop_backend") or ""),
+            "backstop_model": str(sel.get("backstop_model") or ""),
             "model_variable": str(sel.get("model_variable") or ""),
             "fallback_model_variable": str(sel.get("fallback_model_variable") or ""),
+            "backstop_model_variable": str(sel.get("backstop_model_variable") or ""),
             "latency_sensitive": op.get("latency_sensitive", True),
         })
     return out
@@ -1128,7 +1199,9 @@ def list_operations() -> list[dict]:
 
 def set_operation(key: str, backend: str = "", model: str = "",
                   fallback_backend: str = "", fallback_model: str = "",
-                  model_variable: str = "", fallback_model_variable: str = "") -> dict:
+                  model_variable: str = "", fallback_model_variable: str = "",
+                  backstop_backend: str = "", backstop_model: str = "",
+                  backstop_model_variable: str = "") -> dict:
     """写入某个操作的模型选择。返回写入后的条目。"""
     if key not in _OP_BY_KEY:
         raise KeyError(f"未知操作: {key}")
@@ -1149,6 +1222,12 @@ def set_operation(key: str, backend: str = "", model: str = "",
         entry["model_variable"] = model_variable.strip()
     if fallback_model_variable.strip():
         entry["fallback_model_variable"] = fallback_model_variable.strip()
+    if backstop_backend.strip():
+        entry["backstop_backend"] = backstop_backend.strip()
+    if backstop_model.strip():
+        entry["backstop_model"] = backstop_model.strip()
+    if backstop_model_variable.strip():
+        entry["backstop_model_variable"] = backstop_model_variable.strip()
     if entry:
         # 保留条目里不在表单上的字段（hedge_seconds / deadline_seconds 等）
         old = ops.get(key) if isinstance(ops.get(key), dict) else {}
@@ -1180,6 +1259,9 @@ def set_all(selections: dict[str, dict]) -> None:
             "fallback_model",
             "model_variable",
             "fallback_model_variable",
+            "backstop_backend",
+            "backstop_model",
+            "backstop_model_variable",
         ):
             value = str(sel.get(field) or "").strip()
             if value:

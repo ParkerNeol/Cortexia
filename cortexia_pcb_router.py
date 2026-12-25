@@ -5178,9 +5178,11 @@ def audit_board(session_id: str) -> dict:
                 "top": round(box["maxY"] - out["maxY"], 2),
             }
             if max(abs(v) for v in gaps.values()) > tol:
-                pour_bad.append(f"{p.get('net')}@L{pl} 距板框 {gaps}")
+                basis_note = "" if p.get("outline") else "（未读到轮廓多边形，按填充范围量，会被安全间距内缩）"
+                pour_bad.append(f"{p.get('net')}@L{pl} 距板框 {gaps}{basis_note}")
                 pour_items.append({"id": p.get("id"), "net": p.get("net"), "layer": pl,
-                                   "outline": _bbox_out(out), "gaps_mil": gaps})
+                                   "outline": _bbox_out(out), "gaps_mil": gaps,
+                                   "basis": "outline" if p.get("outline") else "fill_bbox"})
         add("pour_board_outline", not pour_bad,
             ("铺铜均贴到板框线" if pours else "没有铺铜") if not pour_bad else
             f"{len(pour_bad)} 块铺铜没有贴到板框线：{'；'.join(pour_bad[:4])}",

@@ -88,7 +88,7 @@ const LLM_PAGES = [
     label: '模型操作',
     href: '/settings/llm/operations',
     title: '模型操作',
-    subtitle: '给每个模型操作指定主模型和副模型，留空按默认模型调度',
+    subtitle: '给每个模型操作指定主模型、副模型和兜底模型，留空按默认模型调度',
     icon: FlaskConical,
   },
   {
@@ -255,6 +255,9 @@ function normalizeOps(ops: LlmOperation[]): LlmOperation[] {
     fallback_backend:
       typeof op.fallback_backend === 'string' ? op.fallback_backend : '',
     fallback_model: typeof op.fallback_model === 'string' ? op.fallback_model : '',
+    backstop_backend:
+      typeof op.backstop_backend === 'string' ? op.backstop_backend : '',
+    backstop_model: typeof op.backstop_model === 'string' ? op.backstop_model : '',
   }));
 }
 
@@ -445,7 +448,10 @@ export default function LlmSettingsPage({
     op.model_variable ||
     op.fallback_backend ||
     op.fallback_model ||
-    op.fallback_model_variable
+    op.fallback_model_variable ||
+    op.backstop_backend ||
+    op.backstop_model ||
+    op.backstop_model_variable
   ).length;
   const hasChanges = dirty || opsDirty;
   const enabledCount = providers.filter((p) =>
@@ -904,6 +910,9 @@ export default function LlmSettingsPage({
             fallback_model: string;
             model_variable: string;
             fallback_model_variable: string;
+            backstop_backend: string;
+            backstop_model: string;
+            backstop_model_variable: string;
           }
         > = {};
         for (const op of opsRef.current) {
@@ -914,6 +923,9 @@ export default function LlmSettingsPage({
             fallback_model: op.fallback_model.trim(),
             model_variable: (op.model_variable ?? '').trim(),
             fallback_model_variable: (op.fallback_model_variable ?? '').trim(),
+            backstop_backend: op.backstop_backend.trim(),
+            backstop_model: op.backstop_model.trim(),
+            backstop_model_variable: (op.backstop_model_variable ?? '').trim(),
           };
         }
         const res = await fetch('/api/settings/llm-operations', {
@@ -1075,7 +1087,10 @@ export default function LlmSettingsPage({
 
   function removeModelVariable(name: string) {
     const usage = ops.filter(
-      (op) => op.model_variable === name || op.fallback_model_variable === name
+      (op) =>
+        op.model_variable === name ||
+        op.fallback_model_variable === name ||
+        op.backstop_model_variable === name
     ).length;
     const warn =
       usage > 0
@@ -1091,6 +1106,8 @@ export default function LlmSettingsPage({
         model_variable: op.model_variable === name ? '' : op.model_variable,
         fallback_model_variable:
           op.fallback_model_variable === name ? '' : op.fallback_model_variable,
+        backstop_model_variable:
+          op.backstop_model_variable === name ? '' : op.backstop_model_variable,
       }))
     );
     setOpsDirty(true);
@@ -1102,7 +1119,7 @@ export default function LlmSettingsPage({
     <Section
       icon={<FlaskConical className="h-5 w-5" />}
       title="操作模型"
-      description="给每个模型操作指定主模型和副模型，选项来自所有启用的供应商，也可以选「模型变量」——改变量的指向，所有引用它的操作一起跟着变。留空就按默认模型调度。标「可慢速」的操作可以分配给天翼这类响应慢的模型，标「响应敏感」的不要用慢模型。带模态要求的操作只能选择符合要求的模型。"
+      description="给每个模型操作指定主模型、副模型和兜底模型（主、副都失败或冷却时才会轮到兜底，再往后才是其余启用后端），选项来自所有启用的供应商，也可以选「模型变量」——改变量的指向，所有引用它的操作一起跟着变。留空就按默认模型调度。标「可慢速」的操作可以分配给天翼这类响应慢的模型，标「响应敏感」的不要用慢模型。带模态要求的操作只能选择符合要求的模型。"
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs text-muted-foreground">
@@ -1154,7 +1171,8 @@ export default function LlmSettingsPage({
                 const usage = ops.filter(
                   (op) =>
                     op.model_variable === variable.name ||
-                    op.fallback_model_variable === variable.name
+                    op.fallback_model_variable === variable.name ||
+                    op.backstop_model_variable === variable.name
                 ).length;
                 return (
                   <div
@@ -1255,10 +1273,11 @@ export default function LlmSettingsPage({
         <p className="text-sm text-muted-foreground">暂无可配置的操作。</p>
       ) : (
         <div>
-          <div className="hidden grid-cols-[minmax(0,1fr)_220px_220px] gap-3 px-3 pb-1 text-[11px] text-muted-foreground md:grid">
+          <div className="hidden grid-cols-[minmax(0,1fr)_200px_200px_200px] gap-3 px-3 pb-1 text-[11px] text-muted-foreground md:grid">
             <span>操作</span>
             <span>主模型</span>
-            <span>副模型（主力失败时）</span>
+            <span>副模型（主模型失败时）</span>
+            <span>兜底模型（主副都失败时）</span>
           </div>
           <div className="space-y-5">
             {opsGroups.map((group) => (
@@ -1282,11 +1301,17 @@ export default function LlmSettingsPage({
                     const fallbackValue = op.fallback_model_variable
                       ? `var:${op.fallback_model_variable}`
                       : modelValue(op.fallback_backend, op.fallback_model);
+                    const backstopValue = op.backstop_model_variable
+                      ? `var:${op.backstop_model_variable}`
+                      : modelValue(op.backstop_backend, op.backstop_model);
                     const primaryVar = op.model_variable
                       ? modelVariables.find((v) => v.name === op.model_variable)
                       : undefined;
                     const fallbackVar = op.fallback_model_variable
                       ? modelVariables.find((v) => v.name === op.fallback_model_variable)
+                      : undefined;
+                    const backstopVar = op.backstop_model_variable
+                      ? modelVariables.find((v) => v.name === op.backstop_model_variable)
                       : undefined;
                     const primaryVarChoice = primaryVar
                       ? modelChoices.find(
@@ -1296,6 +1321,11 @@ export default function LlmSettingsPage({
                     const fallbackVarChoice = fallbackVar
                       ? modelChoices.find(
                           (c) => c.backend === fallbackVar.backend && c.model === fallbackVar.model
+                        )
+                      : undefined;
+                    const backstopVarChoice = backstopVar
+                      ? modelChoices.find(
+                          (c) => c.backend === backstopVar.backend && c.model === backstopVar.model
                         )
                       : undefined;
                     const variableOptions = modelVariables.map((variable) => {
@@ -1320,6 +1350,11 @@ export default function LlmSettingsPage({
                       op.fallback_backend,
                       op.fallback_model
                     );
+                    const backstopOptions = modelOptionsWithCurrent(
+                      opChoices,
+                      op.backstop_backend,
+                      op.backstop_model
+                    );
                     const primaryEligible = op.model_variable
                       ? Boolean(primaryVarChoice && choiceSupportsOp(primaryVarChoice, op))
                       : !(op.backend || op.model) ||
@@ -1328,20 +1363,28 @@ export default function LlmSettingsPage({
                       ? Boolean(fallbackVarChoice && choiceSupportsOp(fallbackVarChoice, op))
                       : !(op.fallback_backend || op.fallback_model) ||
                         opChoices.some((choice) => choice.value === fallbackValue);
+                    const backstopEligible = op.backstop_model_variable
+                      ? Boolean(backstopVarChoice && choiceSupportsOp(backstopVarChoice, op))
+                      : !(op.backstop_backend || op.backstop_model) ||
+                        opChoices.some((choice) => choice.value === backstopValue);
                     const invalidPrimary = !primaryEligible;
                     const invalidFallback = !fallbackEligible;
+                    const invalidBackstop = !backstopEligible;
                     const customized = Boolean(
                       op.backend ||
                         op.model ||
                         op.model_variable ||
                         op.fallback_backend ||
                         op.fallback_model ||
-                        op.fallback_model_variable
+                        op.fallback_model_variable ||
+                        op.backstop_backend ||
+                        op.backstop_model ||
+                        op.backstop_model_variable
                     );
                     return (
                       <div
                         key={op.key}
-                        className="grid grid-cols-1 items-center gap-3 rounded-lg border border-border/60 bg-background/40 p-3 md:grid-cols-[minmax(0,1fr)_220px_220px]"
+                        className="grid grid-cols-1 items-center gap-3 rounded-lg border border-border/60 bg-background/40 p-3 md:grid-cols-[minmax(0,1fr)_200px_200px_200px]"
                       >
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
@@ -1389,6 +1432,9 @@ export default function LlmSettingsPage({
                                     fallback_backend: '',
                                     fallback_model: '',
                                     fallback_model_variable: '',
+                                    backstop_backend: '',
+                                    backstop_model: '',
+                                    backstop_model_variable: '',
                                   })
                                 }
                                 className="text-[11px] text-muted-foreground underline-offset-2 hover:text-primary hover:underline"
@@ -1419,6 +1465,13 @@ export default function LlmSettingsPage({
                               {modalityText
                                 ? `当前副模型不符合「${modalityText}」，请重新选择。`
                                 : '当前副模型不可用，请重新选择。'}
+                            </p>
+                          )}
+                          {invalidBackstop && (
+                            <p className="mt-1 text-xs text-[#ff4757]">
+                              {modalityText
+                                ? `当前兜底模型不符合「${modalityText}」，请重新选择。`
+                                : '当前兜底模型不可用，请重新选择。'}
                             </p>
                           )}
                         </div>
@@ -1497,7 +1550,7 @@ export default function LlmSettingsPage({
                           }}
                           className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
                         >
-                          <option value="">无（失败后按默认模型兜底）</option>
+                          <option value="">无</option>
                           {op.fallback_model_variable && !fallbackVar && (
                             <option value={fallbackValue} disabled>
                               变量 {op.fallback_model_variable}（不存在）
@@ -1513,6 +1566,56 @@ export default function LlmSettingsPage({
                             </option>
                           ))}
                           {fallbackOptions.map((choice) => (
+                            <option key={choice.value} value={choice.value}>
+                              {choice.label}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={backstopValue}
+                          onChange={(e) => {
+                            const value = e.target.value;
+                            if (!value) {
+                              updateOp(op.key, {
+                                backstop_backend: '',
+                                backstop_model: '',
+                                backstop_model_variable: '',
+                              });
+                              return;
+                            }
+                            if (value.startsWith('var:')) {
+                              updateOp(op.key, {
+                                backstop_backend: '',
+                                backstop_model: '',
+                                backstop_model_variable: value.slice(4),
+                              });
+                              return;
+                            }
+                            const { backend, model } = splitModelValue(value);
+                            updateOp(op.key, {
+                              backstop_backend: backend,
+                              backstop_model: model,
+                              backstop_model_variable: '',
+                            });
+                          }}
+                          className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground focus:border-primary focus:outline-none"
+                        >
+                          <option value="">无（失败后按其余启用后端兜底）</option>
+                          {op.backstop_model_variable && !backstopVar && (
+                            <option value={backstopValue} disabled>
+                              变量 {op.backstop_model_variable}（不存在）
+                            </option>
+                          )}
+                          {variableOptions.map((option) => (
+                            <option
+                              key={option.value}
+                              value={option.value}
+                              disabled={!option.eligible}
+                            >
+                              {option.label}
+                            </option>
+                          ))}
+                          {backstopOptions.map((choice) => (
                             <option key={choice.value} value={choice.value}>
                               {choice.label}
                             </option>

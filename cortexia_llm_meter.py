@@ -284,6 +284,14 @@ def record(
     if _session_entries is not None:
         _session_entries.append(entry)
     _append_usage(entry)
+    # 健康状态：失败的后端进冷却，路由时自动跳过
+    try:
+        import cortexia_llm_health as _llm_health
+
+        _llm_health.record(backend, entry["model"], bool(ok), ms=ms,
+                           error="" if ok else str(error or ""))
+    except Exception:
+        pass
     sink = get_event_sink()
     if sink is not None:
         try:
