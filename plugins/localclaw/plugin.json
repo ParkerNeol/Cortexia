@@ -8,14 +8,32 @@
     {
       "name": "claw_screenshot",
       "description": "截取当前屏幕，保存到 .cortexia/logs/claw/ 并返回文件路径和尺寸。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_info",
       "description": "查看设备控制后端（pyautogui / ctypes）、日志目录、OCR 与 UIA 是否可用。排查失败时先调这个。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_observe",
@@ -23,15 +41,41 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题关键词，留空用当前屏幕"},
-          "goal": {"type": "string", "description": "要找的目标描述，用于视觉兜底"},
-          "mode": {"type": "string", "enum": ["auto", "uia", "ocr", "vlm"], "description": "感知方式，默认 auto"},
-          "interactive_only": {"type": "boolean", "description": "是否只返回可操作控件，默认 true"},
-          "max_nodes": {"type": "integer", "description": "最多返回多少节点，默认 200"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词，留空用当前屏幕"
+          },
+          "goal": {
+            "type": "string",
+            "description": "要找的目标描述，用于视觉兜底"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "uia",
+              "ocr",
+              "vlm"
+            ],
+            "description": "感知方式，默认 auto"
+          },
+          "interactive_only": {
+            "type": "boolean",
+            "description": "是否只返回可操作控件，默认 true"
+          },
+          "max_nodes": {
+            "type": "integer",
+            "description": "最多返回多少节点，默认 200"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_mission",
@@ -39,16 +83,47 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "goal": {"type": "string", "description": "任务目标，用自然语言写清楚要做什么"},
-          "success_criteria": {"type": "string", "description": "成功判据，界面上应出现什么，如「地址栏显示 weather」"},
-          "window": {"type": "string", "description": "目标窗口标题关键词，留空则不限定"},
-          "max_steps": {"type": "integer", "description": "最多动作步数，默认 12"},
-          "max_seconds": {"type": "number", "description": "最长运行秒数，默认 120"},
-          "allow_irreversible": {"type": "boolean", "description": "是否允许执行不可逆动作，默认 false"}
+          "goal": {
+            "type": "string",
+            "description": "任务目标，用自然语言写清楚要做什么"
+          },
+          "success_criteria": {
+            "type": "string",
+            "description": "成功判据，界面上应出现什么，如「地址栏显示 weather」"
+          },
+          "window": {
+            "type": "string",
+            "description": "目标窗口标题关键词，留空则不限定"
+          },
+          "max_steps": {
+            "type": "integer",
+            "description": "最多动作步数，默认 12"
+          },
+          "max_seconds": {
+            "type": "number",
+            "description": "最长运行秒数，默认 120"
+          },
+          "allow_irreversible": {
+            "type": "boolean",
+            "description": "是否允许执行不可逆动作，默认 false"
+          }
         },
-        "required": ["goal"]
+        "required": [
+          "goal"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "cost_hint": "slow",
+      "verify": {
+        "kind": "self"
+      },
+      "progress": true,
+      "long_running": true,
+      "resource": "desktop"
     },
     {
       "name": "claw_mission_resume",
@@ -56,23 +131,55 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "mission_id": {"type": "string", "description": "任务 ID"},
-          "extra_steps": {"type": "integer", "description": "追加步数，默认 6"},
-          "extra_seconds": {"type": "number", "description": "追加秒数，默认 60"}
+          "mission_id": {
+            "type": "string",
+            "description": "任务 ID"
+          },
+          "extra_steps": {
+            "type": "integer",
+            "description": "追加步数，默认 6"
+          },
+          "extra_seconds": {
+            "type": "number",
+            "description": "追加秒数，默认 60"
+          }
         },
-        "required": ["mission_id"]
+        "required": [
+          "mission_id"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "cost_hint": "slow",
+      "verify": {
+        "kind": "self"
+      },
+      "progress": true,
+      "long_running": true,
+      "resource": "desktop"
     },
     {
       "name": "claw_mission_list",
       "description": "列出最近的桌面任务及其状态，用于查看卡在哪一步。",
       "input_schema": {
         "type": "object",
-        "properties": {"limit": {"type": "integer", "description": "最多返回几条，默认 10"}},
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "description": "最多返回几条，默认 10"
+          }
+        },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_ground",
@@ -80,12 +187,25 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "goal": {"type": "string", "description": "要找的目标，如「蓝色发送按钮」"},
-          "window": {"type": "string", "description": "窗口标题关键词，留空用当前屏幕"}
+          "goal": {
+            "type": "string",
+            "description": "要找的目标，如「蓝色发送按钮」"
+          },
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词，留空用当前屏幕"
+          }
         },
-        "required": ["goal"]
+        "required": [
+          "goal"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_verify",
@@ -93,15 +213,37 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "expect": {"type": "string", "description": "预期出现的界面文字或状态"},
-          "window": {"type": "string", "description": "窗口标题关键词，留空用当前屏幕"},
-          "timeout": {"type": "number", "description": "等待秒数，默认 3"},
-          "use_vlm": {"type": "boolean", "description": "OCR 判不了时是否用视觉模型对比，默认 true"},
-          "visual_only": {"type": "boolean", "description": "预期本身是视觉状态（图标变色等）时设为 true，才会采信视觉模型结论"}
+          "expect": {
+            "type": "string",
+            "description": "预期出现的界面文字或状态"
+          },
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词，留空用当前屏幕"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "等待秒数，默认 3"
+          },
+          "use_vlm": {
+            "type": "boolean",
+            "description": "OCR 判不了时是否用视觉模型对比，默认 true"
+          },
+          "visual_only": {
+            "type": "boolean",
+            "description": "预期本身是视觉状态（图标变色等）时设为 true，才会采信视觉模型结论"
+          }
         },
-        "required": ["expect"]
+        "required": [
+          "expect"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_look",
@@ -109,13 +251,27 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题关键词，留空用当前屏幕"},
-          "question": {"type": "string", "description": "希望重点看什么"},
-          "deep": {"type": "boolean", "description": "是否调用视觉模型深度描述，默认 false"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词，留空用当前屏幕"
+          },
+          "question": {
+            "type": "string",
+            "description": "希望重点看什么"
+          },
+          "deep": {
+            "type": "boolean",
+            "description": "是否调用视觉模型深度描述，默认 false"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_app_read",
@@ -123,11 +279,19 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题关键词或句柄，留空用前台窗口"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词或句柄，留空用前台窗口"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_browser_navigate",
@@ -135,13 +299,33 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "target": {"type": "string", "description": "URL 或搜索词"},
-          "window": {"type": "string", "description": "浏览器窗口标题关键词，留空用前台窗口"},
-          "expect": {"type": "string", "description": "可选，导航后应出现的页面文字，用于验证"}
+          "target": {
+            "type": "string",
+            "description": "URL 或搜索词"
+          },
+          "window": {
+            "type": "string",
+            "description": "浏览器窗口标题关键词，留空用前台窗口"
+          },
+          "expect": {
+            "type": "string",
+            "description": "可选，导航后应出现的页面文字，用于验证"
+          }
         },
-        "required": ["target"]
+        "required": [
+          "target"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "slow",
+      "verify": {
+        "kind": "self"
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_uia_tree",
@@ -149,14 +333,31 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题关键词，留空用前台窗口"},
-          "interactive_only": {"type": "boolean", "description": "只返回可操作控件，默认 true"},
-          "max_depth": {"type": "integer", "description": "最大深度，默认 8"},
-          "max_nodes": {"type": "integer", "description": "最多返回节点数，默认 300"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词，留空用前台窗口"
+          },
+          "interactive_only": {
+            "type": "boolean",
+            "description": "只返回可操作控件，默认 true"
+          },
+          "max_depth": {
+            "type": "integer",
+            "description": "最大深度，默认 8"
+          },
+          "max_nodes": {
+            "type": "integer",
+            "description": "最多返回节点数，默认 300"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_uia_find",
@@ -164,16 +365,39 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题关键词，留空用前台窗口"},
-          "text": {"type": "string", "description": "控件名称，支持包含匹配"},
-          "kind": {"type": "string", "description": "控件类型，如 Button / Edit / MenuItem"},
-          "automation_id": {"type": "string", "description": "控件 automation_id"},
-          "exact": {"type": "boolean", "description": "名称是否精确匹配，默认 false"},
-          "interactive_only": {"type": "boolean", "description": "只找可操作控件，默认 true"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词，留空用前台窗口"
+          },
+          "text": {
+            "type": "string",
+            "description": "控件名称，支持包含匹配"
+          },
+          "kind": {
+            "type": "string",
+            "description": "控件类型，如 Button / Edit / MenuItem"
+          },
+          "automation_id": {
+            "type": "string",
+            "description": "控件 automation_id"
+          },
+          "exact": {
+            "type": "boolean",
+            "description": "名称是否精确匹配，默认 false"
+          },
+          "interactive_only": {
+            "type": "boolean",
+            "description": "只找可操作控件，默认 true"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_uia_action",
@@ -181,14 +405,52 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "node_id": {"type": "string", "description": "claw_uia_tree 或 claw_uia_find 返回的 node_id"},
-          "action": {"type": "string", "enum": ["invoke", "set_value", "toggle", "select", "expand", "collapse", "focus", "scroll", "click"], "description": "要执行的动作"},
-          "value": {"type": "string", "description": "set_value 的文本，或 scroll 的方向 up/down/left/right"},
-          "expect": {"type": "string", "description": "可选，动作后应出现的界面文字，用于验证"}
+          "node_id": {
+            "type": "string",
+            "description": "claw_uia_tree 或 claw_uia_find 返回的 node_id"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "invoke",
+              "set_value",
+              "toggle",
+              "select",
+              "expand",
+              "collapse",
+              "focus",
+              "scroll",
+              "click"
+            ],
+            "description": "要执行的动作"
+          },
+          "value": {
+            "type": "string",
+            "description": "set_value 的文本，或 scroll 的方向 up/down/left/right"
+          },
+          "expect": {
+            "type": "string",
+            "description": "可选，动作后应出现的界面文字，用于验证"
+          }
         },
-        "required": ["node_id", "action"]
+        "required": [
+          "node_id",
+          "action"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_click",
@@ -196,14 +458,46 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "x": {"type": "integer", "description": "屏幕 x 坐标"},
-          "y": {"type": "integer", "description": "屏幕 y 坐标"},
-          "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "鼠标键，默认 left"},
-          "expect": {"type": "string", "description": "可选，动作后应出现的界面文字，用于验证"}
+          "x": {
+            "type": "integer",
+            "description": "屏幕 x 坐标"
+          },
+          "y": {
+            "type": "integer",
+            "description": "屏幕 y 坐标"
+          },
+          "button": {
+            "type": "string",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "description": "鼠标键，默认 left"
+          },
+          "expect": {
+            "type": "string",
+            "description": "可选，动作后应出现的界面文字，用于验证"
+          }
         },
-        "required": ["x", "y"]
+        "required": [
+          "x",
+          "y"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_double_click",
@@ -211,12 +505,33 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "x": {"type": "integer", "description": "屏幕 x 坐标"},
-          "y": {"type": "integer", "description": "屏幕 y 坐标"}
+          "x": {
+            "type": "integer",
+            "description": "屏幕 x 坐标"
+          },
+          "y": {
+            "type": "integer",
+            "description": "屏幕 y 坐标"
+          }
         },
-        "required": ["x", "y"]
+        "required": [
+          "x",
+          "y"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_type",
@@ -224,13 +539,36 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "text": {"type": "string", "description": "要键入的文本"},
-          "interval": {"type": "number", "description": "字符间隔秒数，默认 0.01"},
-          "expect": {"type": "string", "description": "可选，动作后应出现的界面文字，用于验证"}
+          "text": {
+            "type": "string",
+            "description": "要键入的文本"
+          },
+          "interval": {
+            "type": "number",
+            "description": "字符间隔秒数，默认 0.01"
+          },
+          "expect": {
+            "type": "string",
+            "description": "可选，动作后应出现的界面文字，用于验证"
+          }
         },
-        "required": ["text"]
+        "required": [
+          "text"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_press",
@@ -238,12 +576,32 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "key": {"type": "string", "description": "键名，大小写不敏感"},
-          "expect": {"type": "string", "description": "可选，动作后应出现的界面文字，用于验证"}
+          "key": {
+            "type": "string",
+            "description": "键名，大小写不敏感"
+          },
+          "expect": {
+            "type": "string",
+            "description": "可选，动作后应出现的界面文字，用于验证"
+          }
         },
-        "required": ["key"]
+        "required": [
+          "key"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_scroll",
@@ -251,12 +609,34 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "direction": {"type": "string", "enum": ["up", "down"], "description": "滚动方向，默认 down"},
-          "amount": {"type": "integer", "description": "滚动单位数，默认 3"}
+          "direction": {
+            "type": "string",
+            "enum": [
+              "up",
+              "down"
+            ],
+            "description": "滚动方向，默认 down"
+          },
+          "amount": {
+            "type": "integer",
+            "description": "滚动单位数，默认 3"
+          }
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_hotkey",
@@ -266,14 +646,33 @@
         "properties": {
           "keys": {
             "type": "array",
-            "items": {"type": "string"},
+            "items": {
+              "type": "string"
+            },
             "description": "按键数组，如 [\"ctrl\", \"shift\", \"s\"]"
           },
-          "expect": {"type": "string", "description": "可选，动作后应出现的界面文字，用于验证"}
+          "expect": {
+            "type": "string",
+            "description": "可选，动作后应出现的界面文字，用于验证"
+          }
         },
-        "required": ["keys"]
+        "required": [
+          "keys"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_drag",
@@ -281,43 +680,131 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "x1": {"type": "integer", "description": "起点 x"},
-          "y1": {"type": "integer", "description": "起点 y"},
-          "x2": {"type": "integer", "description": "终点 x"},
-          "y2": {"type": "integer", "description": "终点 y"},
-          "duration": {"type": "number", "description": "拖拽时长秒数，默认 0.3"},
-          "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "鼠标键，默认 left"},
-          "expect": {"type": "string", "description": "可选，动作后应出现的界面文字，用于验证"}
+          "x1": {
+            "type": "integer",
+            "description": "起点 x"
+          },
+          "y1": {
+            "type": "integer",
+            "description": "起点 y"
+          },
+          "x2": {
+            "type": "integer",
+            "description": "终点 x"
+          },
+          "y2": {
+            "type": "integer",
+            "description": "终点 y"
+          },
+          "duration": {
+            "type": "number",
+            "description": "拖拽时长秒数，默认 0.3"
+          },
+          "button": {
+            "type": "string",
+            "enum": [
+              "left",
+              "right",
+              "middle"
+            ],
+            "description": "鼠标键，默认 left"
+          },
+          "expect": {
+            "type": "string",
+            "description": "可选，动作后应出现的界面文字，用于验证"
+          }
         },
-        "required": ["x1", "y1", "x2", "y2"]
+        "required": [
+          "x1",
+          "y1",
+          "x2",
+          "y2"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_clipboard_get",
       "description": "读取剪贴板文本。前台窗口在黑名单中时会被拒绝。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_clipboard_set",
       "description": "把文本写入剪贴板，之后可以用 claw_paste 或无参数粘贴。",
       "input_schema": {
         "type": "object",
-        "properties": {"text": {"type": "string", "description": "要写入的文本"}},
-        "required": ["text"]
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "要写入的文本"
+          }
+        },
+        "required": [
+          "text"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_clipboard_get"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_paste",
       "description": "粘贴。text 为空时粘贴当前剪贴板内容（Ctrl+V）；传 text 时先写入剪贴板再粘贴，完成后恢复原剪贴板。",
       "input_schema": {
         "type": "object",
-        "properties": {"text": {"type": "string", "description": "可选，要粘贴的文本"}},
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "可选，要粘贴的文本"
+          }
+        },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_find",
@@ -325,12 +812,25 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "template_path": {"type": "string", "description": "模板图片路径"},
-          "confidence": {"type": "number", "description": "匹配阈值 0.0-1.0，默认 0.8"}
+          "template_path": {
+            "type": "string",
+            "description": "模板图片路径"
+          },
+          "confidence": {
+            "type": "number",
+            "description": "匹配阈值 0.0-1.0，默认 0.8"
+          }
         },
-        "required": ["template_path"]
+        "required": [
+          "template_path"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_find_text",
@@ -338,22 +838,45 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "text": {"type": "string", "description": "要找的文字，可以是多字词"},
-          "language": {"type": "string", "description": "OCR 语言标签，如 zh-Hans-CN / en-US。留空用系统默认"}
+          "text": {
+            "type": "string",
+            "description": "要找的文字，可以是多字词"
+          },
+          "language": {
+            "type": "string",
+            "description": "OCR 语言标签，如 zh-Hans-CN / en-US。留空用系统默认"
+          }
         },
-        "required": ["text"]
+        "required": [
+          "text"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_read_screen",
       "description": "用 OCR 读出整个屏幕的文字，按行返回。用于了解当前界面有什么内容、有哪些可点的文字。",
       "input_schema": {
         "type": "object",
-        "properties": {"language": {"type": "string", "description": "OCR 语言标签，留空用系统默认"}},
+        "properties": {
+          "language": {
+            "type": "string",
+            "description": "OCR 语言标签，留空用系统默认"
+          }
+        },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_see",
@@ -361,13 +884,33 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题关键词，留空则分析整个屏幕"},
-          "language": {"type": "string", "description": "OCR 语言标签，留空用系统默认"},
-          "source": {"type": "string", "enum": ["auto", "uia", "ocr", "vlm"], "description": "感知方式，默认 auto：UIA 优先，其次 OCR"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词，留空则分析整个屏幕"
+          },
+          "language": {
+            "type": "string",
+            "description": "OCR 语言标签，留空用系统默认"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "uia",
+              "ocr",
+              "vlm"
+            ],
+            "description": "感知方式，默认 auto：UIA 优先，其次 OCR"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_capture",
@@ -375,11 +918,21 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题关键词"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题关键词"
+          }
         },
-        "required": ["window"]
+        "required": [
+          "window"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     },
     {
       "name": "claw_click_element",
@@ -387,27 +940,86 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "text": {"type": "string", "description": "要点击的元素文字"},
-          "kind": {"type": "string", "enum": ["button", "nav", "input", "text", "title"], "description": "限定元素类型，可选"},
-          "window": {"type": "string", "description": "限定在某个窗口内找，留空则全屏"},
-          "source": {"type": "string", "enum": ["auto", "uia", "ocr"], "description": "定位方式，默认 auto：UIA 优先，其次 OCR"},
-          "expect": {"type": "string", "description": "可选，动作后应出现的界面文字，用于验证"}
+          "text": {
+            "type": "string",
+            "description": "要点击的元素文字"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "button",
+              "nav",
+              "input",
+              "text",
+              "title"
+            ],
+            "description": "限定元素类型，可选"
+          },
+          "window": {
+            "type": "string",
+            "description": "限定在某个窗口内找，留空则全屏"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "uia",
+              "ocr"
+            ],
+            "description": "定位方式，默认 auto：UIA 优先，其次 OCR"
+          },
+          "expect": {
+            "type": "string",
+            "description": "可选，动作后应出现的界面文字，用于验证"
+          }
         },
-        "required": ["text"]
+        "required": [
+          "text"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_observe"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_window_list",
       "description": "列出当前所有可见窗口的标题和位置。用于知道有哪些应用开着、目标窗口在哪。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_active_window",
       "description": "返回当前焦点窗口的标题和位置。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_activate_window",
@@ -415,11 +1027,28 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "title": {"type": "string", "description": "窗口标题关键词，不区分大小写"}
+          "title": {
+            "type": "string",
+            "description": "窗口标题关键词，不区分大小写"
+          }
         },
-        "required": ["title"]
+        "required": [
+          "title"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_active_window"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_launch",
@@ -427,11 +1056,28 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "target": {"type": "string", "description": "程序名、完整路径或 URL"}
+          "target": {
+            "type": "string",
+            "description": "程序名、完整路径或 URL"
+          }
         },
-        "required": ["target"]
+        "required": [
+          "target"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_window_list"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_wait_for",
@@ -439,13 +1085,29 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "text": {"type": "string", "description": "等待出现的文字"},
-          "timeout": {"type": "number", "description": "超时秒数，默认 10"},
-          "interval": {"type": "number", "description": "轮询间隔秒数，默认 0.5"}
+          "text": {
+            "type": "string",
+            "description": "等待出现的文字"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "超时秒数，默认 10"
+          },
+          "interval": {
+            "type": "number",
+            "description": "轮询间隔秒数，默认 0.5"
+          }
         },
-        "required": ["text"]
+        "required": [
+          "text"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_script",
@@ -453,27 +1115,62 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "code": {"type": "string", "description": "Python 脚本。可用变量：core、ocr、time。用 print 输出进度，结果放在 result 变量里"}
+          "code": {
+            "type": "string",
+            "description": "Python 脚本。可用变量：core、ocr、time。用 print 输出进度，结果放在 result 变量里"
+          }
         },
-        "required": ["code"]
+        "required": [
+          "code"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "cost_hint": "slow",
+      "verify": {
+        "kind": "self"
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_wait",
       "description": "等待指定秒数，用于等界面加载。",
       "input_schema": {
         "type": "object",
-        "properties": {"seconds": {"type": "number", "description": "等待秒数"}},
-        "required": ["seconds"]
+        "properties": {
+          "seconds": {
+            "type": "number",
+            "description": "等待秒数"
+          }
+        },
+        "required": [
+          "seconds"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_workflow_list",
       "description": "列出所有已保存的桌面操作流程。用户说'执行那个流程'或想复用之前的操作时先调这个。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_workflow_get",
@@ -481,12 +1178,25 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "name": {"type": "string", "description": "工作流名（kebab-case）"},
-          "params": {"type": "object", "description": "参数键值对，如 {\"keyword\": \"天气\"}"}
+          "name": {
+            "type": "string",
+            "description": "工作流名（kebab-case）"
+          },
+          "params": {
+            "type": "object",
+            "description": "参数键值对，如 {\"keyword\": \"天气\"}"
+          }
         },
-        "required": ["name"]
+        "required": [
+          "name"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_workflow_save",
@@ -494,30 +1204,89 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "name": {"type": "string", "description": "工作流名，kebab-case，如 open-browser-search"},
-          "description": {"type": "string", "description": "一句话说明这个流程做什么"},
-          "params": {"type": "array", "items": {"type": "string"}, "description": "参数名列表，说明里用 {{参数名}} 引用"},
-          "instructions": {"type": "string", "description": "操作说明，自然语言分步骤写，如 '1. 把 Edge 切到前台 2. 找到地址栏 3. 输入 {{keyword}} 回车'"}
+          "name": {
+            "type": "string",
+            "description": "工作流名，kebab-case，如 open-browser-search"
+          },
+          "description": {
+            "type": "string",
+            "description": "一句话说明这个流程做什么"
+          },
+          "params": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "参数名列表，说明里用 {{参数名}} 引用"
+          },
+          "instructions": {
+            "type": "string",
+            "description": "操作说明，自然语言分步骤写，如 '1. 把 Edge 切到前台 2. 找到地址栏 3. 输入 {{keyword}} 回车'"
+          }
         },
-        "required": ["name", "description", "instructions"]
+        "required": [
+          "name",
+          "description",
+          "instructions"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_workflow_list"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_workflow_delete",
       "description": "删除一个已保存的工作流。",
       "input_schema": {
         "type": "object",
-        "properties": {"name": {"type": "string", "description": "工作流名"}},
-        "required": ["name"]
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "工作流名"
+          }
+        },
+        "required": [
+          "name"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "claw_workflow_list"
+        ]
+      },
+      "resource": "desktop"
     },
     {
       "name": "claw_host_status",
       "description": "查看本机运行状态：CPU、内存、磁盘、开机时长、电池、前台窗口。远程问'电脑怎么样'时先调这个。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "claw_describe_window",
@@ -525,12 +1294,23 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "window": {"type": "string", "description": "窗口标题子串，不填则用前台窗口"},
-          "language": {"type": "string", "description": "OCR 语言，留空自动"}
+          "window": {
+            "type": "string",
+            "description": "窗口标题子串，不填则用前台窗口"
+          },
+          "language": {
+            "type": "string",
+            "description": "OCR 语言，留空自动"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     }
   ]
 }

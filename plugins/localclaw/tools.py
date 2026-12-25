@@ -115,6 +115,68 @@ _AUTOMATION_TOOLS = {
 }
 
 
+def _attach_meta(result: dict, tool_name: str) -> dict:
+    """统一 v2 封套：动作结果带 self verify 证据，截图进 artifacts，错误码补齐。"""
+    import cortexia_tool_runtime as tool_runtime
+
+    if not isinstance(result, dict):
+        return {"ok": False, "error": f"{tool_name} 返回格式异常", "error_code": "INTERNAL"}
+    if result.get("ok"):
+        evidence: list[dict] = []
+        artifacts: list[dict] = []
+        shot = str(result.get("screenshot") or "").strip()
+        if shot:
+            artifacts.append({"kind": "image", "path": shot})
+        if result.get("expect"):
+            verified = result.get("verified")
+            item = {
+                "kind": "verify", "ok": bool(verified),
+                "method": str(result.get("verify_method") or ""),
+                "expect": str(result.get("expect") or ""),
+            }
+            if result.get("verify_error"):
+                item["error"] = str(result["verify_error"])
+            elif result.get("evidence"):
+                item["detail"] = result.get("evidence")
+            evidence.append(item)
+            if verified:
+                result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+                    status="success", summary=f"{tool_name} 完成并验证通过",
+                    evidence=evidence, artifacts=artifacts)
+            else:
+                result["ok"] = False
+                result["error_code"] = "VERIFY_FAILED"
+                result["error"] = (
+                    f"动作已执行，但未能验证预期「{result.get('expect')}」"
+                    + (f"：{result.get('verify_error')}" if result.get("verify_error") else "")
+                )
+                result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+                    status="partial", summary=result["error"][:200],
+                    evidence=evidence, artifacts=artifacts)
+        else:
+            evidence.append({
+                "kind": "self", "ok": True, "tool": tool_name,
+                "via": "screenshot" if shot else "self",
+            })
+            result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+                status="success", summary=f"{tool_name} 完成",
+                evidence=evidence, artifacts=artifacts)
+    else:
+        code = str(result.get("error_code") or "").strip()
+        if not code:
+            code = tool_runtime.infer_error_code(result.get("error")) or "INTERNAL"
+        result["error_code"] = code
+        result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status="timeout" if code == "TIMEOUT" else "failed",
+            summary=str(result.get("error") or f"{tool_name} 失败")[:200],
+            evidence=[{"kind": "self", "ok": False, "tool": tool_name,
+                       "error_code": code}],
+            error={"category": tool_runtime.error_info(code)["category"],
+                   "retryable": tool_runtime.error_info(code)["retryable"],
+                   "reason": str(result.get("error") or "")[:500]})
+    return result
+
+
 def execute(tool_name: str, args: dict, ctx) -> dict:
     from cortexia_localclaw.window_guard import WindowBlocked
 
@@ -128,10 +190,11 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
         else:
             result = _execute(tool_name, args, ctx)
     except WindowBlocked as exc:
-        return _fail(str(exc))
+        return _attach_meta(
+            {"ok": False, "error": str(exc), "error_code": "DENIED"}, tool_name)
     if isinstance(result, dict) and result.get("ok") and args.get("expect"):
         result.update(_verify_after(args, str(args.get("window") or "")))
-    return result
+    return _attach_meta(result, tool_name)
 
 
 def _execute(tool_name: str, args: dict, ctx) -> dict:

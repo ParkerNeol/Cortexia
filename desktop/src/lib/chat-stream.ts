@@ -20,7 +20,17 @@ export interface LiveEvent {
   ms?: number;
   tokens?: number;
   stage?: string;
-  subagent?: number;
+  subagent?: number | boolean;
+  // 工具运行时 v2 事件字段
+  run_id?: string;
+  status?: string;
+  duration_ms?: number;
+  summary?: string;
+  evidence_ok?: boolean | null;
+  message?: string;
+  current?: number | null;
+  total?: number | null;
+  pct?: number | null;
 }
 
 export interface TaskSnapshot {

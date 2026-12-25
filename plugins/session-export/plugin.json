@@ -11,11 +11,19 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "limit": {"type": "integer", "description": "最多列几条，默认 10"}
+          "limit": {
+            "type": "integer",
+            "description": "最多列几条，默认 10"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "session_export",
@@ -23,16 +31,42 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "session_id": {"type": "string", "description": "会话 ID，不填用当前会话"},
-          "from": {"type": "string", "description": "起始时间 HH:MM，按会话日志里的时间"},
-          "to": {"type": "string", "description": "结束时间 HH:MM"},
-          "keyword": {"type": "string", "description": "只导出包含该关键词的问答（问题连同回答一起保留）"},
-          "title": {"type": "string", "description": "导出文件标题，可空"},
-          "output": {"type": "string", "description": "输出文件绝对路径，默认桌面"}
+          "session_id": {
+            "type": "string",
+            "description": "会话 ID，不填用当前会话"
+          },
+          "from": {
+            "type": "string",
+            "description": "起始时间 HH:MM，按会话日志里的时间"
+          },
+          "to": {
+            "type": "string",
+            "description": "结束时间 HH:MM"
+          },
+          "keyword": {
+            "type": "string",
+            "description": "只导出包含该关键词的问答（问题连同回答一起保留）"
+          },
+          "title": {
+            "type": "string",
+            "description": "导出文件标题，可空"
+          },
+          "output": {
+            "type": "string",
+            "description": "输出文件绝对路径，默认桌面"
+          }
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "self"
+      }
     }
   ]
 }

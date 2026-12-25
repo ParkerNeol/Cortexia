@@ -13,7 +13,14 @@
         "properties": {},
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_sessions",
@@ -23,7 +30,14 @@
         "properties": {},
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_open",
@@ -42,7 +56,18 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_close",
@@ -59,7 +84,18 @@
           "session_id"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "fast"
     },
     {
       "name": "eda_invoke",
@@ -100,7 +136,18 @@
           "session_id"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "external",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_doc_api",
@@ -123,7 +170,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_doc_format",
@@ -142,7 +196,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_validate",
@@ -175,7 +236,14 @@
           "file"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_functions",
@@ -192,7 +260,14 @@
           "session_id"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_mode",
@@ -211,7 +286,18 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "fast"
     },
     {
       "name": "sch_read",
@@ -234,7 +320,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "sch_layout",
@@ -323,7 +416,25 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ],
+        "require": [
+          "component_overlap",
+          "label_overlap"
+        ]
+      },
+      "cost_hint": "minutes"
     },
     {
       "name": "sch_audit",
@@ -346,7 +457,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "sch_no_connect",
@@ -399,7 +517,21 @@
           "items"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_add_net_flags",
@@ -463,7 +595,21 @@
           "flags"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_route_nets",
@@ -505,7 +651,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "minutes"
     },
     {
       "name": "pcb_route",
@@ -607,13 +767,53 @@
           "power_net": {
             "type": "string",
             "description": "AI 指定作为内层电源平面的网络名（四层模式用）；不传则由执行器按网络名推断。"
+          },
+          "verify": {
+            "type": "boolean",
+            "description": "布线后是否跑 pcb_audit / pcb_check_drc 作为验证证据，默认 true；设 false 跳过（返回会标记未验证）"
+          },
+          "node_budget": {
+            "type": "integer",
+            "description": "单条连线 A* 最多扩展节点数，默认 40000（config.tool_runtime.pcb_route.node_budget 可覆盖），只影响搜索上限，不会放松 DRC"
+          },
+          "net_budget": {
+            "type": "integer",
+            "description": "单个网络所有连线合计最多扩展节点数，默认 120000"
           }
         },
         "required": [
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "limits": {
+        "nodes": 120000,
+        "edges": 40000
+      },
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit",
+          "pcb_check_drc"
+        ],
+        "require": [
+          "routing_complete",
+          "pad_short"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_audit",
@@ -630,7 +830,14 @@
           "session_id"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_clear_routing",
@@ -654,7 +861,26 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_baseline",
@@ -687,7 +913,21 @@
           "session_id"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_diff",
@@ -708,7 +948,14 @@
           "session_id"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_rollback",
@@ -733,7 +980,21 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_diff"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_recreate",
@@ -760,7 +1021,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_state"
+        ]
+      },
+      "cost_hint": "slow"
     },
     {
       "name": "pcb_move",
@@ -810,7 +1085,26 @@
           "moves"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_move_text",
@@ -869,7 +1163,26 @@
           "items"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_texts",
@@ -938,7 +1251,26 @@
           "texts"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_label_pins",
@@ -959,7 +1291,26 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_place_designators",
@@ -980,7 +1331,26 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_cutout",
@@ -1015,7 +1385,26 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_holes",
@@ -1064,7 +1453,26 @@
           "holes"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_normalize_text",
@@ -1081,7 +1489,26 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_layout",
@@ -1098,7 +1525,14 @@
           "session_id"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_place",
@@ -1134,7 +1568,26 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "minutes"
     },
     {
       "name": "pcb_ca_place",
@@ -1228,7 +1681,26 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "minutes"
     },
     {
       "name": "eda_search",
@@ -1257,7 +1729,14 @@
           "query"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_paths",
@@ -1272,7 +1751,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_documents",
@@ -1287,7 +1773,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_open_document",
@@ -1322,7 +1815,18 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_place_components",
@@ -1362,7 +1866,21 @@
           "parts"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_add_net_labels",
@@ -1397,7 +1915,21 @@
           "labels"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_add_wires",
@@ -1432,7 +1964,21 @@
           "wires"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_connect_pins",
@@ -1467,7 +2013,21 @@
           "connections"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_ext_call",
@@ -1499,7 +2059,18 @@
           "api"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "external",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_update_components",
@@ -1539,7 +2110,21 @@
           "updates"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_replace_components",
@@ -1579,7 +2164,21 @@
           "replacements"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_remove_primitives",
@@ -1619,7 +2218,21 @@
           "items"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_add_texts",
@@ -1659,7 +2272,21 @@
           "texts"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_remove_pin_wires",
@@ -1699,7 +2326,21 @@
           "items"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_state",
@@ -1722,7 +2363,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_components",
@@ -1754,7 +2402,21 @@
           "components"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_state"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_tracks",
@@ -1790,7 +2452,21 @@
           "tracks"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_state"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_vias",
@@ -1826,7 +2502,21 @@
           "vias"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_state"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_set_outline",
@@ -1871,7 +2561,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_state"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_set_copper_layers",
@@ -1900,7 +2604,21 @@
           "count"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_state"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_check_drc",
@@ -1921,7 +2639,14 @@
           "session_id"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_export",
@@ -1931,7 +2656,7 @@
         "properties": {
           "dir": {
             "type": "string",
-            "description": "绝对目录路径，如 D:/Desktop/Cortexia/workspace/项目/<项目名>/"
+            "description": "绝对目录路径，如 E:/Cortexia/workspace/项目/<项目名>/"
           },
           "baseName": {
             "type": "string",
@@ -1981,7 +2706,21 @@
           "dir"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "self",
+        "require": [
+          "files_exist_nonempty"
+        ]
+      },
+      "cost_hint": "slow"
     },
     {
       "name": "pcb_sync_schematic",
@@ -2004,7 +2743,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_state"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_review",
@@ -2034,7 +2787,14 @@
           "session_id"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_visualize",
@@ -2059,7 +2819,14 @@
           "session_id"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "sch_rect_list",
@@ -2086,7 +2853,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "sch_rect_remove",
@@ -2128,7 +2902,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_resize_pads",
@@ -2232,7 +3020,21 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_remove_texts",
@@ -2279,7 +3081,21 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_remove_vias",
@@ -2311,7 +3127,21 @@
           "session_id"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_drc",
@@ -2338,7 +3168,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "sch_verify_netlist",
@@ -2365,7 +3202,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "sch_export",
@@ -2429,7 +3273,21 @@
           "dir"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "self",
+        "require": [
+          "files_exist_nonempty"
+        ]
+      },
+      "cost_hint": "slow"
     },
     {
       "name": "sch_update_texts",
@@ -2462,7 +3320,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_update_wires",
@@ -2501,7 +3373,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_add_buses",
@@ -2536,7 +3422,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_add_graphics",
@@ -2571,7 +3471,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_add_ports",
@@ -2598,7 +3512,21 @@
           "items"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_insert_cbb",
@@ -2651,7 +3579,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_function_groups",
@@ -2680,7 +3622,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "sch_rect_edit",
@@ -2715,7 +3671,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "sch",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "sch_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_modify_tracks",
@@ -2757,7 +3727,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_remove_components",
@@ -2794,7 +3778,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_keepout",
@@ -2832,7 +3830,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_pour",
@@ -2876,7 +3888,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "slow"
     },
     {
       "name": "pcb_modify_vias",
@@ -2914,7 +3940,21 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_update_pads",
@@ -2941,7 +3981,21 @@
           "items"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_update_components",
@@ -2968,7 +4022,21 @@
           "items"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_query",
@@ -3009,7 +4077,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_drc_config",
@@ -3065,7 +4140,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_netclass",
@@ -3109,7 +4198,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_diff_pair",
@@ -3150,7 +4253,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_fanout",
@@ -3193,7 +4310,22 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit",
+          "pcb_check_drc"
+        ]
+      },
+      "cost_hint": "minutes"
     },
     {
       "name": "pcb_add_shapes",
@@ -3220,7 +4352,21 @@
           "items"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_fill",
@@ -3247,7 +4393,21 @@
           "items"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_image",
@@ -3274,7 +4434,21 @@
           "items"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_add_dimensions",
@@ -3301,7 +4475,21 @@
           "items"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_equal_length",
@@ -3344,7 +4532,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_pad_pair_group",
@@ -3387,7 +4589,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_layers",
@@ -3430,7 +4646,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_render_3d",
@@ -3467,7 +4697,21 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit"
+        ]
+      },
+      "cost_hint": "slow"
     },
     {
       "name": "pcb_dfm",
@@ -3493,7 +4737,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "pcb_net_info",
@@ -3533,7 +4784,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "eda_lib_search",
@@ -3596,7 +4854,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "eda_lib_get",
@@ -3641,7 +4906,14 @@
           "uuid"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "eda_schematic_pages",
@@ -3693,7 +4965,18 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_document_control",
@@ -3728,7 +5011,18 @@
           "action"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_project_manage",
@@ -3782,7 +5076,18 @@
           "action"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_boards",
@@ -3821,7 +5126,21 @@
           "action"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "eda_documents"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_lib_manage",
@@ -3896,7 +5215,21 @@
           "library_uuid"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "eda_lib_get"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_lib_wizard",
@@ -3924,7 +5257,21 @@
           "params"
         ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "eda_lib_get"
+        ]
+      },
+      "cost_hint": "slow"
     },
     {
       "name": "eda_lib_import",
@@ -3971,7 +5318,18 @@
           "dir"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_panel",
@@ -4004,7 +5362,21 @@
           "action"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "eda_documents"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_design_compare",
@@ -4062,7 +5434,14 @@
           "action"
         ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "eda_render_view",
@@ -4099,7 +5478,21 @@
           "path"
         ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self",
+        "require": [
+          "files_exist_nonempty"
+        ]
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_markers",
@@ -4146,7 +5539,18 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "normal"
     },
     {
       "name": "eda_select",
@@ -4203,7 +5607,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "eda_zoom",
@@ -4244,7 +5655,14 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "normal"
     },
     {
       "name": "eda_dialog",
@@ -4293,7 +5711,18 @@
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {
+        "kind": "self"
+      },
+      "cost_hint": "fast"
     }
   ]
 }

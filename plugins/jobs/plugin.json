@@ -1,0 +1,64 @@
+{
+  "name": "jobs",
+  "version": "0.1.0",
+  "description": "长任务（job）查询与等待：查看后台任务进度、等待结束、取消任务",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "job_status",
+      "description": "查看长任务（job）状态与进度：传 job_id（ext_dispatch 返回的 run_id 也是 job_id）。只读，不等待。",
+      "input_schema": {
+        "type": "object",
+        "properties": {"job_id": {"type": "string", "description": "job id（外部 agent 的 run_id 也可）"}},
+        "required": ["job_id"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
+    },
+    {
+      "name": "job_wait",
+      "description": "等待长任务（job）结束：最多等 timeout_s 秒（默认 60），返回最终结果封套；若仍未结束返回 status=running 和当前进度，可继续 job_wait 或 job_status。一次 job_wait 调用算模型 1 步。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "job_id": {"type": "string", "description": "job id（外部 agent 的 run_id 也可）"},
+          "timeout_s": {"type": "number", "description": "最多等待秒数，默认 60，最大 300"}
+        },
+        "required": ["job_id"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 330000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "cost_hint": "slow"
+    },
+    {
+      "name": "job_cancel",
+      "description": "取消一个正在运行的长任务（job）：本地任务置取消标志，外部 agent 任务终止子进程树。",
+      "input_schema": {
+        "type": "object",
+        "properties": {"job_id": {"type": "string", "description": "job id（外部 agent 的 run_id 也可）"}},
+        "required": ["job_id"]
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "verify": {"kind": "self", "require": ["job_terminal_or_cancelling"]},
+      "cost_hint": "fast"
+    }
+  ]
+}

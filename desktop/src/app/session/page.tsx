@@ -24,6 +24,7 @@ import {
   markTaskDelivered,
   startStream,
   subscribe,
+  type LiveEvent,
   type TaskSnapshot,
 } from '@/lib/chat-stream';
 import { desktop } from '@/lib/runtime';
@@ -63,25 +64,6 @@ interface ExternalRunSummary {
 interface ChatFile {
   name: string;
   path: string;
-}
-
-interface LiveEvent {
-  type: string;
-  tool?: string;
-  input?: Record<string, unknown>;
-  ok?: boolean;
-  preview?: string;
-  step?: number;
-  max?: number;
-  phase?: string;
-  detail?: string;
-  backend?: string;
-  model?: string;
-  tier?: string;
-  ms?: number;
-  tokens?: number;
-  stage?: string;
-  subagent?: number;
 }
 
 const PHASE_LABELS: Record<string, string> = {
@@ -195,7 +177,22 @@ function ProcessList({ events }: { events: LiveEvent[] }) {
           {event.type === 'tool_result' && (
             <span className={event.ok ? 'text-muted-foreground' : 'text-[#ff4757]'}>
               {event.ok ? '✓' : '✗'} {subagentTag(event)}{toolLabel(event.tool)}
+              {event.status === 'partial' || event.status === 'timeout' || event.status === 'budget_exceeded' || event.status === 'aborted'
+                ? ` [${event.status}]`
+                : ''}
               {event.preview ? ` ${event.preview.slice(0, 120)}` : ''}
+            </span>
+          )}
+          {event.type === 'tool_progress' && (
+            <span className="text-[#4da3ff]">
+              ↻ {subagentTag(event)}{toolLabel(event.tool)}
+              {event.phase ? ` · ${event.phase}` : ''}
+              {typeof event.current === 'number' && typeof event.total === 'number'
+                ? ` · ${event.current}/${event.total}`
+                : typeof event.pct === 'number'
+                  ? ` · ${Math.round(event.pct * 100)}%`
+                  : ''}
+              {event.message ? ` · ${event.message}` : ''}
             </span>
           )}
         </li>
@@ -1412,6 +1409,8 @@ export default function SessionPage() {
                           ? '正在思考…'
                           : lastEvent?.type === 'tool_start'
                             ? `→ ${toolLabel(lastEvent.tool)} ${toolDetail(lastEvent.input)}`
+                            : lastEvent?.type === 'tool_progress'
+                              ? `↻ ${toolLabel(lastEvent.tool)} ${lastEvent.message || lastEvent.phase || ''}`
                             : lastEvent?.type === 'phase'
                               ? `◆ ${PHASE_LABELS[lastEvent.phase || ''] || lastEvent.phase}`
                               : lastEvent?.type === 'llm'

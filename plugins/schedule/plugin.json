@@ -11,11 +11,19 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "days": {"type": "integer", "description": "往后看几天，默认 14"}
+          "days": {
+            "type": "integer",
+            "description": "往后看几天，默认 14"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "schedule_add",
@@ -23,33 +31,78 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "title": {"type": "string", "description": "要做的事，动词+对象，不超过 40 字"},
-          "date": {"type": "string", "description": "日期 YYYY-MM-DD；今天用今天的日期"},
-          "time": {"type": "string", "description": "钟点 HH:MM；不填表示全天事件"},
+          "title": {
+            "type": "string",
+            "description": "要做的事，动词+对象，不超过 40 字"
+          },
+          "date": {
+            "type": "string",
+            "description": "日期 YYYY-MM-DD；今天用今天的日期"
+          },
+          "time": {
+            "type": "string",
+            "description": "钟点 HH:MM；不填表示全天事件"
+          },
           "remind_minutes": {
             "type": "array",
-            "items": {"type": "integer"},
+            "items": {
+              "type": "integer"
+            },
             "description": "提前多少分钟提醒，如 [120, 30]；不填按默认规则"
           },
-          "place": {"type": "string", "description": "地点，可空"},
-          "city": {"type": "string", "description": "城市，条件提醒查天气用；用户常驻城市可省略"},
+          "place": {
+            "type": "string",
+            "description": "地点，可空"
+          },
+          "city": {
+            "type": "string",
+            "description": "城市，条件提醒查天气用；用户常驻城市可省略"
+          },
           "condition": {
             "type": "object",
             "description": "条件提醒：天气满足条件才推，不按固定钟点。用户说「如果/要是……就提醒我」时填。date 填条件针对的那天，city 填城市。",
             "properties": {
               "trigger": {
                 "type": "string",
-                "enum": ["rain", "snow", "precip", "wind", "cold", "hot", "fog"],
+                "enum": [
+                  "rain",
+                  "snow",
+                  "precip",
+                  "wind",
+                  "cold",
+                  "hot",
+                  "fog"
+                ],
                 "description": "触发条件：rain 下雨 / snow 下雪 / precip 任意降水 / wind 大风 / cold 低温 / hot 高温 / fog 雾霾"
               },
-              "message": {"type": "string", "description": "命中时提醒的话，用用户原话，如「出门带伞」"}
+              "message": {
+                "type": "string",
+                "description": "命中时提醒的话，用用户原话，如「出门带伞」"
+              }
             },
-            "required": ["trigger"]
+            "required": [
+              "trigger"
+            ]
           }
         },
-        "required": ["title", "date"]
+        "required": [
+          "title",
+          "date"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "schedule_list"
+        ]
+      },
+      "resource": "schedule"
     },
     {
       "name": "schedule_cancel",
@@ -57,11 +110,28 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "query": {"type": "string", "description": "要取消的事，按标题相近匹配"}
+          "query": {
+            "type": "string",
+            "description": "要取消的事，按标题相近匹配"
+          }
         },
-        "required": ["query"]
+        "required": [
+          "query"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "schedule_list"
+        ]
+      },
+      "resource": "schedule"
     },
     {
       "name": "course_import",
@@ -75,35 +145,109 @@
             "items": {
               "type": "object",
               "properties": {
-                "name": {"type": "string"},
-                "weekday": {"type": "integer", "description": "1-7，周一=1"},
-                "start": {"type": "string", "description": "HH:MM"},
-                "end": {"type": "string", "description": "HH:MM"},
-                "weeks": {"type": "array", "items": {"type": "integer"}},
-                "pattern": {"type": "string", "enum": ["all", "odd", "even"]},
-                "place": {"type": "string"},
-                "teacher": {"type": "string"}
+                "name": {
+                  "type": "string"
+                },
+                "weekday": {
+                  "type": "integer",
+                  "description": "1-7，周一=1"
+                },
+                "start": {
+                  "type": "string",
+                  "description": "HH:MM"
+                },
+                "end": {
+                  "type": "string",
+                  "description": "HH:MM"
+                },
+                "weeks": {
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  }
+                },
+                "pattern": {
+                  "type": "string",
+                  "enum": [
+                    "all",
+                    "odd",
+                    "even"
+                  ]
+                },
+                "place": {
+                  "type": "string"
+                },
+                "teacher": {
+                  "type": "string"
+                }
               },
-              "required": ["name", "weekday", "start", "end"]
+              "required": [
+                "name",
+                "weekday",
+                "start",
+                "end"
+              ]
             }
           },
-          "semester_start": {"type": "string", "description": "开学日期 YYYY-MM-DD，从课程表或用户口中得知才填"}
+          "semester_start": {
+            "type": "string",
+            "description": "开学日期 YYYY-MM-DD，从课程表或用户口中得知才填"
+          }
         },
-        "required": ["courses"]
+        "required": [
+          "courses"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "course_list"
+        ]
+      },
+      "resource": "schedule"
     },
     {
       "name": "course_list",
       "description": "查看已保存的课程表。用户问「我有什么课」「课表存了吗」时用。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "course_clear",
       "description": "清空已保存的课程表。学期结束或课程表过期要重导时用。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "normal"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "course_list"
+        ]
+      },
+      "resource": "schedule"
     }
   ]
 }

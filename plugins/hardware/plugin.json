@@ -8,8 +8,17 @@
     {
       "name": "hw_devices",
       "description": "列出已登记的硬件设备和每个设备支持的指令名。控制硬件前先调这个确认设备名和可用指令。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "hw_status",
@@ -17,11 +26,19 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "device": {"type": "string", "description": "设备名，留空返回所有设备"}
+          "device": {
+            "type": "string",
+            "description": "设备名，留空返回所有设备"
+          }
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "hw_command",
@@ -29,13 +46,34 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "device": {"type": "string", "description": "设备名，如 desk_lamp"},
-          "command": {"type": "string", "description": "指令名，如 on / off / brightness / dim / bright"},
-          "value": {"type": "integer", "description": "数值参数（亮度百分比或增减量），可选"}
+          "device": {
+            "type": "string",
+            "description": "设备名，如 desk_lamp"
+          },
+          "command": {
+            "type": "string",
+            "description": "指令名，如 on / off / brightness / dim / bright"
+          },
+          "value": {
+            "type": "integer",
+            "description": "数值参数（亮度百分比或增减量），可选"
+          }
         },
-        "required": ["device", "command"]
+        "required": [
+          "device",
+          "command"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": {
+        "kind": "self"
+      },
+      "resource": "hardware"
     }
   ]
 }

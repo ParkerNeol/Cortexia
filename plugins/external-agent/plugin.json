@@ -8,8 +8,19 @@
     {
       "name": "ext_platforms",
       "description": "列出本机可用的外部 agent 平台（CodeBuddy Code / WorkBuddy、Trae CN）及是否支持无头派发。用户问「能派给哪些外部 agent」「WorkBuddy 能不能用」时先调这个。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "ext_dispatch",
@@ -17,27 +28,76 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "task": {"type": "string", "description": "自包含的任务描述，外部 agent 看不到当前对话"},
-          "platform": {"type": "string", "description": "平台名，默认 codebuddy"},
-          "cwd": {"type": "string", "description": "可选工作目录（本机路径）；不传则在独立临时目录执行"},
-          "context": {"type": "string", "description": "可选补充上下文"},
-          "timeout_seconds": {"type": "integer", "description": "超时秒数，默认 600，最大 3600"},
-          "model": {"type": "string", "description": "可选模型 ID（如 deepseek-v4.1-flash / hy3），不传用 CLI 默认"},
-          "max_turns": {"type": "integer", "description": "可选最大轮次上限，控制成本"}
+          "task": {
+            "type": "string",
+            "description": "自包含的任务描述，外部 agent 看不到当前对话"
+          },
+          "platform": {
+            "type": "string",
+            "description": "平台名，默认 codebuddy"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "可选工作目录（本机路径）；不传则在独立临时目录执行"
+          },
+          "context": {
+            "type": "string",
+            "description": "可选补充上下文"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "description": "超时秒数，默认 600，最大 3600"
+          },
+          "model": {
+            "type": "string",
+            "description": "可选模型 ID（如 deepseek-v4.1-flash / hy3），不传用 CLI 默认"
+          },
+          "max_turns": {
+            "type": "integer",
+            "description": "可选最大轮次上限，控制成本"
+          }
         },
-        "required": ["task"]
+        "required": [
+          "task"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "external",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": true,
+      "resource": "external",
+      "verify": {
+        "kind": "self",
+        "require": [
+          "job_registered"
+        ]
+      },
+      "cost_hint": "fast"
     },
     {
       "name": "ext_status",
       "description": "查看外部 agent 运行状态：传 run_id 查单次（含进度步骤、结果、验收），不传列出最近运行。",
       "input_schema": {
         "type": "object",
-        "properties": {"run_id": {"type": "string", "description": "可选，运行 id"}},
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "可选，运行 id"
+          }
+        },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "cost_hint": "fast"
     },
     {
       "name": "ext_accept",
@@ -45,25 +105,89 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "run_id": {"type": "string", "description": "运行 id"},
-          "mode": {"type": "string", "enum": ["auto", "objective", "llm", "manual"], "description": "验收方式，默认 auto"},
-          "expect_files": {"type": "array", "items": {"type": "string"}, "description": "期望存在的文件（相对 cwd）"},
-          "keywords": {"type": "array", "items": {"type": "string"}, "description": "写回链图用的关键词（3-5 个专业术语），不传则用 LLM 评审或规则兜底"},
-          "write_back": {"type": "boolean", "description": "通过后是否写回链图，默认 true"}
+          "run_id": {
+            "type": "string",
+            "description": "运行 id"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "objective",
+              "llm",
+              "manual"
+            ],
+            "description": "验收方式，默认 auto"
+          },
+          "expect_files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "期望存在的文件（相对 cwd）"
+          },
+          "keywords": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "写回链图用的关键词（3-5 个专业术语），不传则用 LLM 评审或规则兜底"
+          },
+          "write_back": {
+            "type": "boolean",
+            "description": "通过后是否写回链图，默认 true"
+          }
         },
-        "required": ["run_id"]
+        "required": [
+          "run_id"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "external",
+      "verify": {
+        "kind": "self",
+        "require": [
+          "acceptance_checked"
+        ]
+      },
+      "cost_hint": "slow"
     },
     {
       "name": "ext_cancel",
       "description": "取消一个正在运行的外部 agent 任务。",
       "input_schema": {
         "type": "object",
-        "properties": {"run_id": {"type": "string", "description": "运行 id"}},
-        "required": ["run_id"]
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "description": "运行 id"
+          }
+        },
+        "required": [
+          "run_id"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "external",
+      "verify": {
+        "kind": "self",
+        "require": [
+          "job_cancelling"
+        ]
+      },
+      "cost_hint": "fast"
     }
   ]
 }

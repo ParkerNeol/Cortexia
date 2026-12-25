@@ -63,6 +63,19 @@ class PluginTool:
     description: str
     input_schema: dict
     risk: str = "normal"
+    # --- Tool Runtime Spec v2 可选元数据（docs/tool-library-spec.md 2.2）---
+    effect: str | None = None
+    idempotent: bool | None = None
+    timeout_ms: int | None = None
+    cancelable: bool | None = None
+    progress: bool | None = None
+    long_running: bool | None = None
+    resource: str | None = None
+    limits: dict | None = None
+    verify: dict | None = None
+    undo: dict | None = None
+    cost_hint: str | None = None
+    isolation: str | None = None
 
 
 @dataclass
@@ -97,7 +110,97 @@ def _validate_tool(raw: object, plugin_name: str) -> PluginTool:
     risk = str(raw.get("risk") or "normal").strip()
     if risk not in VALID_RISK:
         raise PluginError(f"{plugin_name}.{name}: risk 必须是 {VALID_RISK} 之一，收到 '{risk}'")
-    return PluginTool(name=name, description=description, input_schema=schema, risk=risk)
+    extra = _validate_tool_meta(raw, plugin_name, name)
+    return PluginTool(name=name, description=description, input_schema=schema,
+                      risk=risk, **extra)
+
+
+def _validate_tool_meta(raw: dict, plugin_name: str, name: str) -> dict:
+    """校验 v2 可选元数据；未出现的字段不放进返回值，保持旧 manifest 行为不变。"""
+    from cortexia_tool_runtime import (
+        VALID_COST_HINTS, VALID_EFFECTS, VALID_ISOLATION,
+    )
+
+    tag = f"{plugin_name}.{name}"
+    out: dict = {}
+
+    def _bad(field: str, expected: str, value) -> PluginError:
+        return PluginError(f"{tag}: {field} 必须是 {expected}，收到 {value!r}")
+
+    for field in ("idempotent", "cancelable", "progress", "long_running"):
+        if field in raw and raw[field] is not None:
+            if not isinstance(raw[field], bool):
+                raise _bad(field, "bool", raw[field])
+            out[field] = raw[field]
+
+    for field in ("effect",):
+        if field in raw and raw[field] is not None:
+            val = str(raw[field]).strip()
+            if val not in VALID_EFFECTS:
+                raise _bad(field, f"{VALID_EFFECTS} 之一", raw[field])
+            out[field] = val
+
+    if "timeout_ms" in raw and raw["timeout_ms"] is not None:
+        val = raw["timeout_ms"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) <= 0:
+            raise _bad("timeout_ms", "正整数", raw["timeout_ms"])
+        out["timeout_ms"] = int(val)
+
+    if "resource" in raw and raw["resource"] is not None:
+        val = raw["resource"]
+        if not isinstance(val, str) or not val.strip():
+            raise _bad("resource", "非空字符串", raw["resource"])
+        out["resource"] = val.strip()
+
+    if "limits" in raw and raw["limits"] is not None:
+        val = raw["limits"]
+        if not isinstance(val, dict):
+            raise _bad("limits", "对象", raw["limits"])
+        limits: dict[str, int] = {}
+        for key, num in val.items():
+            if isinstance(num, bool) or not isinstance(num, (int, float)) or int(num) < 0:
+                raise _bad(f"limits.{key}", "非负整数", num)
+            limits[str(key)] = int(num)
+        out["limits"] = limits
+
+    if "verify" in raw and raw["verify"] is not None:
+        val = raw["verify"]
+        if not isinstance(val, dict):
+            raise _bad("verify", "对象", raw["verify"])
+        kind = str(val.get("kind") or "").strip()
+        if kind not in ("self", "tools", "none"):
+            raise _bad("verify.kind", "self / tools / none", val.get("kind"))
+        verify = dict(val)
+        verify["kind"] = kind
+        if kind == "tools":
+            tools = verify.get("tools")
+            if (not isinstance(tools, list) or not tools
+                    or any(not isinstance(t, str) or not t.strip() for t in tools)):
+                raise _bad("verify.tools", "非空工具名列表", tools)
+            verify["tools"] = [t.strip() for t in tools]
+        if "reason" in verify and not isinstance(verify["reason"], str):
+            raise _bad("verify.reason", "字符串", verify["reason"])
+        out["verify"] = verify
+
+    if "undo" in raw and raw["undo"] is not None:
+        val = raw["undo"]
+        if not isinstance(val, dict):
+            raise _bad("undo", "对象", raw["undo"])
+        out["undo"] = dict(val)
+
+    if "cost_hint" in raw and raw["cost_hint"] is not None:
+        val = str(raw["cost_hint"]).strip()
+        if val not in VALID_COST_HINTS:
+            raise _bad("cost_hint", f"{VALID_COST_HINTS} 之一", raw["cost_hint"])
+        out["cost_hint"] = val
+
+    if "isolation" in raw and raw["isolation"] is not None:
+        val = str(raw["isolation"]).strip()
+        if val not in VALID_ISOLATION:
+            raise _bad("isolation", f"{VALID_ISOLATION} 之一", raw["isolation"])
+        out["isolation"] = val
+
+    return out
 
 
 def _parse_manifest(manifest_path: Path) -> Plugin:
@@ -234,15 +337,34 @@ def plugin_tools(plugins: dict[str, Plugin] | None = None) -> dict[str, tuple[Pl
 
 
 def plugin_tool_schemas(plugins: dict[str, Plugin] | None = None) -> list[dict]:
-    """转成 Function Calling 用的 JSON Schema 列表。"""
-    return [
-        {
+    """转成 Function Calling 用的 JSON Schema 列表。
+
+    附带 meta（effect / idempotent / timeout_ms / long_running / cost_hint /
+    progress / resource）供 tool_search / tool list 展示；OpenAI schema 转换
+    只取 name / description / input_schema，多余键被忽略。
+    """
+    import cortexia_tool_runtime as runtime
+
+    schemas: list[dict] = []
+    for plugin, tool in plugin_tools(plugins).values():
+        spec = runtime.resolve_tool_spec(tool.name, tool, plugin.name)
+        schemas.append({
             "name": tool.name,
             "description": tool.description,
             "input_schema": tool.input_schema,
-        }
-        for _plugin, tool in plugin_tools(plugins).values()
-    ]
+            "meta": {
+                "effect": spec["effect"],
+                "idempotent": spec["idempotent"],
+                "timeout_ms": spec["timeout_ms"],
+                "long_running": spec["long_running"],
+                "progress": spec["progress"],
+                "cost_hint": spec["cost_hint"],
+                "resource": spec["resource"],
+                "risk": spec["risk"],
+                "spec_version": runtime.SPEC_VERSION if spec["v2_declared"] else runtime.LEGACY_SPEC_VERSION,
+            },
+        })
+    return schemas
 
 
 def execute_plugin_tool(
@@ -265,7 +387,20 @@ def execute_plugin_tool(
     except Exception as exc:
         import cortexia_abort
         if isinstance(exc, cortexia_abort.Aborted):
-            return {"error": str(exc), "aborted": True}
+            return {"error": str(exc), "aborted": True, "error_code": "ABORTED"}
+        import cortexia_tool_runtime as runtime
+        if isinstance(exc, runtime.ToolTimeout):
+            return {"error": str(exc), "error_code": "TIMEOUT"}
+        if isinstance(exc, runtime.ToolBudgetExceeded):
+            return {"error": str(exc), "error_code": "BUDGET_EXCEEDED"}
+        if isinstance(exc, runtime.ResourceBusy):
+            return {
+                "error": str(exc),
+                "error_code": "BUSY",
+                "resource": exc.resource,
+                "holder_run_id": exc.holder_run_id,
+                "holder_tool": exc.holder_tool,
+            }
         return {"error": f"{plugin.name}.{tool_name} 执行失败: {exc}"}
     if not isinstance(result, dict):
         return {"error": f"{plugin.name}.{tool_name} 返回值必须是 dict，收到 {type(result).__name__}"}

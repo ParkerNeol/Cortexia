@@ -1503,6 +1503,11 @@ def _tool_system_prompt(bundle: CapabilityBundle, skills: dict | None = None,
         "sch_layout / pcb_route 各自一次调用（原理图默认导线优先、电源朝上/地朝下、悬空脚自动打叉），别逐颗试错；全部做完后一次性汇报工程路径、"
         "导出文件、DRC 结果和未解决项。"
         "工具返回错误或被用户拒绝时，如实说明，不要声称执行了没有成功完成的操作。"
+        "工具结果统一带 _meta 字段：status=success 才算真正完成可交付；status=partial 表示有产出但没达全部目标，"
+        "必须按 next_actions / evidence 里没过的项继续处理或如实说明未完成；"
+        "failed / timeout / budget_exceeded / aborted 先看 error_code 和 _meta.error（category、retryable），"
+        "budget_exceeded 和 VERIFY_FAILED 不要原样重试，必须换策略或缩小范围；"
+        "evidence 列出验证依据，undo 是可回滚凭据，没有 evidence 的结论要自己补验证。"
         "用户说「新建项目/创建项目，名字叫 X」时，直接调 project_create(name=X)，"
         "description 用用户给的一句话；不要反问「要不要创建」，完成后回报文件夹和 README 路径。"
         "工具错误里带 similar_failures 时，那是同类失败的历史记录（当时的参数和后续是否成功），"
@@ -1928,7 +1933,7 @@ def _process_chat_inner(message: str, history: list | None = None,
 
     if (tools or image_tool_available) and permission is not None:
         ctx = WorkspaceToolContext(VAULT_DIR, permission, session_id=session_id,
-                                   task_id=task_id)
+                                   task_id=task_id, on_progress=emit)
         trace: list = []
         skills = discover_skills()
         subagent_depth = 0
@@ -2101,8 +2106,19 @@ def _process_chat_inner(message: str, history: list | None = None,
                     # 每个子代理独立的只读权限上下文，不共享主循环的 cwd；
                     # 带上父任务 task_id，用户取消时子代理的工具也会中止
                     sub_perm = ToolPermission("readonly", permission.approver)
+
+                    def _sub_progress(event: dict) -> None:
+                        if emit is None:
+                            return
+                        payload = dict(event)
+                        payload["type"] = "tool_progress"
+                        payload["tool"] = f"subagent:{event.get('tool') or ''}"
+                        payload["subagent"] = True
+                        emit(payload)
+
                     sub_ctx = WorkspaceToolContext(VAULT_DIR, sub_perm,
-                                                   session_id=session_id, task_id=task_id)
+                                                   session_id=session_id, task_id=task_id,
+                                                   on_progress=_sub_progress)
 
                     def _sub_execute(tool_name: str, args: dict) -> dict:
                         return sub_ctx.execute_one(tool_name, args)
@@ -2336,9 +2352,16 @@ async def activity():
         active_jobs = sum(int(v or 0) for v in _SESSION_ACTIVE.values())
         active_sessions = sum(1 for v in _SESSION_ACTIVE.values() if int(v or 0) > 0)
     last_chat = proactive_outbox.last_chat_at(root=VAULT_DIR)
+    active_runs: list = []
+    try:
+        import cortexia_tool_runtime as tool_runtime
+        active_runs = tool_runtime.get_registry().snapshot()
+    except Exception:
+        active_runs = []
     return {
         "active_jobs": active_jobs,
         "sessions_active": active_sessions,
+        "active_runs": active_runs,
         "ws_connections": sum(len(v) for v in ws_connections.values()),
         "last_chat": proactive_outbox.to_iso(last_chat) if last_chat else "",
         "timestamp": datetime.now().isoformat(),
@@ -2871,12 +2894,33 @@ async def abort_current_operation(task_id: Optional[str] = None):
     传 task_id（question_id）时只中止那一个任务，同会话其它任务不受影响。
     """
     import cortexia_abort
+    import cortexia_tool_runtime as tool_runtime
 
+    registry = tool_runtime.get_registry()
+    try:
+        import cortexia_jobs as jobs_mod
+    except Exception:  # noqa: BLE001
+        jobs_mod = None
     if task_id:
         cortexia_abort.abort_task(task_id, source="任务取消")
-        return {"status": "aborted", "task_id": task_id}
+        registry.cancel_task(task_id, source="任务取消")
+        jobs_cancelled = (jobs_mod.cancel_for_task(task_id, source="任务取消")
+                          if jobs_mod is not None else 0)
+        return {"status": "aborted", "task_id": task_id,
+                "jobs_cancelled": jobs_cancelled}
     cortexia_abort.abort(source="远程急停 /abort")
-    return {"status": "aborted"}
+    for item in registry.snapshot():
+        registry.cancel(item.get("run_id") or "", source="远程急停 /abort")
+    jobs_cancelled = 0
+    if jobs_mod is not None:
+        try:
+            for job in jobs_mod.list_jobs():
+                if job.get("status") == "running":
+                    res = jobs_mod.cancel(job.get("id") or "", source="远程急停 /abort")
+                    jobs_cancelled += 1 if res.get("ok") else 0
+        except Exception:  # noqa: BLE001
+            pass
+    return {"status": "aborted", "jobs_cancelled": jobs_cancelled}
 
 
 @app.get("/permissions/pending")

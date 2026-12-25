@@ -307,6 +307,40 @@ def hw_command(args: dict, ctx) -> dict:
     )
 
 
+def _with_meta(tool_name: str, result: dict) -> dict:
+    import cortexia_tool_runtime as tool_runtime
+
+    if not isinstance(result, dict):
+        return {"ok": False, "error": f"{tool_name} 返回格式异常", "error_code": "INTERNAL"}
+    if result.get("ok"):
+        evidence: list[dict] = []
+        if tool_name == "hw_command":
+            changed = bool(result.get("changed"))
+            online = result.get("online")
+            evidence.append({
+                "kind": "readback", "ok": changed or online == "offline",
+                "changed": changed, "online": online,
+                "state_before": result.get("state_before"),
+                "state_after": result.get("state_after"),
+            })
+        else:
+            evidence.append({"kind": "self", "ok": True, "tool": tool_name})
+        result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status="success", summary=result.get("note") or f"{tool_name} 完成",
+            evidence=evidence)
+    else:
+        msg = str(result.get("error") or f"{tool_name} 失败")
+        code = str(result.get("error_code") or "") or tool_runtime.infer_error_code(msg) or "INTERNAL"
+        result["error_code"] = code
+        result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status="timeout" if code == "TIMEOUT" else "failed", summary=msg[:200],
+            evidence=[{"kind": "self", "ok": False, "tool": tool_name, "error_code": code}],
+            error={"category": tool_runtime.error_info(code)["category"],
+                   "retryable": tool_runtime.error_info(code)["retryable"],
+                   "reason": msg[:500]})
+    return result
+
+
 def execute(tool_name: str, args: dict, ctx) -> dict:
     handlers = {
         "hw_devices": hw_devices,
@@ -317,6 +351,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
     if handler is None:
         return _fail(f"未知工具：{tool_name}")
     try:
-        return handler(args or {}, ctx)
+        result = handler(args or {}, ctx)
     except Exception as exc:  # noqa: BLE001 - 插件错误要让模型看见原因
-        return _fail(f"{type(exc).__name__}: {exc}")
+        result = _fail(f"{type(exc).__name__}: {exc}")
+    return _with_meta(tool_name, result)

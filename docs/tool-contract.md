@@ -1,6 +1,6 @@
 # 工作区工具契约（Tool Contract）
 
-状态：勘察阶段产出，待确认。确认后进入 Phase 1 实现。
+状态：已并入 v2 封套（2026-12-25，Phase 3 完成）。工作区 7 个工具现在同时返回本文定义的顶层字段和 Tool Runtime Spec v2 的 `_meta`；字段对照见附录 C。
 本文件是后续所有阶段（Phase 1 起）的唯一权威契约。实现与本文冲突时，以本文为准；需要改契约，先改本文。
 
 适用范围：`cortexia_workspace_tools.py` 中的工作区工具层（`WORKSPACE_TOOLS` / `WORKSPACE_TOOL_FUNCTIONS` / `WorkspaceToolContext` / `execute_workspace_task`），以及它依赖的 `cortexia_workspace.Workspace` 和 `cortexia_permissions.ToolPermission`。
@@ -986,3 +986,30 @@ def tool_execute_command(args: dict, ctx: WorkspaceToolContext) -> dict:
             self.errors.append(f"{tool_name}: {result['error'][:300]}")
         return result
 ```
+
+
+---
+
+## 附录 C：与 Tool Runtime Spec v2 的字段对照（Phase 3）
+
+工作区 7 工具（`read_file` / `list_dir` / `glob_files` / `grep_search` / `write_file` / `apply_patch` / `execute_command`）
+的顶层业务字段与本文契约保持一致；框架在 `WorkspaceToolContext.execute_one` 出口统一补 `_meta`
+（`spec_version=2`），不改变旧字段类型和语义。
+
+| 本文 / 顶层字段 | v2 `_meta` 对应 | 说明 |
+|---|---|---|
+| `ok` | `_meta.status == "success"` / `ok` | 只有 `success`（job 的 `running`）为 true；`partial` / `timeout` / `aborted` 都置 false |
+| `error_code` | `_meta.error.category` + `_meta.status` | 错误码表沿用本文，另补 `TIMEOUT` / `ABORTED` / `BUSY` / `VERIFY_FAILED` / `EXTERNAL_*` 等控制与外部类别 |
+| `error` | `_meta.error.reason` / `_meta.summary` | 顶层文案仍直接给模型看；`_meta.error` 给分类与可重试性 |
+| `warnings` | `_meta.warnings` | 顶层和 `_meta.warnings` 同步，旧字段保留 |
+| `truncated` / `truncation` / `search_complete` | 顶层保留 | 截断语义不变，不进 `_meta` |
+| — | `_meta.evidence`（`write_file` / `apply_patch`） | 写后回读证据：`kind="readback"`，含 `path`、`ok`、`bytes`、`lines`、`sha256`、`op`、`changes` |
+| — | `_meta.evidence`（`execute_command`） | 进程证据：`kind="process"`，含 `exit_code`、`duration_ms`、`killed`、`killed_tree`、`timeout_seconds`、`cwd`、`command` |
+| — | `_meta.artifacts` | 超大工具输出落盘时的 `{"kind":"spill","path":".spill/<session>/..."}` |
+| — | `_meta.run_id` / `duration_ms` | 框架计时与 run 标识，写入账本 `.cortexia/tool_runs.jsonl` |
+| `changes`（apply_patch 旧参数） | `_meta.evidence[].changes` | 顶层 `changes` 原样保留，`_meta` 内附该文件聚合的 additions / deletions / status |
+| `exit_code`（execute_command） | `_meta.evidence[].exit_code` | 顶层 `exit_code` 原样保留，非零退出码仍按顶层业务字段判断；`evidence.ok` 反映是否为 0 |
+
+资源锁：`write_file` / `apply_patch` 以及带写动作的 `execute_command` 拿 `workspace:write` 独占锁
+（只读命令不拿锁）；拿不到返回 `BUSY` 并带 holder 信息。`execute_command` 超时返回
+`error_code="TIMEOUT"`、`_meta.status="timeout"`，并记录是否杀过进程树；等待期间轮询 Esc / deadline。

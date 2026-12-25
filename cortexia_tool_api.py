@@ -38,7 +38,17 @@ class ToolError(Exception):
         err = {"code": self.code, "message": self.message}
         if self.hint:
             err["hint"] = self.hint
-        return {"ok": False, "error": err}
+        import cortexia_tool_runtime as runtime
+        info = runtime.error_info(self.code)
+        return {
+            "ok": False,
+            "error": err,
+            "_meta": runtime.make_meta(
+                status="failed", summary=self.message[:200],
+                error={"category": info["category"],
+                       "retryable": info["retryable"],
+                       "reason": self.message[:500]}),
+        }
 
 
 def _require_str(args: dict, name: str, hint: str = "") -> str:
@@ -263,11 +273,28 @@ def _plugin_list(args: dict, session_id: str, vault_dir: Path) -> dict:
                     "description": tool.description,
                     "risk": tool.risk,
                     "active": owners.get(tool.name) == name,
+                    **_tool_meta_summary(tool.name, tool, plugin.name),
                 }
                 for tool in plugin.tools
             ],
         })
     return {"plugins": out}
+
+
+def _tool_meta_summary(name: str, tool, plugin_name: str) -> dict:
+    """manifest v2 元数据摘要（tool list / plugin_list 共用）。"""
+    import cortexia_tool_runtime as runtime
+    spec = runtime.resolve_tool_spec(name, tool, plugin_name)
+    return {
+        "effect": spec["effect"],
+        "idempotent": spec["idempotent"],
+        "timeout_ms": spec["timeout_ms"],
+        "long_running": spec["long_running"],
+        "progress": spec["progress"],
+        "cost_hint": spec["cost_hint"],
+        "resource": spec["resource"],
+        "spec_version": runtime.SPEC_VERSION if spec["v2_declared"] else runtime.LEGACY_SPEC_VERSION,
+    }
 
 
 TOOL_SPECS: dict[str, dict] = {
@@ -348,14 +375,23 @@ def list_tools() -> dict:
     tools = []
     for name in sorted(TOOL_SPECS):
         spec = TOOL_SPECS[name]
-        tools.append({
-            "name": name,
-            "description": spec["description"],
-            "risk": "readonly",
-            "requires_session": bool(spec.get("requires_session")),
-            "input_schema": spec["input_schema"],
-        })
-    return {"ok": True, "tools": tools}
+        tools.append(_public_tool_entry(name, spec))
+    return {"ok": True, "tools": tools, "spec_version": 2}
+
+
+def _public_tool_entry(name: str, spec: dict) -> dict:
+    import cortexia_tool_runtime as runtime
+    return {
+        "name": name,
+        "description": spec["description"],
+        "risk": "readonly",
+        "requires_session": bool(spec.get("requires_session")),
+        "input_schema": spec["input_schema"],
+        "spec_version": runtime.SPEC_VERSION,
+        "effect": "read",
+        "idempotent": True,
+        "cost_hint": "fast",
+    }
 
 
 def describe_tool(name: str) -> dict:
@@ -363,16 +399,7 @@ def describe_tool(name: str) -> dict:
     if spec is None:
         raise ToolError("UNKNOWN_TOOL", f"没有这个工具: {name}",
                         "先调 tool list 看可用工具。", exit_code=2)
-    return {
-        "ok": True,
-        "tool": {
-            "name": name,
-            "description": spec["description"],
-            "risk": "readonly",
-            "requires_session": bool(spec.get("requires_session")),
-            "input_schema": spec["input_schema"],
-        },
-    }
+    return {"ok": True, "tool": _public_tool_entry(name, spec)}
 
 
 def invoke(name: str, args: dict | None = None, session_id: str = "",
@@ -392,10 +419,34 @@ def invoke(name: str, args: dict | None = None, session_id: str = "",
             vault_dir = VAULT_DIR
         except Exception:
             vault_dir = Path.cwd()
+    import time
+    import cortexia_tool_runtime as runtime
+
+    started = time.monotonic()
     try:
         data = spec["handler"](args, session_id, Path(vault_dir))
     except ToolError:
         raise
     except Exception as exc:  # noqa: BLE001
         raise ToolError("INTERNAL", f"{name} 执行失败: {exc}")
-    return {"ok": True, "tool": name, "data": data}
+    duration_ms = int((time.monotonic() - started) * 1000)
+    meta = runtime.make_meta(
+        status="success", summary=f"{name} 完成", duration_ms=duration_ms)
+    return {"ok": True, "tool": name, "data": data, "_meta": meta}
+
+
+def recent_runs(limit: int = 20, status: str = "", since: str = "") -> dict:
+    """读取工具调用账本 .cortexia/tool_runs.jsonl 的最近记录（新的在前）。"""
+    import cortexia_tool_runtime as runtime
+    try:
+        limit = max(1, min(int(limit), 500))
+    except (TypeError, ValueError):
+        limit = 20
+    rows = runtime.get_ledger().read(limit=limit, status=status, since=since)
+    return {"ok": True, "count": len(rows), "runs": rows}
+
+
+def run_check(strict: bool = False) -> dict:
+    """校验全部工具 manifest 与运行时元数据（tool check）。"""
+    import cortexia_tool_runtime as runtime
+    return runtime.check_tool_runtime(strict=bool(strict))

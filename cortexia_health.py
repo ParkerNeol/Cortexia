@@ -536,6 +536,33 @@ class HealthCheck:
 # CLI 入口（被 cortexia-ai.py 调用，clog 和 llm_func 由调用者提供）
 # ------------------------------------------------------------------
 
+def format_tool_check(report: dict) -> str:
+    """把 tool check 结果格式化成 health-check 里的一段摘要。"""
+    v2 = report.get("v2", 0)
+    total = report.get("total", 0)
+    legacy = report.get("legacy", 0)
+    problems = report.get("problems") or []
+    warnings = report.get("warnings") or []
+    head = (f"[工具校验] v2={v2}/{total} legacy={legacy} "
+            f"problems={len(problems)} warnings={len(warnings)}")
+    if not problems and not warnings and not legacy and report.get("ok", True):
+        return head + " 通过"
+    lines = [head]
+    for item in problems[:10]:
+        lines.append(f"  - 问题: {item if isinstance(item, str) else item.get('message', item)}")
+    if legacy:
+        tools = report.get("legacy_tools") or []
+        sample = ", ".join(str(t) for t in tools[:10])
+        lines.append(f"  - legacy 工具: {sample}{' ...' if len(tools) > 10 else ''}")
+    for item in warnings[:10]:
+        lines.append(f"  - 警告: {item if isinstance(item, str) else item.get('message', item)}")
+    if len(problems) > 10:
+        lines.append(f"  - ... 还有 {len(problems) - 10} 条问题")
+    if len(warnings) > 10:
+        lines.append(f"  - ... 还有 {len(warnings) - 10} 条警告")
+    return "\n".join(lines)
+
+
 def cmd_health_check(
     args,
     vault_dir: Path,
@@ -576,6 +603,14 @@ def cmd_health_check(
             print(format_report(skill_files, skill_issues))
     except Exception as exc:
         print(f"\n[技能校验] 跳过: {exc}")
+
+    # 工具运行时静态校验（manifest / legacy / 写工具 verify）
+    try:
+        from cortexia_tool_runtime import check_tool_runtime
+        print()
+        print(format_tool_check(check_tool_runtime(strict=False)))
+    except Exception as exc:
+        print(f"\n[工具校验] 跳过: {exc}")
 
     # 写入 changelog
     try:

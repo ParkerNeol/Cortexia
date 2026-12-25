@@ -17,7 +17,11 @@
           },
           "scope": {
             "type": "string",
-            "enum": ["all", "facts", "chain"],
+            "enum": [
+              "all",
+              "facts",
+              "chain"
+            ],
             "description": "查哪一层，默认 all"
           },
           "limit": {
@@ -25,9 +29,16 @@
             "description": "每层最多返回几条，默认 8"
           }
         },
-        "required": ["query"]
+        "required": [
+          "query"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "memory_open",
@@ -44,9 +55,16 @@
             "description": "正文最多返回多少字符，默认 6000，最大 20000"
           }
         },
-        "required": ["ref"]
+        "required": [
+          "ref"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     }
   ]
 }

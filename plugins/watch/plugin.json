@@ -11,30 +11,88 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "name": {"type": "string", "description": "信息源名称，如「哈工大研招网·硕士公告」"},
-          "url": {"type": "string", "description": "列表页 URL（http/https）"},
-          "type": {"type": "string", "enum": ["html", "rss"], "description": "页面类型，默认 html"},
+          "name": {
+            "type": "string",
+            "description": "信息源名称，如「哈工大研招网·硕士公告」"
+          },
+          "url": {
+            "type": "string",
+            "description": "列表页 URL（http/https）"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "html",
+              "rss"
+            ],
+            "description": "页面类型，默认 html"
+          },
           "topics": {
             "type": "array",
-            "items": {"type": "string"},
+            "items": {
+              "type": "string"
+            },
             "description": "关注主题/关键词，必填，如 [\"推免\",\"保研\",\"硕士招生\"]"
           },
-          "include": {"type": "string", "description": "标题关键词正则，只保留匹配的条目；可空"},
-          "exclude": {"type": "string", "description": "标题排除正则；可空"},
-          "url_include": {"type": "string", "description": "URL 过滤正则，用来排除导航链接，如 /c\\d+a\\d+/page\\.htm；可空"},
-          "interval_hours": {"type": "integer", "description": "扫描间隔小时，默认 6"},
-          "render": {"type": "boolean", "description": "页面是 JS 渲染（静态抓不到链接）时设 true，走无头浏览器"},
-          "enabled": {"type": "boolean", "description": "是否启用，默认 true"}
+          "include": {
+            "type": "string",
+            "description": "标题关键词正则，只保留匹配的条目；可空"
+          },
+          "exclude": {
+            "type": "string",
+            "description": "标题排除正则；可空"
+          },
+          "url_include": {
+            "type": "string",
+            "description": "URL 过滤正则，用来排除导航链接，如 /c\\d+a\\d+/page\\.htm；可空"
+          },
+          "interval_hours": {
+            "type": "integer",
+            "description": "扫描间隔小时，默认 6"
+          },
+          "render": {
+            "type": "boolean",
+            "description": "页面是 JS 渲染（静态抓不到链接）时设 true，走无头浏览器"
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "是否启用，默认 true"
+          }
         },
-        "required": ["name", "url", "topics"]
+        "required": [
+          "name",
+          "url",
+          "topics"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "watch_list"
+        ]
+      },
+      "resource": "watch"
     },
     {
       "name": "watch_list",
       "description": "列出已登记的信息源，以及每个源的扫描状态和待推送条数。用户问「你在关注什么」「我订阅了哪些」时用。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "watch_scan",
@@ -42,11 +100,27 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "id": {"type": "string", "description": "信息源 id，可空（全部扫描）"}
+          "id": {
+            "type": "string",
+            "description": "信息源 id，可空（全部扫描）"
+          }
         },
         "required": []
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "cost_hint": "slow",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "watch_list"
+        ]
+      },
+      "progress": true,
+      "resource": "watch"
     },
     {
       "name": "watch_remove",
@@ -54,11 +128,28 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "query": {"type": "string", "description": "信息源 id 或名称"}
+          "query": {
+            "type": "string",
+            "description": "信息源 id 或名称"
+          }
         },
-        "required": ["query"]
+        "required": [
+          "query"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "watch_list"
+        ]
+      },
+      "resource": "watch"
     }
   ]
 }

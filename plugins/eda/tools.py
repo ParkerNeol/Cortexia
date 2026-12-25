@@ -20,6 +20,7 @@ from types import SimpleNamespace
 DEFAULT_EXE = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
 DEFAULT_TIMEOUT_MS = 60000
 MAX_TIMEOUT_MS = 600000
+CLI_GRACE_S = 15.0  # 外层比 CLI 自带 timeout 多等的余量（让 CLI 自己先返回超时封套）
 
 # 当前工具调用所属任务（question_id）：EDA CLI 子进程等待期间靠它轮询中止
 _TASK_ID: contextvars.ContextVar[str] = contextvars.ContextVar("eda_tools_task_id", default="")
@@ -34,10 +35,135 @@ def _task_scope(task_id: str):
         _TASK_ID.reset(token)
 
 
+# 当前工具调用上下文 / 工具名 / 包装层持有的锁（v2 统一出口用）
+_CTX: contextvars.ContextVar = contextvars.ContextVar("eda_tools_ctx", default=None)
+_TOOL: contextvars.ContextVar[str] = contextvars.ContextVar("eda_tools_tool", default="")
+_HELD_LOCKS: contextvars.ContextVar = contextvars.ContextVar("eda_tools_held_locks", default=None)
+_PLUGIN_TOOLS: dict[str, dict] | None = None
+
+
+def _plugin_tool_meta(tool_name: str) -> dict:
+    """读同目录 plugin.json 里的工具声明（含 v2 元数据），按名字缓存。"""
+    global _PLUGIN_TOOLS
+    if _PLUGIN_TOOLS is None:
+        table: dict[str, dict] = {}
+        try:
+            path = Path(__file__).resolve().parent / "plugin.json"
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            for item in raw.get("tools") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    table[str(item["name"])] = item
+        except Exception:  # noqa: BLE001
+            table = {}
+        _PLUGIN_TOOLS = table
+    return dict(_PLUGIN_TOOLS.get(tool_name) or {})
+
+
 def _abort_check() -> None:
-    """当前任务被取消时抛 cortexia_abort.Aborted（主线程/无任务时为 no-op）。"""
+    """当前任务被取消 / run 超时 / 预算耗尽时抛对应控制异常。"""
+    ctx = _CTX.get()
+    check = getattr(ctx, "check_abort", None) if ctx is not None else None
+    if callable(check):
+        try:
+            check()
+            return
+        except Exception as exc:  # noqa: BLE001
+            import cortexia_abort
+            import cortexia_tool_runtime as _tr
+            if isinstance(exc, (cortexia_abort.Aborted, _tr.ToolAborted, _tr.ToolTimeout,
+                                _tr.ToolBudgetExceeded, _tr.ResourceBusy)):
+                raise
     import cortexia_abort
     cortexia_abort.check(_TASK_ID.get() or None)
+
+
+def _progress_waiting(ctx, elapsed_s: float) -> None:
+    """EDA CLI 等待期间每 2 秒发一条 waiting 进度；无 ctx.progress 时 no-op。"""
+    fn = getattr(ctx, "progress", None) if ctx is not None else None
+    if not callable(fn):
+        return
+    try:
+        fn("waiting", f"等待 lceda-pro 响应（已等 {elapsed_s:.0f}s）",
+           elapsed_s=round(elapsed_s, 1), tool=_TOOL.get())
+    except Exception:  # noqa: BLE001 - 进度失败不影响工具
+        pass
+
+
+def _remaining_deadline(ctx) -> float | None:
+    if ctx is None:
+        return None
+    deadline = getattr(ctx, "deadline_at", None)
+    try:
+        return float(deadline) if deadline is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _remember_resource_lock(family: str, act, sid: str) -> None:
+    """激活文档后拿到 uuid，把实际资源锁补上（写类工具在包装层里才生效）。"""
+    ctx = _CTX.get()
+    held = _HELD_LOCKS.get()
+    if ctx is None or held is None:
+        return
+    meta = _plugin_tool_meta(_TOOL.get())
+    if str(meta.get("effect") or "") not in ("write", "external"):
+        return
+    lock_fn = getattr(ctx, "lock", None)
+    if not callable(lock_fn):
+        return
+    val = act.get("value") if isinstance(act, dict) else None
+    uuid = ""
+    if isinstance(val, dict):
+        uuid = str(val.get("uuid") or val.get("pcb") or "").strip()
+    key = f"{family}:{uuid}" if uuid else f"eda:session:{sid or 'default'}"
+    if any(getattr(getattr(cm, "token", None), "resource", None) == key for cm in held):
+        return
+    try:
+        cm = lock_fn(key, "exclusive", 5.0)
+        cm.__enter__()
+        held.append(cm)
+    except Exception as exc:  # noqa: BLE001
+        import cortexia_tool_runtime as _tr
+        if isinstance(exc, (_tr.ResourceBusy, _tr.ToolAborted, _tr.ToolTimeout,
+                            _tr.ToolBudgetExceeded)):
+            raise
+        # 锁实现异常不让工具直接崩，留给外层统一错误处理
+
+
+def _acquire_pre_lock(ctx, tool_name: str, args: dict, meta: dict, held: list) -> None:
+    """包装层预锁：eda/sch 走 session 粒度，pcb 由 _ensure_pcb_active 拿 uuid 锁。"""
+    if not isinstance(meta, dict) or str(meta.get("effect") or "") not in ("write", "external"):
+        return
+    if tool_name == "pcb_route":
+        return
+    lock_fn = getattr(ctx, "lock", None)
+    if not callable(lock_fn):
+        return
+    sid = str((args or {}).get("session_id") or "").strip()
+    family = ""
+    if tool_name.startswith("sch_"):
+        family = "sch"
+    elif tool_name.startswith("pcb_"):
+        family = "pcb"
+    elif str(meta.get("resource") or "") == "eda":
+        family = "eda"
+    if not family:
+        return
+    if family == "eda":
+        key = f"eda:session:{sid or _TOOL.get() or 'default'}"
+    elif family == "sch":
+        key = f"sch:session:{sid or 'default'}"
+    else:
+        key = f"pcb:session:{sid or 'default'}"
+    try:
+        cm = lock_fn(key, "exclusive", 5.0)
+        cm.__enter__()
+        held.append(cm)
+    except Exception as exc:  # noqa: BLE001
+        import cortexia_tool_runtime as _tr
+        if isinstance(exc, (_tr.ResourceBusy, _tr.ToolAborted, _tr.ToolTimeout,
+                            _tr.ToolBudgetExceeded)):
+            raise
 
 
 def _root(ctx) -> Path:
@@ -65,13 +191,34 @@ def _fail(message: str, **extra) -> dict:
     return {"ok": False, "error": message, **extra}
 
 
+_NOT_READY_HINTS = ("未就绪", "not ready", "not_ready", "notready", "waitForDocumentReady",
+                    "文档未就绪", "openDocument", "not ready yet")
+_UNAVAILABLE_HINTS = ("无法连接", "连接失败", "未连接", "connection refused", "econnrefused",
+                      "cannot connect", "failed to connect", "connect error",
+                      "connect etimedout", "connect timeout", "not running", "未运行",
+                      "没有找到 lceda", "找不到 lceda", "无法启动 lceda",
+                      "bridge", "桥接", "socket", "连接超时")
+
+
+def _map_cli_error(message: str, raw: str = "") -> str:
+    text = f"{message} {raw}".lower()
+    if any(h.lower() in text for h in _NOT_READY_HINTS):
+        return "NOT_READY"
+    if any(h.lower() in text for h in _UNAVAILABLE_HINTS):
+        return "EXTERNAL_UNAVAILABLE"
+    if "timed out" in text or "timeout" in text or "超时" in text:
+        return "TIMEOUT"
+    return "EXTERNAL_ERROR"
+
+
 def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
          stdin_text: str | None = None) -> dict:
     exe = _exe(root)
     if not Path(exe).is_file():
-        return _fail(f"找不到 lceda-pro: {exe}。请在 .cortexia/eda.json 里配置 exe 路径")
+        return _fail(f"找不到 lceda-pro: {exe}。请在 .cortexia/eda.json 里配置 exe 路径",
+                     error_code="EXTERNAL_UNAVAILABLE")
     _abort_check()
-    timeout_s = max(1.0, min(timeout_ms / 1000.0, MAX_TIMEOUT_MS / 1000.0) + 15.0)
+    timeout_s = max(1.0, min(timeout_ms / 1000.0, MAX_TIMEOUT_MS / 1000.0) + CLI_GRACE_S)
     run_args = [exe, *args]
     tmp_path = None
     stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
@@ -93,9 +240,16 @@ def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
                 stderr=subprocess.PIPE,
             )
         except OSError as exc:
-            return _fail(f"无法启动 lceda-pro: {exc}")
+            return _fail(f"无法启动 lceda-pro: {exc}",
+                         error_code="EXTERNAL_UNAVAILABLE")
         deadline = time.time() + timeout_s
+        ctx = _CTX.get()
+        run_deadline = _remaining_deadline(ctx)
+        if run_deadline is not None:
+            deadline = min(deadline, run_deadline)
         first = True
+        started = time.time()
+        last_progress = 0.0
         try:
             while True:
                 try:
@@ -108,7 +262,11 @@ def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
                 except subprocess.TimeoutExpired:
                     first = False
                     _abort_check()
-                    if time.time() > deadline:
+                    now = time.time()
+                    if now - last_progress >= 2.0:
+                        last_progress = now
+                        _progress_waiting(ctx, now - started)
+                    if now > deadline:
                         try:
                             proc.kill()
                         except OSError:
@@ -117,7 +275,8 @@ def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
                             proc.communicate(timeout=5)
                         except Exception:
                             pass
-                        return _fail(f"lceda-pro 命令超时（{timeout_ms} ms）")
+                        return _fail(f"lceda-pro 命令超时（{timeout_ms} ms）",
+                                     error_code="TIMEOUT")
         except BaseException:
             try:
                 proc.kill()
@@ -147,14 +306,20 @@ def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
                 continue
     if envelope is None:
         err = err.decode("utf-8", "replace").strip()
-        return _fail(f"lceda-pro 返回非 JSON（exit {proc.returncode}）: {(raw or err)[:500]}")
+        tail = (raw or err)[:500]
+        return _fail(f"lceda-pro 返回非 JSON（exit {proc.returncode}）: {tail}",
+                     error_code=_map_cli_error("", tail))
 
     if not envelope.get("ok"):
         error = envelope.get("error") or {}
+        message = str(error.get("message") or "lceda-pro 返回失败")
+        code = error.get("code")
+        raw_code = f"{code or ''} {error.get('cause') or ''} {message}"
         return _fail(
-            str(error.get("message") or "lceda-pro 返回失败"),
-            code=error.get("code"),
+            message,
+            code=code,
             cause=error.get("cause"),
+            error_code=_map_cli_error(raw_code),
         )
     result = _ok(value=envelope.get("value"))
     if envelope.get("logs"):
@@ -236,7 +401,10 @@ return { pcb: b.pcb.name, uuid: b.pcb.uuid };
 
 def _ensure_pcb_active(root: Path, sid: str) -> dict:
     """PCB 画布类接口只作用在激活文档上；不先激活会返回内部 null 错误。"""
-    return _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 60000)
+    res = _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 60000)
+    if isinstance(res, dict) and res.get("ok") is not False:
+        _remember_resource_lock("pcb", res, sid)
+    return res
 
 
 _SCH_ACTIVATE_JS = r"""
@@ -254,7 +422,10 @@ return { schematic: board.schematic.name, page: page.name, uuid: page.uuid, tabI
 
 def _ensure_sch_active(root: Path, sid: str) -> dict:
     """扩展原理图工具需要激活画布；可见会话里先把首张图页打开。"""
-    return _invoke_code(root, sid, _SCH_ACTIVATE_JS, {}, 60000)
+    res = _invoke_code(root, sid, _SCH_ACTIVATE_JS, {}, 60000)
+    if isinstance(res, dict) and res.get("ok") is not False:
+        _remember_resource_lock("sch", res, sid)
+    return res
 
 
 # 在已有 Board 下重建/新建 PCB（v4.1.128 实测）：
@@ -435,7 +606,232 @@ def _attach_backup(result: dict, backup):
     return result
 
 
-def execute(tool_name: str, args: dict, ctx) -> dict:
+def _pcb_route_fail(code: str, message: str, hint: str = "", data: dict | None = None) -> dict:
+    """pcb_route 前置/执行失败的 v2 封套。"""
+    try:
+        import cortexia_tool_runtime as _tr
+        return _tr.fail_result(code, message, hint=hint, data=data,
+                               next_actions=[hint] if hint else None)
+    except Exception:  # noqa: BLE001
+        out = _fail(message)
+        if hint:
+            out["hint"] = hint
+        if data:
+            out.update(data)
+        return out
+
+
+def _pcb_route_finish(ctx, pcb, sid: str, args: dict, result: dict, backup) -> dict:
+    """布线后收尾：跑 pcb_audit / pcb_check_drc 收证据，决定 status / undo / next_actions。"""
+    try:
+        import cortexia_tool_runtime as _tr
+        iso_now = _tr.iso_now
+        error_info = _tr.error_info
+        make_meta = _tr.make_meta
+        spec_version = _tr.SPEC_VERSION
+    except Exception:  # noqa: BLE001
+        def iso_now():
+            return time.strftime("%Y-%m-%dT%H:%M:%S")
+        error_info = None
+        make_meta = None
+        spec_version = 2
+
+    failed_nets = list(result.get("failed_nets") or [])
+    failures = [f for f in (result.get("failures") or []) if isinstance(f, dict)]
+    routed_nets = result.get("routed_nets")
+    if not isinstance(routed_nets, list):
+        routed_nets = []
+    warnings: list[str] = []
+    evidence: list[dict] = []
+    next_actions: list[str] = []
+
+    undo = None
+    if isinstance(backup, dict) and backup.get("id"):
+        undo = {"available": True, "kind": "snapshot", "token": backup.get("id"),
+                "role": backup.get("role"), "restore_tool": "pcb_rollback",
+                "note": "pcb_route 前自动留底；pcb_rollback(to=token 或 'last') 恢复"}
+    elif backup is None:
+        warnings.append("未生成回滚快照（PCB uuid 不可用或留底被跳过）")
+    elif isinstance(backup, dict) and backup.get("error"):
+        warnings.append("回滚快照生成失败：" + str(backup.get("error")))
+
+    verify_on = args.get("verify") is not False
+    has_audit = callable(getattr(pcb, "audit_board", None))
+    has_drc = callable(getattr(pcb, "_drc_summary", None))
+    verify_failed: list[str] = []
+    verify_unavailable = False
+    if verify_on and not (has_audit or has_drc):
+        warnings.append("当前布线器不支持 pcb_audit / pcb_check_drc 验证，未收集证据")
+    elif verify_on:
+        rem_fn = getattr(ctx, "remaining_ms", None)
+        remaining = rem_fn() if callable(rem_fn) else None
+        if remaining is not None and remaining <= 500:
+            verify_unavailable = True
+            warnings.append("deadline 已用尽，布线后未执行审计/DRC 验证")
+        else:
+            ts = iso_now()
+            req_names = ("routing_complete", "pad_short")
+            if has_audit:
+                try:
+                    audit_res = pcb.audit_board(sid)
+                except Exception as exc:  # noqa: BLE001
+                    audit_res = None
+                    verify_unavailable = True
+                    warnings.append(f"pcb_audit 验证未执行：{type(exc).__name__}: {exc}")
+                if isinstance(audit_res, dict):
+                    rule_map = {r.get("rule"): r for r in (audit_res.get("rules") or [])
+                                if isinstance(r, dict)}
+                    req_state = {n: bool((rule_map.get(n) or {}).get("ok", True)) for n in req_names}
+                    req_ok = all(req_state.values())
+                    failed_rules = [str(r.get("rule")) for r in (audit_res.get("rules") or [])
+                                    if isinstance(r, dict) and not r.get("ok")]
+                    other_failed = [x for x in failed_rules if x not in req_names]
+                    if other_failed:
+                        warnings.append("pcb_audit 非布线规则未通过：" + ", ".join(other_failed[:8]))
+                    ev_summary = "; ".join(f"{n}={req_state[n]}" for n in req_names)
+                    if other_failed:
+                        ev_summary += f"; 其他未通过 {len(other_failed)} 项"
+                    evidence.append({
+                        "kind": "audit", "source": "pcb_audit", "ok": req_ok,
+                        "summary": ev_summary,
+                        "data": {"passed": audit_res.get("passed"),
+                                 "total": audit_res.get("total"),
+                                 "failed": failed_rules[:20],
+                                 "require": req_state},
+                        "ts": ts,
+                    })
+                    if not req_ok:
+                        bad = [n for n in req_names if not req_state[n]]
+                        verify_failed.append("pcb_audit:" + ",".join(bad))
+            rem_fn2 = getattr(ctx, "remaining_ms", None)
+            remaining2 = rem_fn2() if callable(rem_fn2) else None
+            if has_drc and not verify_unavailable and remaining2 is not None and remaining2 <= 500:
+                verify_unavailable = True
+                warnings.append("deadline 已用尽，跳过 pcb_check_drc 验证")
+            elif has_drc and not verify_unavailable:
+                try:
+                    drc_res = pcb._drc_summary(sid, limit=30)
+                except Exception as exc:  # noqa: BLE001
+                    drc_res = None
+                    verify_unavailable = True
+                    warnings.append(f"pcb_check_drc 验证未执行：{type(exc).__name__}: {exc}")
+                if isinstance(drc_res, dict):
+                    if drc_res.get("error") or drc_res.get("passed") is None:
+                        verify_unavailable = True
+                        warnings.append("pcb_check_drc 未返回结果："
+                                        + str(drc_res.get("error") or "passed=None"))
+                        drc_ok = False
+                    else:
+                        drc_ok = bool(drc_res.get("passed"))
+                    evidence.append({
+                        "kind": "drc", "source": "pcb_check_drc", "ok": drc_ok,
+                        "summary": f"passed={drc_res.get('passed')}; count={drc_res.get('count')}",
+                        "data": {"passed": drc_res.get("passed"),
+                                 "count": drc_res.get("count"),
+                                 "items": (drc_res.get("items") or [])[:8]},
+                        "ts": ts,
+                    })
+                    if drc_res.get("passed") is False:
+                        verify_failed.append("pcb_check_drc:passed=false")
+    else:
+        warnings.append("verify=false，未运行 pcb_audit / pcb_check_drc")
+
+    status = "success"
+    err_code = ""
+    error_msg = ""
+    if failed_nets:
+        status = "partial"
+        err_code = "PARTIAL"
+        parts = []
+        for f in failures[:8]:
+            parts.append(f"{f.get('net')}({f.get('reason') or 'unroutable'}, "
+                         f"扩展 {f.get('expanded', 0)}, 剩 {f.get('edges_remaining', 0)} 边)")
+        error_msg = (f"布线未完成：{len(failed_nets)} 个网络未布通："
+                     + "；".join(parts or [str(n) for n in failed_nets[:8]]))
+        next_actions = [
+            "按 failures 的 reason 调整策略：unroutable 调 net_order / net_widths / allow_vias；"
+            "budget 或 deadline 调大 node_budget / net_budget 或分批增量布线",
+            "对关键未布通网络可用 pcb_add_tracks / pcb_add_vias 手工补几何后 pcb_check_drc 验证",
+        ]
+    if verify_failed:
+        if status == "success":
+            status = "partial"
+            err_code = "VERIFY_FAILED"
+            error_msg = "布线已写入但验证未通过：" + "；".join(verify_failed)
+            next_actions = [
+                "按 evidence 失败项修正后重跑 pcb_audit / pcb_check_drc",
+                "或 pcb_rollback(to=undo.token 或 'last') 回滚到布线前",
+            ]
+        else:
+            error_msg += "；验证未通过：" + "；".join(verify_failed)
+    elif verify_unavailable and status == "success":
+        status = "partial"
+        err_code = "PARTIAL"
+        error_msg = "布线已写入，但审计/DRC 验证未完成：" + "；".join(warnings[-2:] or ["验证超时或不可用"])
+        next_actions = ["单独运行 pcb_audit 与 pcb_check_drc 确认结果"]
+
+    n_vias = result.get("vias", 0)
+    n_segs = result.get("segments", 0)
+    if status == "success":
+        summary = f"布线完成：{len(routed_nets)} 个网络连通（{n_segs} 段 / {n_vias} 个过孔）"
+        if evidence and all(e.get("ok") for e in evidence):
+            summary += "，审计与 DRC 通过"
+    else:
+        summary = error_msg[:300] if error_msg else "布线只完成了一部分"
+
+    result["ok"] = status == "success"
+    if status == "success":
+        result.pop("error_code", None)
+    else:
+        result["error"] = error_msg or summary
+        result["error_code"] = err_code or "PARTIAL"
+
+    meta_error = None
+    if status != "success":
+        code = result.get("error_code") or "INTERNAL"
+        if error_info is not None:
+            try:
+                info = error_info(code)
+                meta_error = {"category": info["category"], "retryable": info["retryable"],
+                              "reason": str(error_msg or summary)[:500]}
+            except Exception:  # noqa: BLE001
+                meta_error = {"category": "internal", "retryable": False,
+                              "reason": str(error_msg or summary)[:500]}
+        else:
+            meta_error = {"category": "internal", "retryable": False,
+                          "reason": str(error_msg or summary)[:500]}
+    if make_meta is not None:
+        result["_meta"] = make_meta(
+            status=status, summary=summary, evidence=evidence, undo=undo,
+            warnings=warnings, next_actions=next_actions, error=meta_error,
+            spec_version=spec_version)
+    else:
+        result["_meta"] = {"spec_version": 2, "status": status, "summary": summary,
+                           "error": meta_error, "evidence": evidence, "undo": undo,
+                           "warnings": warnings, "next_actions": next_actions}
+    return result
+
+
+def _sch_runtime_scope(ctx, sch_layout):
+    """把 ctx 的取消/进度/deadline 接进原理图布局引擎的等待与规划循环。"""
+    abort_fn = _abort_check
+    check = getattr(ctx, "check_abort", None)
+    if callable(check):
+        abort_fn = check
+    progress_fn = None
+    pfn = getattr(ctx, "progress", None)
+    if callable(pfn):
+        def progress_fn(phase, message="", current=None, total=None, **detail):  # noqa: F811
+            try:
+                pfn(phase, message, current, total, **detail)
+            except Exception:  # noqa: BLE001
+                pass
+    deadline_at = getattr(ctx, "deadline_at", None)
+    return sch_layout.tool_scope(abort_check=abort_fn, progress=progress_fn,
+                                 deadline_at=deadline_at)
+
+
+def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
     root = _root(ctx)
     tid = str(getattr(ctx, "task_id", "") or "")
     import cortexia_abort
@@ -624,18 +1020,19 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             sys.path.insert(0, str(root))
             import cortexia_sch_layout as sch_layout
             groups = args.get("groups") or None
-            result = sch_layout.layout_schematic(
-                sid, groups=groups,
-                schematic=args.get("schematic"), page=args.get("page"),
-                apply=bool(args.get("apply", True)),
-                draw_frames=bool(args.get("draw_frames", True)),
-                sheet_width=args.get("sheet_width"), zone_width=args.get("zone_width"),
-                page_size=args.get("page_size"),
-                clean_orphans=bool(args.get("clean_orphans", True)),
-                verify=bool(args.get("verify", True)),
-                wire_first=bool(args.get("wire_first", True)),
-                auto_nc=bool(args.get("auto_nc", True)),
-            )
+            with _sch_runtime_scope(ctx, sch_layout):
+                result = sch_layout.layout_schematic(
+                    sid, groups=groups,
+                    schematic=args.get("schematic"), page=args.get("page"),
+                    apply=bool(args.get("apply", True)),
+                    draw_frames=bool(args.get("draw_frames", True)),
+                    sheet_width=args.get("sheet_width"), zone_width=args.get("zone_width"),
+                    page_size=args.get("page_size"),
+                    clean_orphans=bool(args.get("clean_orphans", True)),
+                    verify=bool(args.get("verify", True)),
+                    wire_first=bool(args.get("wire_first", True)),
+                    auto_nc=bool(args.get("auto_nc", True)),
+                )
             return result if isinstance(result, dict) else _fail("布局返回格式异常")
 
         if tool_name == "sch_audit":
@@ -657,9 +1054,10 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             sys.path.insert(0, str(root))
             import cortexia_sch_layout as sch_layout
             timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
-            result = sch_layout.set_no_connect(
-                sid, items, schematic=args.get("schematic"), page=args.get("page"),
-                timeout_ms=timeout_ms)
+            with _sch_runtime_scope(ctx, sch_layout):
+                result = sch_layout.set_no_connect(
+                    sid, items, schematic=args.get("schematic"), page=args.get("page"),
+                    timeout_ms=timeout_ms)
             return result if isinstance(result, dict) else _fail("设置非连接返回格式异常")
 
         if tool_name == "sch_add_net_flags":
@@ -672,9 +1070,10 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             sys.path.insert(0, str(root))
             import cortexia_sch_layout as sch_layout
             timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
-            result = sch_layout.add_net_flags(
-                sid, flags, schematic=args.get("schematic"), page=args.get("page"),
-                timeout_ms=timeout_ms)
+            with _sch_runtime_scope(ctx, sch_layout):
+                result = sch_layout.add_net_flags(
+                    sid, flags, schematic=args.get("schematic"), page=args.get("page"),
+                    timeout_ms=timeout_ms)
             return result if isinstance(result, dict) else _fail("放置网络符号返回格式异常")
 
         if tool_name == "sch_route_nets":
@@ -684,13 +1083,14 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             sys.path.insert(0, str(root))
             import cortexia_sch_layout as sch_layout
             timeout_ms = max(1000, min(int(args.get("timeout_ms") or 300000), MAX_TIMEOUT_MS))
-            result = sch_layout.route_nets(
-                sid, schematic=args.get("schematic"), page=args.get("page"),
-                apply=bool(args.get("apply", True)),
-                wire_first=bool(args.get("wire_first", True)),
-                auto_nc=bool(args.get("auto_nc", True)),
-                verify=bool(args.get("verify", True)),
-                timeout_ms=timeout_ms)
+            with _sch_runtime_scope(ctx, sch_layout):
+                result = sch_layout.route_nets(
+                    sid, schematic=args.get("schematic"), page=args.get("page"),
+                    apply=bool(args.get("apply", True)),
+                    wire_first=bool(args.get("wire_first", True)),
+                    auto_nc=bool(args.get("auto_nc", True)),
+                    verify=bool(args.get("verify", True)),
+                    timeout_ms=timeout_ms)
             return result if isinstance(result, dict) else _fail("重布线返回格式异常")
 
         if tool_name == "sch_rect_list":
@@ -716,12 +1116,13 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             sys.path.insert(0, str(root))
             import cortexia_sch_layout as sch_layout
             timeout_ms = max(1000, min(int(args.get("timeout_ms") or 120000), MAX_TIMEOUT_MS))
-            res = sch_layout.remove_rectangles(
-                sid, ids=ids,
-                layout_frames_only=bool(args.get("layout_frames_only", False)),
-                remove_titles=bool(args.get("remove_titles", True)),
-                schematic=args.get("schematic"), page=args.get("page"),
-                timeout_ms=timeout_ms)
+            with _sch_runtime_scope(ctx, sch_layout):
+                res = sch_layout.remove_rectangles(
+                    sid, ids=ids,
+                    layout_frames_only=bool(args.get("layout_frames_only", False)),
+                    remove_titles=bool(args.get("remove_titles", True)),
+                    schematic=args.get("schematic"), page=args.get("page"),
+                    timeout_ms=timeout_ms)
             return res if isinstance(res, dict) else _fail("删除矩形返回格式异常")
 
         if tool_name == "pcb_review":
@@ -773,6 +1174,17 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             opts = {k: args[k] for k in ("grid_step", "iterations", "stride", "apply", "groups", "relations", "fixed") if args.get(k) is not None}
             if tid:
                 opts["task_id"] = tid
+            deadline_at = getattr(ctx, "deadline_at", None)
+            if deadline_at is not None:
+                opts["deadline_at"] = deadline_at
+            progress_fn = getattr(ctx, "progress", None)
+            if callable(progress_fn):
+                def _ca_progress(phase, message="", current=None, total=None, **detail):
+                    try:
+                        progress_fn(phase, message, current, total, **detail)
+                    except Exception:  # noqa: BLE001
+                        pass
+                opts["progress"] = _ca_progress
             return _attach_backup(_ok(**pcb.ca_place(sid, **opts)), backup)
 
         if tool_name == "pcb_layout":
@@ -1008,22 +1420,56 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
         if tool_name == "pcb_route":
             sid = str(args.get("session_id") or "").strip()
             if not sid:
-                return _fail("缺少 session_id")
+                return _pcb_route_fail("INVALID_ARG", "缺少 session_id")
             act = _ensure_pcb_active(_root(ctx), sid)
             if not act.get("ok"):
-                return _fail("PCB 未就绪或工程里没有 PCB："
-                             + str(act.get("error") or act.get("value") or ""))
+                return _pcb_route_fail(
+                    "NOT_READY",
+                    "PCB 未就绪或工程里没有 PCB："
+                    + str(act.get("error") or act.get("value") or ""),
+                    hint="确认 EDA 工程已打开且 PCB 页可激活后重试")
             pcb = _pcb_router(_root(ctx))
-            backup = _pcb_autobackup(root, pcb, act, sid, "pcb_route")
-            keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance",
-                    "clear_existing", "chunk", "layers", "nets", "ripup_nets",
-                    "keep_existing", "finish", "auto_adjust_layout",
-                    "layout_rounds", "layout_step", "layout_fixed",
-                    "net_widths", "net_order", "allow_vias", "power_net")
-            opts = {k: args[k] for k in keys if args.get(k) is not None}
-            if tid:
-                opts["task_id"] = tid
-            return _attach_backup(_ok(**pcb.route_board(sid, **opts)), backup)
+            lock_key = _pcb_key(act, sid)
+            lock_fn = getattr(ctx, "lock", None)
+            lock_ctx = (lock_fn(lock_key, "exclusive", 5.0) if callable(lock_fn)
+                        else contextlib.nullcontext())
+            with lock_ctx:
+                backup = _pcb_autobackup(root, pcb, act, sid, "pcb_route")
+                keys = ("grid", "clearance", "track", "sensitive_clearance", "stub_distance",
+                        "clear_existing", "chunk", "layers", "nets", "ripup_nets",
+                        "keep_existing", "finish", "auto_adjust_layout",
+                        "layout_rounds", "layout_step", "layout_fixed",
+                        "net_widths", "net_order", "allow_vias", "power_net",
+                        "node_budget", "net_budget")
+                opts = {k: args[k] for k in keys if args.get(k) is not None}
+                if tid:
+                    opts["task_id"] = tid
+                deadline_at = getattr(ctx, "deadline_at", None)
+                if deadline_at is not None:
+                    opts["deadline_at"] = deadline_at
+                progress_fn = getattr(ctx, "progress", None)
+                if callable(progress_fn):
+                    def _route_progress(ev):
+                        try:
+                            detail = dict(ev.get("detail") or {})
+                            progress_fn(ev.get("phase") or "route",
+                                        ev.get("message") or "",
+                                        ev.get("current"), ev.get("total"),
+                                        force=bool(ev.get("force")), **detail)
+                        except Exception:  # noqa: BLE001 - 进度失败不影响布线
+                            pass
+                    opts["progress"] = _route_progress
+                try:
+                    route_data = pcb.route_board(sid, **opts)
+                except cortexia_abort.Aborted:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    return _pcb_route_fail("INTERNAL", f"{type(exc).__name__}: {exc}",
+                                           data={"backup": backup} if backup else None)
+                result = dict(route_data or {})
+                if backup:
+                    result["backup"] = backup
+                return _pcb_route_finish(ctx, pcb, sid, args, result, backup)
 
         if tool_name == "pcb_baseline":
             sid = str(args.get("session_id") or "").strip()
@@ -1289,6 +1735,409 @@ return { uuid: target, tabId: tabId, ready: !!ready };
     except Exception as exc:  # noqa: BLE001
         if isinstance(exc, cortexia_abort.Aborted):
             raise
+        try:
+            import cortexia_tool_runtime as _tr
+            if isinstance(exc, (_tr.ToolTimeout, _tr.ToolBudgetExceeded, _tr.ResourceBusy)):
+                raise
+        except ImportError:
+            pass
+        if isinstance(exc, TimeoutError):
+            return _fail(f"{type(exc).__name__}: {exc}", error_code="TIMEOUT")
         return _fail(f"{type(exc).__name__}: {exc}")
     finally:
         _TASK_ID.reset(token)
+
+
+# ---------------------------------------------------------------------------
+# v2 统一出口：业务判定 / 证据 / 错误码 / 封套
+# ---------------------------------------------------------------------------
+
+_EXPORT_TOOLS = {"pcb_export", "sch_export"}
+_INVOKE_TOOLS = {"eda_invoke", "eda_ext_call"}
+
+
+def _infer_error_code(message: str) -> str:
+    text = str(message or "")
+    low = text.lower()
+    if any(h in low for h in _UNAVAILABLE_HINTS):
+        return "EXTERNAL_UNAVAILABLE"
+    if any(h in low for h in _NOT_READY_HINTS):
+        return "NOT_READY"
+    if "找不到 lceda-pro" in text:
+        return "EXTERNAL_UNAVAILABLE"
+    if "拒绝关闭用户" in text or "denied" in low:
+        return "DENIED"
+    if "不存在" in text or "未找到" in text:
+        return "NOT_FOUND"
+    if any(k in text for k in ("缺少", "必须", "只支持", "非空", "不能为", "不支持")):
+        return "INVALID_ARG"
+    return "INTERNAL"
+
+
+def _json_size(path: Path) -> int:
+    try:
+        return path.stat().st_size if path.is_file() else -1
+    except OSError:
+        return -1
+
+
+def _check_exports(result: dict) -> dict | None:
+    value = result.get("value")
+    if not isinstance(value, dict):
+        return None
+    exported_raw = value.get("exported")
+    failed_raw = value.get("failed")
+    if exported_raw is None and failed_raw is None:
+        return None
+    files: list[dict] = []
+    bad: list[str] = []
+    for item in exported_raw or []:
+        if not isinstance(item, dict):
+            continue
+        path_str = str(item.get("path") or "").strip()
+        path = Path(path_str) if path_str else None
+        size = _json_size(path) if path is not None else -1
+        ok_file = size > 0
+        files.append({"format": item.get("format"), "path": path_str,
+                      "bytes": size if ok_file else 0, "ok": ok_file})
+        if not ok_file:
+            bad.append(path_str or str(item.get("format") or "?"))
+    failed = [f for f in (failed_raw or []) if isinstance(f, dict)]
+    return {"dir": value.get("dir"), "exported": files, "failed": failed, "bad": bad}
+
+
+def _finalize_result(tool_name: str, args: dict, result: dict, ctx, meta_spec: dict,
+                     started: float) -> dict:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        import cortexia_tool_runtime as _tr
+        make_meta = _tr.make_meta
+        error_info = _tr.error_info
+    except Exception:  # noqa: BLE001
+        make_meta = None
+        error_info = None
+
+    warnings: list[str] = []
+    raw_warn = result.get("warnings")
+    if isinstance(raw_warn, list):
+        warnings.extend(str(w) for w in raw_warn if w)
+    evidence: list[dict] = []
+    artifacts: list[dict] = []
+    next_actions: list[str] = []
+
+    ok = result.get("ok")
+    if ok is None:
+        ok = not result.get("error")
+    status = "success" if ok else "failed"
+    code = str(result.get("error_code") or "").strip()
+    error_msg = str(result.get("error") or "").strip()
+    effect = str((meta_spec or {}).get("effect") or "write")
+
+    # 已有 v2 封套（理论上只有 pcb_route）直接放行，避免覆盖它的字段
+    existing_meta = result.get("_meta")
+    if isinstance(existing_meta, dict) and int(existing_meta.get("spec_version") or 0) >= 2:
+        return result
+
+    # ---- 导出类：产物文件存在且非空 ----
+    if tool_name in _EXPORT_TOOLS and status == "success":
+        info = _check_exports(result)
+        if info is not None:
+            files = info["exported"]
+            failed = info["failed"]
+            bad = info["bad"]
+            good = [f for f in files if f.get("ok")]
+            for f in good:
+                artifacts.append({"kind": "file", "path": f["path"],
+                                  "size": f.get("bytes"), "format": f.get("format")})
+            ev_ok = bool(good) and not failed and not bad
+            summary_ev = f"导出 {len(good)}/{len(files)} 个文件有效"
+            if failed:
+                summary_ev += f"，{len(failed)} 个格式失败"
+            if bad:
+                summary_ev += f"，{len(bad)} 个文件缺失或为空"
+            evidence.append({"kind": "artifact", "source": tool_name, "ok": ev_ok,
+                             "summary": summary_ev,
+                             "data": {"files": files[:20], "failed": failed[:10],
+                                      "bad": bad[:10], "dir": info.get("dir")},
+                             "ts": ts})
+            if not ev_ok:
+                if good and not bad:
+                    status = "partial"
+                    code = "PARTIAL"
+                    error_msg = "导出部分失败：" + summary_ev
+                else:
+                    status = "failed" if not good else "partial"
+                    code = "VERIFY_FAILED" if bad else ("EXTERNAL_ERROR" if not good else "PARTIAL")
+                    error_msg = "导出产物校验失败：" + summary_ev
+                next_actions.append("检查导出目录写权限/覆盖参数，或缩小 formats 后重试")
+                if bad and good:
+                    warnings.append("部分导出文件缺失或为空：" + ", ".join(bad[:5]))
+        else:
+            # 只有真实导出返回带 exported/failed 字段时才验证；测试桩可能只回 {}
+            if args.get("dry_run") is not True and result.get("value") is not None:
+                warnings.append("导出结果未包含 exported/failed 字段，未验证产物文件")
+
+    # ---- eda_invoke：JS 跑完 ≠ 业务成功 ----
+    if tool_name == "eda_invoke" and status == "success":
+        value = result.get("value")
+        if isinstance(value, dict) and isinstance(value.get("ok"), bool):
+            if value["ok"]:
+                evidence.append({"kind": "self", "source": tool_name, "ok": True,
+                                 "summary": "JS 返回 value.ok=true", "data": {},
+                                 "ts": ts})
+            else:
+                status = "failed"
+                code = "EXTERNAL_ERROR"
+                error_msg = str(value.get("error") or value.get("message")
+                                or "eda_invoke 脚本返回 value.ok=false")
+                evidence.append({"kind": "self", "source": tool_name, "ok": False,
+                                 "summary": error_msg[:200], "data": {"value_ok": False},
+                                 "ts": ts})
+                next_actions.append("读取 value 里的错误/返回内容后修正脚本，再重试")
+        else:
+            status = "partial"
+            code = "PARTIAL"
+            error_msg = "eda_invoke 已执行，但返回值无法判定业务是否成功（未验证）"
+            warnings.append("eda_invoke 返回值没有布尔 ok，无法确认业务结果")
+            evidence.append({"kind": "self", "source": tool_name, "ok": False,
+                             "summary": "返回结果无法判定业务成功（未验证）",
+                             "data": {"value_type": type(value).__name__}, "ts": ts})
+            next_actions = ["在 JS 末尾返回 {ok: true/false, ...} 以便判定业务结果，"
+                            "或用对应读工具回读确认"]
+
+    # ---- 扩展调用返回 value.ok=false → partial ----
+    if status == "success" and tool_name not in _EXPORT_TOOLS and tool_name not in _INVOKE_TOOLS:
+        value = result.get("value")
+        if isinstance(value, dict) and value.get("ok") is False:
+            status = "partial"
+            code = "PARTIAL"
+            error_msg = str(value.get("error") or f"{tool_name} 执行了但业务返回 ok=false")
+            warnings.append("扩展接口返回 ok=false，部分步骤可能未生效")
+            evidence.append({"kind": "self", "source": tool_name, "ok": False,
+                             "summary": error_msg[:200], "data": {}, "ts": ts})
+
+    # ---- sch_layout：写入步骤有失败 → partial ----
+    if tool_name == "sch_layout" and status == "failed":
+        errs = result.get("errors")
+        if isinstance(errs, list) and errs:
+            status = "partial"
+            code = "PARTIAL"
+            error_msg = f"原理图布局部分步骤执行失败：{len(errs)} 步，{str(errs)[:200]}"
+            next_actions = ["查看 errors 定位失败步骤，或重跑 sch_layout"]
+
+    # ---- sch_layout：验收审计 check ----
+    if tool_name == "sch_layout" and isinstance(result.get("check"), dict):
+        check = result["check"]
+        ok_check = bool(check.get("ok"))
+        counts = check.get("counts") or {}
+        evidence.append({"kind": "audit", "source": "sch_audit", "ok": ok_check,
+                         "summary": ("原理图验收审计通过" if ok_check
+                                     else f"原理图验收审计未通过：{counts}"),
+                         "data": {"counts": counts,
+                                  "problems": (check.get("problems") or [])[:10]},
+                         "ts": ts})
+        if status == "success" and not ok_check:
+            status = "partial"
+            code = "VERIFY_FAILED"
+            error_msg = f"原理图布局已写入，但验收审计未通过：{counts}"
+            next_actions = ["按 check.problems 调整 groups / page_size / wire_first 后重跑 sch_layout",
+                            "或单独跑 sch_audit 查看未通过项"]
+    if tool_name == "sch_layout" and status == "success" and args.get("verify") is False:
+        warnings.append("verify=false，未执行原理图验收审计")
+
+    # ---- pcb_ca_place：候选布局几何证据 ----
+    if tool_name == "pcb_ca_place" and status == "success" and "violations" in result:
+        applied = bool(args.get("apply"))
+        violations = result.get("violations") or []
+        blocked = result.get("apply_blocked")
+        rem_s = result.get("remaining_shorts")
+        rem_o = result.get("remaining_overlaps")
+        if applied and ("applied" in result or blocked):
+            ok_geo = not blocked and rem_s == 0 and rem_o == 0
+            evidence.append({"kind": "geometry", "source": "pcb_ca_place", "ok": ok_geo,
+                             "summary": (f"已应用，剩余短路 {rem_s} / 重叠 {rem_o}"
+                                         if ok_geo else
+                                         f"未应用或存在几何冲突：violations={len(violations)}, "
+                                         f"剩余短路 {rem_s}, 重叠 {rem_o}"),
+                             "data": {"violations": violations[:10],
+                                      "remaining_shorts": rem_s,
+                                      "remaining_overlaps": rem_o,
+                                      "apply_blocked": bool(blocked)}, "ts": ts})
+            if not ok_geo:
+                status = "partial"
+                code = "VERIFY_FAILED"
+                error_msg = ("候选布局违规，未应用：" +
+                             (str((blocked or {}).get("reason") or "")
+                              if isinstance(blocked, dict) else "")
+                             or "布局后仍有短路/重叠")
+                next_actions = ["查看 violations 调整 fixed / groups / relations 后重跑 pcb_ca_place"]
+        else:
+            feasible = result.get("candidate_feasible")
+            evidence.append({"kind": "preview", "source": "pcb_ca_place",
+                             "ok": bool(feasible) if feasible is not None else not violations,
+                             "summary": (f"预览候选布局：violations={len(violations)}, "
+                                         f"剩余短路 {rem_s}, 重叠 {rem_o}"),
+                             "data": {"violations": violations[:10],
+                                      "candidate_feasible": feasible,
+                                      "remaining_shorts": rem_s,
+                                      "remaining_overlaps": rem_o}, "ts": ts})
+
+    # ---- 审计 / DRC 证据 ----
+    def _pick(res: dict, key: str):
+        if key in res:
+            return res[key]
+        val = res.get("value")
+        if isinstance(val, dict) and key in val:
+            return val[key]
+        return None
+
+    if tool_name == "pcb_check_drc" and status == "success":
+        passed = _pick(result, "passed")
+        count = _pick(result, "count")
+        evidence.append({"kind": "drc", "source": "pcb_check_drc",
+                         "ok": bool(passed) if passed is not None else False,
+                         "summary": f"passed={passed}; count={count}",
+                         "data": {"passed": passed, "count": count,
+                                  "items": (_pick(result, "items") or [])[:10]}, "ts": ts})
+    if tool_name == "pcb_audit" and status == "success":
+        rules = [r for r in (result.get("rules") or []) if isinstance(r, dict)]
+        if rules:
+            failed_rules = [str(r.get("rule")) for r in rules if not r.get("ok")]
+            evidence.append({"kind": "audit", "source": "pcb_audit",
+                             "ok": not failed_rules,
+                             "summary": (f"审计通过 {result.get('passed')}/{result.get('total')}"
+                                         if not failed_rules else
+                                         f"审计未通过 {len(failed_rules)} 项：" + ", ".join(failed_rules[:8])),
+                             "data": {"passed": result.get("passed"),
+                                      "total": result.get("total"),
+                                      "failed": failed_rules[:20]}, "ts": ts})
+    if tool_name == "sch_audit":
+        problems = _pick(result, "problems") or []
+        editor_overlaps = (_pick(result, "editor_overlaps") or {}).get("overlaps") or []
+        evidence.append({"kind": "audit", "source": "sch_audit",
+                         "ok": not problems and not editor_overlaps,
+                         "summary": f"问题 {len(problems)} 项；编辑器重叠 {len(editor_overlaps)} 项",
+                         "data": {"problems": problems[:10],
+                                  "editor_overlaps": editor_overlaps[:10]}, "ts": ts})
+        if status == "failed" and not error_msg:
+            code = "VERIFY_FAILED"
+            error_msg = f"原理图审计未通过：{len(problems)} 项问题 / 编辑器重叠 {len(editor_overlaps)} 项"
+            next_actions = ["按 problems 修正原理图后重跑 sch_audit"]
+    if tool_name in ("sch_drc", "sch_verify_netlist") and status == "success":
+        if _pick(result, "passed") is not None or _pick(result, "count") is not None:
+            passed = _pick(result, "passed")
+            count = _pick(result, "count")
+            evidence.append({"kind": "drc" if tool_name == "sch_drc" else "audit",
+                             "source": tool_name,
+                             "ok": bool(passed) if passed is not None else False,
+                             "summary": f"passed={passed}; count={count}",
+                             "data": {"passed": passed, "count": count}, "ts": ts})
+
+    # ---- 工具自身没给 error_code 时按错误文本归类 ----
+    if status != "success":
+        if not code:
+            code = _infer_error_code(error_msg)
+        if not error_msg:
+            error_msg = f"{tool_name} 执行失败（{code}）"
+        result["ok"] = False
+        result["error"] = error_msg
+        result["error_code"] = code
+        if not next_actions:
+            info = error_info(code) if error_info is not None else {"retryable": False}
+            if info.get("retryable"):
+                next_actions.append("外部服务暂不可用/未就绪，稍后重试或先调 eda_status 检查连接")
+            elif code in ("VERIFY_FAILED", "PARTIAL"):
+                next_actions.append("查看 _meta.evidence 未通过项，修正后重跑验证")
+            elif code == "INVALID_ARG":
+                next_actions.append("核对工具参数说明后重试")
+    else:
+        result.pop("error_code", None)
+
+    # ---- undo：从 backup / 已有 undo 字段提取 ----
+    undo = None
+    if isinstance(result.get("undo"), dict):
+        undo = dict(result["undo"])
+    backup = result.get("backup")
+    if undo is None and isinstance(backup, dict) and backup.get("id"):
+        undo = {"available": True, "kind": "snapshot", "token": backup.get("id"),
+                "role": backup.get("role"), "restore_tool": "pcb_rollback",
+                "note": f"{tool_name} 前自动留底；tool_undo(token=...) 或 "
+                        f"pcb_rollback(to=token 或 'last') 恢复"}
+
+    # ---- artifacts：图像类输出 ----
+    for key in ("image_paths",):
+        vals = result.get(key)
+        if isinstance(vals, list):
+            for path_str in vals[:10]:
+                if isinstance(path_str, str) and path_str.strip():
+                    artifacts.append({"kind": "file", "path": path_str.strip()})
+    if tool_name == "eda_render_view" and isinstance(result.get("value"), dict):
+        p = result["value"].get("path") or result["value"].get("file")
+        if p:
+            artifacts.append({"kind": "file", "path": str(p)})
+
+    # ---- summary ----
+    if status == "success":
+        if tool_name in _EXPORT_TOOLS and evidence:
+            summary = evidence[0].get("summary") or f"{tool_name} 完成"
+        elif tool_name == "sch_layout":
+            summary = (f"原理图布局完成：{result.get('components')} 个器件 / "
+                       f"{result.get('wires')} 根导线")
+        elif tool_name == "pcb_ca_place":
+            summary = f"候选布局计算完成（迭代 {result.get('iterations')} 轮）"
+        elif tool_name == "pcb_check_drc":
+            summary = f"DRC 完成：passed={result.get('passed')}, count={result.get('count')}"
+        elif tool_name == "pcb_audit":
+            summary = f"PCB 审计完成：passed={result.get('passed')}/{result.get('total')}"
+        else:
+            summary = f"{tool_name} 完成"
+    else:
+        summary = error_msg[:300]
+
+    meta_error = None
+    if status != "success" and error_info is not None:
+        try:
+            info = error_info(code)
+            meta_error = {"category": info["category"], "retryable": info["retryable"],
+                          "reason": str(error_msg)[:500]}
+        except Exception:  # noqa: BLE001
+            meta_error = None
+
+    dedup_warn = list(dict.fromkeys(warnings))
+    if make_meta is not None:
+        result["_meta"] = make_meta(
+            status=status, summary=summary, evidence=evidence, undo=undo,
+            artifacts=artifacts, warnings=dedup_warn, next_actions=next_actions,
+            error=meta_error, spec_version=2)
+    else:
+        result["_meta"] = {"spec_version": 2, "status": status, "summary": summary,
+                           "error": meta_error, "evidence": evidence, "undo": undo,
+                           "artifacts": artifacts, "warnings": dedup_warn,
+                           "next_actions": next_actions}
+    return result
+
+
+def execute(tool_name: str, args: dict, ctx) -> dict:
+    """插件出口：包一层 v2 统一封套 + 资源锁；pcb_route 自己已经产出 v2 封套。"""
+    args = args if isinstance(args, dict) else {}
+    meta_spec = _plugin_tool_meta(tool_name)
+    started = time.monotonic()
+    held: list = []
+    tok_ctx = _CTX.set(ctx)
+    tok_tool = _TOOL.set(tool_name)
+    tok_held = _HELD_LOCKS.set(held)
+    try:
+        _acquire_pre_lock(ctx, tool_name, args, meta_spec, held)
+        result = _execute_inner(tool_name, args, ctx)
+        if not isinstance(result, dict):
+            result = _fail(f"{tool_name} 返回了非 dict 结果: {type(result).__name__}")
+        return _finalize_result(tool_name, args, result, ctx, meta_spec, started)
+    finally:
+        for cm in reversed(held):
+            try:
+                cm.__exit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+        _HELD_LOCKS.reset(tok_held)
+        _TOOL.reset(tok_tool)
+        _CTX.reset(tok_ctx)

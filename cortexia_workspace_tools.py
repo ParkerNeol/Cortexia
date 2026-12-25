@@ -20,7 +20,9 @@ cortexia_permissions.ToolPermission 审批。
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -33,6 +35,7 @@ from typing import Callable
 
 from cortexia_permissions import PermissionDenied, ToolPermission
 from cortexia_workspace import MAX_READ_BYTES, Workspace, WorkspaceViolation
+import cortexia_tool_runtime as tool_runtime
 
 MAX_OUTPUT_CHARS = 8_000
 MAX_ERROR_CHARS = 4_000
@@ -1168,6 +1171,23 @@ def _as_int(value: object, default: int | None = None) -> int | None:
         return default
 
 
+class _CtxLock:
+    """ctx.lock(...) 的上下文管理器：释放 token；run.resources 保留本次用过的资源键。"""
+
+    def __init__(self, ctx, token, run, resource):
+        self._ctx = ctx
+        self.token = token
+        self._run = run
+        self._resource = resource
+
+    def __enter__(self):
+        return self.token
+
+    def __exit__(self, exc_type, exc, tb):
+        self.token.release()
+        return False
+
+
 class WorkspaceToolContext:
     def __init__(
         self,
@@ -1177,6 +1197,12 @@ class WorkspaceToolContext:
         allowed_tools: tuple[str, ...] | None = None,
         session_id: str = "",
         task_id: str = "",
+        *,
+        on_progress: Callable[[dict], None] | None = None,
+        registry=None,
+        ledger=None,
+        locks=None,
+        ledger_enabled: bool | None = None,
     ):
         self.vault_dir = Path(vault_dir)
         self.workspace = workspace or Workspace()
@@ -1189,35 +1215,310 @@ class WorkspaceToolContext:
         self.results: list[dict] = []
         self.errors: list[str] = []
         self.cwd: Path = self.workspace.root
+        # --- 工具运行时 v2（docs/tool-library-spec.md）---
+        self.on_progress = on_progress
+        self._registry = registry
+        self._ledger = ledger
+        self._locks = locks
+        self._ledger_enabled = ledger_enabled
+        self._run: tool_runtime.ActiveRun | None = None
+        self.logs: list[str] = []
+        # execute_one 内复用一次插件清单扫描（_spec_for → _execute_plugin_tool）
+        self._prefetched_entry = None
+
+    # ---- 运行时单例（惰性取，测试可覆写 reset_runtime）----
+
+    @property
+    def registry(self):
+        return self._registry if self._registry is not None else tool_runtime.get_registry()
+
+    @property
+    def locks(self):
+        return self._locks if self._locks is not None else tool_runtime.get_locks()
+
+    @property
+    def ledger(self):
+        if self._ledger is not None:
+            return self._ledger
+        if self._ledger_enabled is False:
+            return None
+        if self._ledger_enabled is True or self.session_id:
+            return tool_runtime.get_ledger()
+        return None
+
+    # ---- ctx v2 属性 / 方法 ----
+
+    @property
+    def run_id(self) -> str:
+        return self._run.run_id if self._run is not None else ""
+
+    @property
+    def deadline_at(self) -> float | None:
+        """本次调用的截止时间（UNIX epoch 秒）；没有活动 run 返回 None。"""
+        run = self._run
+        if run is None or not run.deadline_mono:
+            return None
+        return time.time() + run.remaining_ms() / 1000.0
+
+    @property
+    def timeout_ms(self) -> int:
+        return int(self._run.timeout_ms) if self._run is not None else 0
+
+    def remaining_ms(self) -> int | None:
+        """剩余毫秒；没有活动 run 返回 None。"""
+        if self._run is None:
+            return None
+        return self._run.remaining_ms()
+
+    def check_abort(self) -> None:
+        """预算耗尽 / run 取消 / deadline / 任务或全局 Esc 任一成立就抛对应异常。"""
+        run = self._run
+        if run is None:
+            import cortexia_abort
+            ctx_base = cortexia_abort.Aborted
+            try:
+                cortexia_abort.check(self.task_id or None)
+            except ctx_base as exc:
+                raise tool_runtime.ToolAborted(str(exc)) from exc
+            return
+        if run.budget_exceeded:
+            name = run.budget_exceeded
+            raise tool_runtime.ToolBudgetExceeded(
+                name, used=run.budgets.used.get(name), limit=run.budgets.limit(name))
+        if run.cancel_event.is_set():
+            if run.cancel_kind == "timeout":
+                raise tool_runtime.ToolTimeout(
+                    f"{run.tool} 超过超时上限 {run.timeout_ms}ms（run {run.run_id}）")
+            raise tool_runtime.ToolAborted(
+                f"操作已取消（{run.cancel_source or '任务取消'}）")
+        if run.expired():
+            run.mark_cancel("timeout", "deadline")
+            raise tool_runtime.ToolTimeout(
+                f"{run.tool} 超过超时上限 {run.timeout_ms}ms（run {run.run_id}）")
+        import cortexia_abort
+        try:
+            cortexia_abort.check(self.task_id or None)
+        except cortexia_abort.Aborted as exc:
+            raise tool_runtime.ToolAborted(str(exc)) from exc
+
+    def progress(self, phase: str, message: str = "", current=None,
+                 total=None, **detail) -> bool:
+        """节流后的进度上报：phase 变化立即发，其余 500ms 一次；无事件出口时 no-op。"""
+        run = self._run
+        if run is None:
+            return False
+        force = bool(detail.pop("force", False))
+        now = time.monotonic()
+        phase = str(phase or run.phase or "")
+        try:
+            cur = int(current) if current is not None else run.current
+        except (TypeError, ValueError):
+            cur = run.current
+        try:
+            tot = int(total) if total is not None else run.total
+        except (TypeError, ValueError):
+            tot = run.total
+        phase_changed = phase != run.phase
+        first = run.progress_events == 0
+        if not (phase_changed or first or force):
+            if (now - run.last_progress_mono) * 1000.0 < tool_runtime.PROGRESS_THROTTLE_MS:
+                # 被节流也更新状态，/activity 读到的仍是最新值
+                if message:
+                    run.message = str(message)[:300]
+                run.current = cur
+                run.total = tot
+                return False
+        run.phase = phase
+        if message:
+            run.message = str(message)[:300]
+        run.current = cur
+        run.total = tot
+        run.last_progress_mono = now
+        run.progress_events += 1
+        pct = round(cur / tot, 3) if (cur is not None and tot) else None
+        event = {
+            "type": "tool_progress",
+            "run_id": run.run_id,
+            "tool": run.tool,
+            "task_id": run.task_id or self.task_id,
+            "session_id": run.session_id or self.session_id,
+            "phase": run.phase,
+            "message": run.message,
+            "current": run.current,
+            "total": run.total,
+            "pct": pct,
+            "detail": detail,
+            "ts": tool_runtime.iso_now(),
+        }
+        cb = self.on_progress
+        if cb is not None:
+            try:
+                cb(event)
+            except Exception:
+                pass
+        return True
+
+    def budget(self, name: str, limit: int | None = None):
+        """预算计数器：.tick(n=1) 累计，超限抛 ToolBudgetExceeded。"""
+        run = self._run
+        if run is None:
+            return tool_runtime.BudgetCounter(tool_runtime.Budgets(), name, limit=limit)
+        if limit is None and run.budgets.limit(name) is None:
+            cfg = tool_runtime.runtime_config(self.vault_dir).get("budgets")
+            if isinstance(cfg, dict) and name in cfg:
+                try:
+                    run.budgets.limits[name] = int(cfg[name])
+                except (TypeError, ValueError):
+                    pass
+        return tool_runtime.BudgetCounter(run.budgets, name, limit=limit, run=run)
+
+    def log(self, message: str) -> str:
+        """追加一行运行日志到 .cortexia/tool_logs/<run_id>.log，best-effort。"""
+        line = f"{tool_runtime.iso_now()} {str(message)[:2000]}"
+        self.logs.append(line)
+        run = self._run
+        if run is None:
+            return line
+        if not (self.session_id or self._ledger is not None or self._ledger_enabled):
+            return line
+        try:
+            path = Path(self.vault_dir) / ".cortexia" / "tool_logs" / f"{run.run_id}.log"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except Exception:
+            pass
+        return line
+
+    def lock(self, resource: str, mode: str = "exclusive", timeout_s: float = 5.0):
+        """资源锁上下文管理器；拿不到抛 ResourceBusy（框架映射 BUSY）。"""
+        run = self._run
+        token = self.locks.acquire(
+            resource, mode=mode, timeout_s=timeout_s,
+            run_id=run.run_id if run else "",
+            tool=run.tool if run else "",
+        )
+        if run is not None and str(resource) not in run.resources:
+            run.resources.append(str(resource))
+        return _CtxLock(self, token, run, str(resource))
+
+    def add_artifact(self, path_or_id, kind: str = "file", **extra) -> dict:
+        item = {"kind": kind, "path": str(path_or_id)}
+        item.update(extra)
+        if self._run is not None:
+            self._run.artifacts.append(item)
+        return item
+
+    def check_permission(self, action: str, resource: str, details: dict | None = None,
+                         risk: str = "normal"):
+        """包一层 permission.check：等待人工审批期间暂停 deadline。"""
+        run = self._run
+        if run is not None:
+            run.pause_deadline()
+        try:
+            return self.permission.check(action, resource, details or {}, risk)
+        finally:
+            if run is not None:
+                run.resume_deadline()
+
+    # ---- 生命周期 ----
+
+    def _spec_for(self, tool_name: str) -> dict:
+        self._prefetched_entry = None
+        if tool_name in WORKSPACE_TOOL_FUNCTIONS:
+            return tool_runtime.resolve_tool_spec(tool_name)
+        entry = None
+        try:
+            from cortexia_plugins import plugin_tools
+            entry = plugin_tools().get(tool_name)
+        except Exception:
+            entry = None
+        if entry is not None:
+            plugin, tool = entry
+            self._prefetched_entry = (tool_name, entry)
+            return tool_runtime.resolve_tool_spec(tool_name, tool, plugin.name)
+        return tool_runtime.effective_spec({}, tool=tool_name, risk="normal")
+
+    def _resolve_timeout(self, tool_name: str, spec: dict, tool_input: dict) -> int:
+        try:
+            timeout_ms = int(spec.get("timeout_ms") or 120_000)
+        except (TypeError, ValueError):
+            timeout_ms = 120_000
+        cfg = tool_runtime.runtime_config(self.vault_dir)
+        overrides = cfg.get("timeout_ms")
+        if isinstance(overrides, dict):
+            val = overrides.get(tool_name)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                timeout_ms = int(val)
+        if isinstance(tool_input, dict):
+            val = tool_input.get("timeout_ms")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                timeout_ms = min(timeout_ms, int(val))
+        if not spec.get("long_running"):
+            timeout_ms = min(timeout_ms, tool_runtime.MAX_SYNC_TIMEOUT_MS)
+        return max(1, timeout_ms)
 
     def execute_one(self, tool_name: str, tool_input: dict) -> dict:
-        if (
-            self.allowed_tools is not None
-            and tool_name not in self.allowed_tools
-        ):
-            result = {
-                "error": f"工具未对本次请求开放: {tool_name}",
-                "denied": True,
-            }
-        else:
-            func = WORKSPACE_TOOL_FUNCTIONS.get(tool_name)
-            if func is None:
-                result = self._execute_plugin_tool(tool_name, tool_input)
-            else:
-                try:
-                    import cortexia_abort
-                    cortexia_abort.check(self.task_id)
-                    result = func(tool_input, self)
-                except PermissionDenied as exc:
-                    result = {"error": str(exc), "denied": True}
-                except WorkspaceViolation as exc:
-                    result = {"error": str(exc), "denied": True, "error_code": "PATH_ESCAPE"}
-                except Exception as exc:
-                    import cortexia_abort
-                    if isinstance(exc, cortexia_abort.Aborted):
-                        result = {"error": str(exc), "aborted": True}
+        started = time.monotonic()
+        spec = self._spec_for(tool_name)
+        run = tool_runtime.ActiveRun(
+            run_id=tool_runtime.new_run_id(),
+            tool=tool_name,
+            session_id=self.session_id,
+            task_id=self.task_id,
+            risk=str(spec.get("risk") or "normal"),
+            effect=str(spec.get("effect") or "write"),
+            timeout_ms=self._resolve_timeout(tool_name, spec, tool_input),
+            budgets=tool_runtime.Budgets(spec.get("limits")),
+        )
+        run.deadline_mono = time.monotonic() + run.timeout_ms / 1000.0
+        prev_run = self._run
+        self._run = run
+        self.registry.start(run)
+        try:
+            while True:
+                raw = self._invoke_tool(tool_name, tool_input)
+                duration_ms = int((time.monotonic() - started) * 1000)
+                budget = (run.budgets.snapshot()
+                          if (run.budgets.used or run.budgets.limits) else None)
+                result = tool_runtime.normalize_result(
+                    raw, tool=tool_name, risk=run.risk, spec=spec,
+                    run_id=run.run_id, duration_ms=duration_ms,
+                    ctx_artifacts=run.artifacts, budget=budget)
+                meta = result.get(tool_runtime.META_KEY) or {}
+                status = meta.get("status")
+                timed_out = run.cancel_kind == "timeout" or run.expired()
+                if timed_out and status in ("success", "partial"):
+                    result = self._mark_control(result, run, "timeout", "TIMEOUT",
+                                                f"{tool_name} 超过超时上限 "
+                                                f"{run.timeout_ms}ms（run {run.run_id}）")
+                elif (status == "success" and run.cancel_event.is_set()
+                      and run.cancel_kind == "abort"
+                      and spec.get("v2_declared") and spec.get("cancelable", True)):
+                    result = self._mark_control(result, run, "aborted", "ABORTED",
+                                                f"操作已取消（{run.cancel_source or '任务取消'}）")
+                if not self._should_auto_retry(result, run, spec):
+                    break
+                self.progress(
+                    "retry",
+                    f"{tool_name} 遇到 {result.get('error_code')}，准备自动重试一次",
+                    run.retries + 1, 1, error_code=result.get("error_code"))
+                wait_exc = self._wait_retry_delay(run, tool_runtime.AUTO_RETRY_DELAY_MS / 1000.0)
+                if wait_exc is not None:
+                    if isinstance(wait_exc, tool_runtime.ToolTimeout):
+                        result = self._mark_control(result, run, "timeout", "TIMEOUT",
+                                                    str(wait_exc))
+                    elif isinstance(wait_exc, tool_runtime.ToolBudgetExceeded):
+                        result = self._mark_control(result, run, "budget_exceeded",
+                                                    "BUDGET_EXCEEDED", str(wait_exc))
                     else:
-                        result = {"error": f"{tool_name} 执行失败: {exc}"}
+                        result = self._mark_control(result, run, "aborted", "ABORTED",
+                                                    str(wait_exc))
+                    break
+                run.retries += 1
+        finally:
+            self._run = prev_run
+            self.registry.finish(run.run_id)
 
         try:
             import cortexia_experience
@@ -1226,18 +1527,157 @@ class WorkspaceToolContext:
         except Exception:
             pass
 
+        duration_ms = int((time.monotonic() - started) * 1000)
+        self._write_ledger(run, tool_name, tool_input, spec, result, duration_ms)
         self.results.append({"tool": tool_name, "input": tool_input, "result": result})
-        if "error" in result:
-            self.errors.append(f"{tool_name}: {result['error'][:300]}")
+        if result.get("error") or result.get("ok") is False:
+            if result.get("error"):
+                self.errors.append(f"{tool_name}: {str(result['error'])[:300]}")
         return result
+
+    def _should_auto_retry(self, result: dict, run, spec: dict) -> bool:
+        """幂等工具遇到可重试的并发/外部错误时最多自动重试 1 次（1 秒后，deadline 内）。"""
+        if run.retries >= 1 or not spec.get("idempotent"):
+            return False
+        if result.get("aborted") or run.cancel_event.is_set() or run.expired():
+            return False
+        code = str(result.get("error_code") or "")
+        if code not in tool_runtime.AUTO_RETRY_ERROR_CODES:
+            return False
+        meta = result.get(tool_runtime.META_KEY) or {}
+        if meta.get("status") not in ("failed", "timeout"):
+            return False
+        rem = run.remaining_ms()
+        return rem is None or rem > tool_runtime.AUTO_RETRY_DELAY_MS + 100
+
+    def _wait_retry_delay(self, run, delay_s: float):
+        """重试前等待，期间可被取消 / 超时打断；返回打断的异常或 None。"""
+        end = time.monotonic() + max(0.0, delay_s)
+        while True:
+            try:
+                self.check_abort()
+            except (tool_runtime.ToolAborted, tool_runtime.ToolTimeout,
+                    tool_runtime.ToolBudgetExceeded) as exc:
+                return exc
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            time.sleep(min(0.05, left))
+
+    def _mark_control(self, result: dict, run, status: str, code: str,
+                      message: str) -> dict:
+        out = dict(result)
+        out["ok"] = False
+        out["error"] = message
+        out["error_code"] = code
+        if status == "aborted":
+            out["aborted"] = True
+        meta = dict(out.get(tool_runtime.META_KEY) or {})
+        meta["status"] = status
+        meta["summary"] = message[:200]
+        meta["error"] = {**tool_runtime.error_info(code), "reason": message}
+        meta["spec_version"] = max(tool_runtime.SPEC_VERSION,
+                                   int(meta.get("spec_version") or 1))
+        out[tool_runtime.META_KEY] = meta
+        return out
+
+    def _invoke_tool(self, tool_name: str, tool_input: dict) -> dict:
+        if (
+            self.allowed_tools is not None
+            and tool_name not in self.allowed_tools
+        ):
+            return {
+                "error": f"工具未对本次请求开放: {tool_name}",
+                "denied": True,
+                "error_code": "DENIED",
+            }
+        func = WORKSPACE_TOOL_FUNCTIONS.get(tool_name)
+        if func is None:
+            return self._execute_plugin_tool(tool_name, tool_input)
+        try:
+            self.check_abort()
+            return func(tool_input, self)
+        except tool_runtime.ToolAborted as exc:
+            return {"error": str(exc), "aborted": True, "error_code": "ABORTED"}
+        except tool_runtime.ToolTimeout as exc:
+            return {"error": str(exc), "error_code": "TIMEOUT"}
+        except tool_runtime.ToolBudgetExceeded as exc:
+            return {"error": str(exc), "error_code": "BUDGET_EXCEEDED"}
+        except tool_runtime.ResourceBusy as exc:
+            return {
+                "error": str(exc),
+                "error_code": "BUSY",
+                "resource": exc.resource,
+                "holder_run_id": exc.holder_run_id,
+                "holder_tool": exc.holder_tool,
+            }
+        except PermissionDenied as exc:
+            return {"error": str(exc), "denied": True, "error_code": "DENIED"}
+        except WorkspaceViolation as exc:
+            return {"error": str(exc), "denied": True, "error_code": "PATH_ESCAPE"}
+        except Exception as exc:
+            import cortexia_abort
+            if isinstance(exc, cortexia_abort.Aborted):
+                return {"error": str(exc), "aborted": True, "error_code": "ABORTED"}
+            if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                return {"error": f"{tool_name} 超时: {exc}", "error_code": "TIMEOUT"}
+            return {"error": f"{tool_name} 执行失败: {exc}", "error_code": "INTERNAL"}
+
+    def _write_ledger(self, run, tool_name: str, tool_input: dict, spec: dict,
+                      result: dict, duration_ms: int) -> None:
+        ledger = self.ledger
+        if ledger is None:
+            return
+        try:
+            meta = result.get(tool_runtime.META_KEY) or {}
+            undo = meta.get("undo") if isinstance(meta.get("undo"), dict) else None
+            evidence = meta.get("evidence")
+            if isinstance(evidence, list) and evidence:
+                evidence_ok = all(
+                    bool(e.get("ok")) for e in evidence if isinstance(e, dict))
+            else:
+                evidence_ok = None
+            entry = {
+                "ts": tool_runtime.iso_now(),
+                "run_id": run.run_id,
+                "session": self.session_id,
+                "task_id": self.task_id,
+                "tool": tool_name,
+                "plugin": spec.get("plugin") or "",
+                "risk": spec.get("risk") or run.risk,
+                "effect": spec.get("effect") or run.effect,
+                "args_digest": tool_runtime.args_digest(tool_input),
+                "args_keys": tool_runtime.args_keys(tool_input),
+                "args": tool_runtime.redact_args_preview(tool_input),
+                "status": meta.get("status") or "",
+                "error_code": str(result.get("error_code") or ""),
+                "duration_ms": duration_ms,
+                "progress_events": run.progress_events,
+                "retries": int(getattr(run, "retries", 0) or 0),
+                "evidence_ok": evidence_ok,
+                "undo_token": str((undo or {}).get("token") or ""),
+                "restore_tool": str((undo or {}).get("restore_tool") or ""),
+                "undo_kind": str((undo or {}).get("kind") or ""),
+                "resource": run.resources[0] if run.resources else "",
+                "aborted": bool(result.get("aborted")),
+                "timeout_ms": run.timeout_ms,
+            }
+            ledger.append(entry)
+        except Exception:
+            pass
 
     def _execute_plugin_tool(self, tool_name: str, tool_input: dict) -> dict:
         """插件工具分发。权限由框架层按 manifest 声明的 risk 统一执行。"""
         from cortexia_plugins import execute_plugin_tool, plugin_tools
 
-        entry = plugin_tools().get(tool_name)
+        prefetched = self._prefetched_entry
+        self._prefetched_entry = None
+        if prefetched is not None and prefetched[0] == tool_name:
+            entry = prefetched[1]
+        else:
+            entry = plugin_tools().get(tool_name)
         if entry is None:
-            return {"error": f"未知工具: {tool_name}"}
+            return {"error": f"未知工具: {tool_name}", "error_code": "NOT_FOUND"}
         plugin, tool = entry
 
         details = {
@@ -1260,20 +1700,20 @@ class WorkspaceToolContext:
             details["command"] = json.dumps(tool_input, ensure_ascii=False)[:500]
 
         try:
-            self.permission.check(tool_name, plugin.name, details, tool.risk)
+            self.check_permission(tool_name, plugin.name, details, tool.risk)
         except PermissionDenied as exc:
-            return {"error": str(exc), "denied": True}
+            return {"error": str(exc), "denied": True, "error_code": "DENIED"}
         except Exception as exc:
             import cortexia_abort
             if isinstance(exc, cortexia_abort.Aborted):
-                return {"error": str(exc), "aborted": True}
+                return {"error": str(exc), "aborted": True, "error_code": "ABORTED"}
             raise
 
         import cortexia_abort
         try:
-            cortexia_abort.check(self.task_id or None)
+            self.check_abort()
         except cortexia_abort.Aborted as exc:
-            return {"error": str(exc), "aborted": True}
+            return {"error": str(exc), "aborted": True, "error_code": "ABORTED"}
 
         return execute_plugin_tool(tool_name, tool_input, self)
 
@@ -1364,7 +1804,7 @@ def tool_read_file(args: dict, ctx: WorkspaceToolContext) -> dict:
             "ok": False,
         }
 
-    ctx.permission.check(
+    ctx.check_permission(
         "read_file",
         relative,
         {"path": relative, "size": size},
@@ -1536,7 +1976,7 @@ def tool_grep_search(args: dict, ctx: WorkspaceToolContext) -> dict:
     if not isinstance(glob_filter, str) or not glob_filter.strip():
         glob_filter = None
 
-    ctx.permission.check(
+    ctx.check_permission(
         "grep_search",
         start_relative,
         {"pattern": pattern, "path": start_relative, "glob": glob_filter, "literal": literal},
@@ -1818,7 +2258,7 @@ def tool_list_dir(args: dict, ctx: WorkspaceToolContext) -> dict:
     max_entries = _as_int(args.get("max_entries"), 500) or 500
     max_entries = max(1, min(max_entries, 5000))
 
-    ctx.permission.check(
+    ctx.check_permission(
         "list_dir", start_relative, {"path": start_relative, "recursive": recursive}
     )
 
@@ -1893,7 +2333,7 @@ def tool_glob_files(args: dict, ctx: WorkspaceToolContext) -> dict:
     max_results = max(1, min(max_results, 5000))
     include_dirs = args.get("include_dirs") is True
 
-    ctx.permission.check(
+    ctx.check_permission(
         "glob_files", start_relative, {"pattern": pattern, "path": start_relative}
     )
 
@@ -2020,7 +2460,7 @@ def _legacy_patch(args: dict, ctx: WorkspaceToolContext) -> dict:
             f"写入内容过大（{len(encoded)} 字节），上限 {MAX_WRITE_BYTES} 字节。",
         )
 
-    ctx.permission.check(
+    ctx.check_permission(
         "apply_patch",
         relative,
         {
@@ -2065,10 +2505,30 @@ def _legacy_patch(args: dict, ctx: WorkspaceToolContext) -> dict:
         changes["regions_truncated"] = True
 
     try:
-        target.write_bytes(encoded)
+        with ctx.lock("workspace:write", mode="exclusive", timeout_s=_lock_timeout(ctx)):
+            target.write_bytes(encoded)
     except OSError as exc:
         return _list_error("INTERNAL", f"写入失败: {exc}")
 
+    evidence = _readback_evidence(
+        target, relative, encoded, op="update", replacements=len(regions),
+        changes={k: changes[k] for k in ("line_start", "line_end", "lines_added",
+                                         "lines_removed", "lines_changed")})
+    if not evidence["ok"]:
+        result = {
+            "ok": False,
+            "error": "补丁写入后回读校验失败",
+            "error_code": "VERIFY_FAILED",
+            "path": relative,
+            "replacements": len(regions),
+            "bytes": len(encoded),
+            "changes": changes,
+        }
+        result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status="partial", summary=f"更新 {relative} 后回读内容不一致",
+            evidence=[evidence],
+            error=_meta_error("VERIFY_FAILED", result["error"]))
+        return result
     result = {
         "ok": True,
         "path": relative,
@@ -2078,6 +2538,9 @@ def _legacy_patch(args: dict, ctx: WorkspaceToolContext) -> dict:
     }
     if regions_truncated:
         result["warnings"] = ["改动区域超过 100 处，regions 只保留前 100 条"]
+    result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+        status="success", summary=f"已更新 {relative}（{len(regions)} 处）",
+        evidence=[evidence], warnings=result.get("warnings"))
     return result
 
 
@@ -2226,7 +2689,7 @@ def tool_apply_patch(args: dict, ctx: WorkspaceToolContext) -> dict:
             resources.append(ctx.workspace.relative(change["move_target"]))
     resources = list(dict.fromkeys(resources))
 
-    ctx.permission.check(
+    ctx.check_permission(
         "apply_patch",
         ", ".join(resources),
         {
@@ -2238,35 +2701,103 @@ def tool_apply_patch(args: dict, ctx: WorkspaceToolContext) -> dict:
 
     # 第二阶段：顺序落盘
     completed: list[str] = []
+    try:
+        lock_cm = ctx.lock("workspace:write", mode="exclusive", timeout_s=_lock_timeout(ctx))
+    except Exception:
+        raise
+    with lock_cm:
+        for change in prepared:
+            hunk = change["hunk"]
+            target: Path = change["target"]
+            try:
+                if hunk.type == "delete":
+                    target.unlink()
+                else:
+                    move_target = change["move_target"]
+                    write_target = move_target or target
+                    write_target.parent.mkdir(parents=True, exist_ok=True)
+                    write_target.write_bytes(change["content"].encode("utf-8"))
+                    if move_target is not None:
+                        target.unlink()
+            except OSError as exc:
+                done = f"。已完成: {', '.join(completed)}" if completed else ""
+                return _list_error("INTERNAL", f"应用补丁失败: {exc}{done}")
+            completed.append(ctx.workspace.relative(change["move_target"] or target))
+
+    # 同一文件可能被多个 hunk 连续修改：按最终落盘状态校验（同一路径只留最后一次期望）
+    final_expected: dict[str, bytes | None] = {}
+    final_op: dict[str, str] = {}
     for change in prepared:
         hunk = change["hunk"]
         target: Path = change["target"]
-        try:
-            if hunk.type == "delete":
-                target.unlink()
-            else:
-                move_target = change["move_target"]
-                write_target = move_target or target
-                write_target.parent.mkdir(parents=True, exist_ok=True)
-                write_target.write_bytes(change["content"].encode("utf-8"))
-                if move_target is not None:
-                    target.unlink()
-        except OSError as exc:
-            done = f"。已完成: {', '.join(completed)}" if completed else ""
-            return _list_error("INTERNAL", f"应用补丁失败: {exc}{done}")
-        completed.append(ctx.workspace.relative(change["move_target"] or target))
+        if hunk.type == "delete":
+            rel = change["relative"]
+            final_expected[rel] = None
+            final_op[rel] = "delete"
+            continue
+        if change["move_target"] is not None:
+            final_expected[change["relative"]] = None
+            final_op[change["relative"]] = "move_from"
+        write_target = change["move_target"] or target
+        rel = ctx.workspace.relative(write_target)
+        final_expected[rel] = change["content"].encode("utf-8")
+        final_op[rel] = "move_to" if change["move_target"] is not None else hunk.type
+
+    file_changes: dict[str, dict] = {}
+    for f in files:
+        item = file_changes.setdefault(f["file"], {"additions": 0, "deletions": 0,
+                                                   "ops": [], "status": f["status"]})
+        item["additions"] += f.get("additions", 0)
+        item["deletions"] += f.get("deletions", 0)
+        item["status"] = f["status"]
+    evidence: list[dict] = []
+    for rel, expected in final_expected.items():
+        op = final_op.get(rel, "update")
+        if expected is None:
+            target = ctx.workspace.root / rel
+            info = {"kind": "readback", "ok": not target.exists(), "path": rel,
+                    "op": op, "bytes": 0, "lines": 0, "sha256": ""}
+            if target.exists():
+                info["error"] = "期望文件已删除/移走但仍存在"
+            if rel in file_changes:
+                info["changes"] = file_changes[rel]
+            evidence.append(info)
+            continue
+        target = ctx.workspace.root / rel
+        item = _readback_evidence(target, rel, expected, op=op,
+                                  changes=file_changes.get(rel))
+        evidence.append(item)
 
     summary = "Success. Updated the following files:\n" + "\n".join(
         f"{'A' if f['status'] == 'added' else 'D' if f['status'] == 'deleted' else 'M'} {f['file']}"
         for f in files
     )
-    return {
+    failed = [e for e in evidence if not e.get("ok")]
+    if failed:
+        out = {
+            "ok": False,
+            "error": "补丁写入后回读校验失败: " + ", ".join(e["path"] for e in failed),
+            "error_code": "VERIFY_FAILED",
+            "summary": summary,
+            "files": files,
+            "additions": sum(f["additions"] for f in files),
+            "deletions": sum(f["deletions"] for f in files),
+        }
+        out[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status="partial", summary=f"补丁已应用但 {len(failed)} 个文件回读不一致",
+            evidence=evidence, error=_meta_error("VERIFY_FAILED", out["error"]))
+        return out
+    out = {
         "ok": True,
         "summary": summary,
         "files": files,
         "additions": sum(f["additions"] for f in files),
         "deletions": sum(f["deletions"] for f in files),
     }
+    out[tool_runtime.META_KEY] = tool_runtime.make_meta(
+        status="success", summary=summary.split("\n", 1)[0],
+        evidence=evidence)
+    return out
 
 
 def _read_patch_text(target: Path, relative: str) -> str | None:
@@ -2320,6 +2851,41 @@ def _ignored(relative: str, is_dir: bool, rules: list[tuple[str, bool]]) -> bool
     return ignored
 
 
+def _lock_timeout(ctx: "WorkspaceToolContext", default: float = 5.0) -> float:
+    """资源锁等待时间：不超过本次 run 剩余时间（没有活动 run 时用默认值）。"""
+    try:
+        rem = ctx.remaining_ms()
+    except Exception:
+        rem = None
+    if rem is None:
+        return float(default)
+    return max(0.05, min(float(default), rem / 1000.0))
+
+
+def _meta_error(code: str, message: str) -> dict:
+    info = tool_runtime.error_info(code)
+    return {"category": info["category"], "retryable": info["retryable"],
+            "reason": str(message or "")[:500]}
+
+
+def _readback_evidence(target: Path, relative: str, expected: bytes | None = None,
+                       *, op: str = "write", **extra) -> dict:
+    """写后回读证据：hash、字节数、行数；expected 给出时比对内容是否一致。"""
+    item = {"kind": "readback", "ok": False, "path": relative, "op": op,
+            "bytes": 0, "lines": 0, "sha256": ""}
+    item.update(extra)
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        item["error"] = str(exc)
+        return item
+    item["bytes"] = len(raw)
+    item["lines"] = len(raw.decode("utf-8", errors="replace").splitlines())
+    item["sha256"] = hashlib.sha256(raw).hexdigest()
+    item["ok"] = expected is None or raw == expected
+    return item
+
+
 def tool_write_file(args: dict, ctx: WorkspaceToolContext) -> dict:
     path = args.get("path")
     content = args.get("content")
@@ -2340,7 +2906,7 @@ def tool_write_file(args: dict, ctx: WorkspaceToolContext) -> dict:
             "error": f"文件已存在：{relative}。如需覆盖，请设置 overwrite=true"
         }
 
-    ctx.permission.check(
+    ctx.check_permission(
         "write_file",
         relative,
         {
@@ -2352,12 +2918,30 @@ def tool_write_file(args: dict, ctx: WorkspaceToolContext) -> dict:
     )
 
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        with ctx.lock("workspace:write", mode="exclusive", timeout_s=_lock_timeout(ctx)):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
     except Exception as exc:
         return {"error": f"写入失败: {exc}"}
 
-    return {"success": True, "path": relative, "bytes": len(encoded)}
+    expected_written = content.replace("\n", os.linesep).encode("utf-8")
+    evidence = _readback_evidence(
+        target, relative, expected_written, op="create" if not exists else "overwrite",
+        content_lines=len(content.splitlines()))
+    evidence["expected_bytes"] = len(encoded)
+    if not evidence["ok"]:
+        out = {"ok": False, "error": "写入后回读校验失败", "error_code": "VERIFY_FAILED",
+               "path": relative, "bytes": len(encoded)}
+        out[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status="partial", summary=f"写入 {relative} 后回读内容不一致",
+            evidence=[evidence],
+            error=_meta_error("VERIFY_FAILED", out["error"]))
+        return out
+    out = {"success": True, "path": relative, "bytes": len(encoded)}
+    out[tool_runtime.META_KEY] = tool_runtime.make_meta(
+        status="success", summary=f"已写入 {relative}（{len(encoded)} 字节）",
+        evidence=[evidence])
+    return out
 
 
 def _find_bash() -> str | None:
@@ -2391,18 +2975,33 @@ def _normalize_pwd(pwd_w: str) -> str | None:
     return normalized
 
 
-def _kill_tree(pid: int) -> None:
+def _kill_tree(pid: int) -> bool:
+    """终止进程树；返回是否成功发起并完成终止（Windows 看 taskkill 退出码）。"""
     if os.name == "nt" and Path(TASKKILL_EXE).is_file():
-        subprocess.run(
-            [TASKKILL_EXE, "/F", "/T", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    else:
         try:
-            os.kill(pid, 9)
+            proc = subprocess.run(
+                [TASKKILL_EXE, "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return proc.returncode == 0
         except OSError:
-            pass
+            return False
+    try:
+        os.kill(pid, 9)
+        return True
+    except OSError:
+        return False
+
+
+def _command_writes(command: str) -> bool:
+    """带写动作的命令返回 True（拿 workspace:write 锁）。保守策略：不能确定只读就算写。"""
+    text = (command or "").strip()
+    if _MUTATING_COMMAND_RE.search(text) or _REDIRECT_RE.search(text):
+        return True
+    return _READONLY_SAFE_COMMANDS.match(text) is None and re.match(
+        r"^\s*(pwd|cd|chdir|exit|true|false|which|whoami|date|uname|hostname)\b",
+        text, re.IGNORECASE) is None
 
 
 def tool_execute_command(args: dict, ctx: WorkspaceToolContext) -> dict:
@@ -2424,7 +3023,7 @@ def tool_execute_command(args: dict, ctx: WorkspaceToolContext) -> dict:
     if risk == "deny":
         raise PermissionDenied(f"危险命令已拦截：{reason}")
 
-    ctx.permission.check(
+    ctx.check_permission(
         "execute_command",
         command,
         {
@@ -2456,46 +3055,118 @@ def tool_execute_command(args: dict, ctx: WorkspaceToolContext) -> dict:
 
     script = (
         f'cd -- "{_to_posix(cwd)}" && {{ {command} ; }} ; __rc=$? ; '
-        f'printf "\\n{PWD_MARKER}%s\\n" "$(pwd -W)" ; exit $__rc'
+        f'printf "\n{PWD_MARKER}%s\n" "$(pwd -W)" ; exit $__rc'
     )
 
     creationflags = 0
     if os.name == "nt":
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
 
-    proc = subprocess.Popen(
-        [bash, "-c", script],
-        cwd=str(cwd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        shell=False,
-        creationflags=creationflags,
-    )
+    write_cmd = _command_writes(command)
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if os.name == "nt":
-            _kill_tree(proc.pid)
-        else:
-            proc.kill()
-        try:
-            stdout, stderr = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            stdout, stderr = "", ""
-        warnings.append(f"命令执行超过 {timeout} 秒，已终止进程树")
+        lock_cm = (ctx.lock("workspace:write", mode="exclusive", timeout_s=_lock_timeout(ctx))
+                   if write_cmd else contextlib.nullcontext())
+        lock_cm.__enter__()
+    except tool_runtime.ResourceBusy as exc:
         return {
-            "error": f"命令执行超过 {timeout} 秒，已终止",
-            "error_code": "TIMEOUT",
-            "ok": False,
-            "stdout": (stdout or "")[-MAX_OUTPUT_CHARS:],
-            "stderr": (stderr or "")[-MAX_ERROR_CHARS:],
-            "cwd": cwd_relative,
-            "warnings": warnings,
+            "error": str(exc), "ok": False, "error_code": "BUSY",
+            "resource": getattr(exc, "resource", "workspace:write"),
+            "holder_run_id": getattr(exc, "holder_run_id", ""),
+            "holder_tool": getattr(exc, "holder_tool", ""),
         }
+    try:
+        proc = subprocess.Popen(
+            [bash, "-c", script],
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            shell=False,
+            creationflags=creationflags,
+        )
+        started_cmd = time.monotonic()
+        timed_out = False
+        aborted_exc: Exception | None = None
+        stdout = stderr = ""
+        while True:
+            try:
+                stdout, stderr = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                elapsed = time.monotonic() - started_cmd
+                limit = float(timeout)
+                rem = ctx.remaining_ms()
+                if rem is not None:
+                    limit = min(limit, max(0.0, rem / 1000.0))
+                if elapsed >= limit:
+                    timed_out = True
+                    break
+                try:
+                    ctx.check_abort()
+                except Exception as exc:  # noqa: BLE001 - 控制异常统一按中止处理
+                    aborted_exc = exc
+                    break
+        duration_ms = int((time.monotonic() - started_cmd) * 1000)
+
+        if timed_out or aborted_exc is not None:
+            killed_tree = False
+            if os.name == "nt":
+                killed_tree = _kill_tree(proc.pid)
+            else:
+                proc.kill()
+                killed_tree = True
+            # 子进程树可能还有进程占着管道：只等主进程被回收，不阻塞等管道读完
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            stdout, stderr = "", ""
+            evidence = [{
+                "kind": "process", "ok": False, "exit_code": proc.returncode,
+                "duration_ms": duration_ms, "killed": True,
+                "killed_tree": killed_tree, "timeout_seconds": timeout,
+                "command": command[:500], "cwd": cwd_relative,
+            }]
+            if aborted_exc is not None:
+                warnings.append("命令被中止，已终止进程树")
+                msg = str(aborted_exc) or "操作已取消"
+                out = {
+                    "error": msg,
+                    "aborted": True,
+                    "error_code": "ABORTED",
+                    "ok": False,
+                    "stdout": stdout[-MAX_OUTPUT_CHARS:],
+                    "stderr": stderr[-MAX_ERROR_CHARS:],
+                    "cwd": cwd_relative,
+                    "warnings": warnings,
+                }
+                out[tool_runtime.META_KEY] = tool_runtime.make_meta(
+                    status="aborted", summary="命令已中止", evidence=evidence,
+                    warnings=warnings, error=_meta_error("ABORTED", msg))
+                return out
+            warnings.append(f"命令执行超过 {timeout} 秒，已终止进程树")
+            out = {
+                "error": f"命令执行超过 {timeout} 秒，已终止",
+                "error_code": "TIMEOUT",
+                "ok": False,
+                "stdout": stdout[-MAX_OUTPUT_CHARS:],
+                "stderr": stderr[-MAX_ERROR_CHARS:],
+                "cwd": cwd_relative,
+                "warnings": warnings,
+            }
+            out[tool_runtime.META_KEY] = tool_runtime.make_meta(
+                status="timeout", summary=f"命令超时（{timeout}s）已终止进程树",
+                evidence=evidence, warnings=warnings,
+                error=_meta_error("TIMEOUT", out["error"]))
+            return out
+    finally:
+        lock_cm.__exit__(None, None, None)
 
     stdout = stdout or ""
     stderr = stderr or ""
@@ -2523,6 +3194,12 @@ def tool_execute_command(args: dict, ctx: WorkspaceToolContext) -> dict:
     else:
         warnings.append(f"未能获取命令结束目录，cwd 保持为 {cwd_relative}")
 
+    evidence = [{
+        "kind": "process", "ok": proc.returncode == 0,
+        "exit_code": proc.returncode, "duration_ms": duration_ms,
+        "killed": False, "killed_tree": False, "timeout_seconds": timeout,
+        "command": command[:500], "cwd": cwd_relative,
+    }]
     result = {
         "stdout": stdout[-MAX_OUTPUT_CHARS:],
         "stderr": stderr[-MAX_ERROR_CHARS:],
@@ -2531,6 +3208,10 @@ def tool_execute_command(args: dict, ctx: WorkspaceToolContext) -> dict:
     }
     if warnings:
         result["warnings"] = warnings
+    result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+        status="success",
+        summary=f"命令退出码 {proc.returncode}（{duration_ms}ms）",
+        evidence=evidence, warnings=warnings)
     return result
 
 

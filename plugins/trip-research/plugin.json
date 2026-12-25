@@ -11,17 +11,37 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "city": {"type": "string", "description": "城市名，如 天津"},
+          "city": {
+            "type": "string",
+            "description": "城市名，如 天津"
+          },
           "keywords": {
-            "type": "array", "items": {"type": "string"},
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
             "description": "美食关键词，如 [灌汤包, 驴打滚, 麻花]"
           },
-          "limit": {"type": "integer", "description": "每个关键词取前几家，默认 5"},
-          "min_rating": {"type": "number", "description": "最低评分过滤，默认 0（不过滤）"}
+          "limit": {
+            "type": "integer",
+            "description": "每个关键词取前几家，默认 5"
+          },
+          "min_rating": {
+            "type": "number",
+            "description": "最低评分过滤，默认 0（不过滤）"
+          }
         },
-        "required": ["city", "keywords"]
+        "required": [
+          "city",
+          "keywords"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "activity_search",
@@ -29,16 +49,33 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "city": {"type": "string", "description": "城市名"},
+          "city": {
+            "type": "string",
+            "description": "城市名"
+          },
           "keywords": {
-            "type": "array", "items": {"type": "string"},
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
             "description": "活动关键词，如 [海河游船, 相声, 博物馆]"
           },
-          "limit": {"type": "integer", "description": "每个关键词取前几个，默认 5"}
+          "limit": {
+            "type": "integer",
+            "description": "每个关键词取前几个，默认 5"
+          }
         },
-        "required": ["city", "keywords"]
+        "required": [
+          "city",
+          "keywords"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "web_research",
@@ -46,12 +83,25 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "query": {"type": "string", "description": "搜索词，如 天津 灌汤包 哪家好吃"},
-          "max_results": {"type": "integer", "description": "最多返回几条，默认 5"}
+          "query": {
+            "type": "string",
+            "description": "搜索词，如 天津 灌汤包 哪家好吃"
+          },
+          "max_results": {
+            "type": "integer",
+            "description": "最多返回几条，默认 5"
+          }
         },
-        "required": ["query"]
+        "required": [
+          "query"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "cost_hint": "slow"
     },
     {
       "name": "fetch_page",
@@ -59,12 +109,25 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "url": {"type": "string", "description": "要抓取的页面 URL"},
-          "max_chars": {"type": "integer", "description": "最多返回多少字符，默认 8000"}
+          "url": {
+            "type": "string",
+            "description": "要抓取的页面 URL"
+          },
+          "max_chars": {
+            "type": "integer",
+            "description": "最多返回多少字符，默认 8000"
+          }
         },
-        "required": ["url"]
+        "required": [
+          "url"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "cost_hint": "slow"
     },
     {
       "name": "trip_brief",
@@ -72,12 +135,28 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "trip": {"type": "object", "description": "行程数据，含 meta/spots/legs/foods/activities/tips"},
-          "out_dir": {"type": "string", "description": "可选，输出目录（相对工作区）"}
+          "trip": {
+            "type": "object",
+            "description": "行程数据，含 meta/spots/legs/foods/activities/tips"
+          },
+          "out_dir": {
+            "type": "string",
+            "description": "可选，输出目录（相对工作区）"
+          }
         },
-        "required": ["trip"]
+        "required": [
+          "trip"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "self"
+      }
     }
   ]
 }

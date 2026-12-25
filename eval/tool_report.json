@@ -1,0 +1,242 @@
+{
+  "generated_at": "2026-12-25T16:20:55+08:00",
+  "phase": "Phase 4",
+  "spec_version": 2,
+  "cases_total": 8,
+  "cases_passed": 8,
+  "metrics": {
+    "case_pass_rate": 1.0,
+    "success_rate": 0.25,
+    "partial_rate": 0.125,
+    "status_counts": {
+      "success": 2,
+      "partial": 1,
+      "timeout": 1,
+      "aborted": 1,
+      "cancelled": 1,
+      "failed": 2
+    },
+    "duration_ms": {
+      "p50": 445.0,
+      "p95": 1711.8,
+      "max": 1750.0
+    },
+    "longest_no_progress_ms": 1641.0,
+    "abort_latency_ms": 610.0,
+    "job_cancel_latency_ms": 47.0,
+    "verify_coverage": {
+      "write_external_tools": 142,
+      "with_verify": 142,
+      "ratio": 1.0,
+      "tools_total": 234
+    },
+    "auto_retries": 1,
+    "auto_retry_enabled": true,
+    "ledger_completeness": {
+      "rows": 6,
+      "complete_rows": 6,
+      "missing_rows": 0,
+      "completeness": 1.0,
+      "retries": 1
+    },
+    "registry": {
+      "v2": 234,
+      "legacy": 0,
+      "problems": 0,
+      "warnings": 0
+    }
+  },
+  "baseline": {
+    "source": "E:\\Cortexia\\eval\\tool_report.json",
+    "generated_at": "2026-12-25T16:20:48+08:00",
+    "metrics": {
+      "case_pass_rate": 1.0,
+      "success_rate": 0.25,
+      "partial_rate": 0.125,
+      "status_counts": {
+        "success": 2,
+        "partial": 1,
+        "timeout": 1,
+        "aborted": 1,
+        "cancelled": 1,
+        "failed": 2
+      },
+      "duration_ms": {
+        "p50": 430.0,
+        "p95": 1779.8,
+        "max": 1813.0
+      },
+      "longest_no_progress_ms": 1813.0,
+      "abort_latency_ms": 641.0,
+      "job_cancel_latency_ms": 47.0,
+      "verify_coverage": {
+        "write_external_tools": 142,
+        "with_verify": 142,
+        "ratio": 1.0,
+        "tools_total": 234
+      },
+      "auto_retries": 1,
+      "auto_retry_enabled": true,
+      "ledger_completeness": {
+        "rows": 6,
+        "complete_rows": 6,
+        "missing_rows": 0,
+        "completeness": 1.0,
+        "retries": 1
+      },
+      "registry": {
+        "v2": 234,
+        "legacy": 0,
+        "problems": 0,
+        "warnings": 0
+      }
+    },
+    "delta": {
+      "case_pass_rate": 0.0,
+      "success_rate": 0.0,
+      "partial_rate": 0.0,
+      "status_counts.success": 0,
+      "status_counts.partial": 0,
+      "status_counts.timeout": 0,
+      "status_counts.aborted": 0,
+      "status_counts.cancelled": 0,
+      "status_counts.failed": 0,
+      "duration_ms.p50": 15.0,
+      "duration_ms.p95": -68.0,
+      "duration_ms.max": -63.0,
+      "longest_no_progress_ms": -172.0,
+      "abort_latency_ms": -31.0,
+      "job_cancel_latency_ms": 0.0,
+      "verify_coverage.write_external_tools": 0,
+      "verify_coverage.with_verify": 0,
+      "verify_coverage.ratio": 0.0,
+      "verify_coverage.tools_total": 0,
+      "auto_retries": 0,
+      "ledger_completeness.rows": 0,
+      "ledger_completeness.complete_rows": 0,
+      "ledger_completeness.missing_rows": 0,
+      "ledger_completeness.completeness": 0.0,
+      "ledger_completeness.retries": 0,
+      "registry.v2": 0,
+      "registry.legacy": 0,
+      "registry.problems": 0,
+      "registry.warnings": 0
+    }
+  },
+  "cases": [
+    {
+      "id": "pcb_route_fixture",
+      "description": "PCB 布线 fixture（离线位图路由器）",
+      "status": "success",
+      "expected": [
+        "success"
+      ],
+      "passed": true,
+      "duration_ms": 109.0,
+      "progress_events": 2,
+      "longest_no_progress_ms": 94.0,
+      "verify_evidence": true,
+      "detail": "SIG edges=1 expanded=101"
+    },
+    {
+      "id": "pcb_route_partial_budget",
+      "description": "PCB 布线预算耗尽 → partial",
+      "status": "partial",
+      "expected": [
+        "partial"
+      ],
+      "passed": true,
+      "duration_ms": 94.0,
+      "progress_events": 4,
+      "longest_no_progress_ms": 47.0,
+      "verify_evidence": true,
+      "detail": "SIG reason=budget expanded=800; EASY ok=True"
+    },
+    {
+      "id": "write_and_verify",
+      "description": "write_file + 回读证据验证",
+      "status": "success",
+      "expected": [
+        "success"
+      ],
+      "passed": true,
+      "duration_ms": 187.0,
+      "progress_events": 0,
+      "longest_no_progress_ms": 187.0,
+      "verify_evidence": true,
+      "detail": "evidence kind=readback sha256=8f39f15ef045 bytes=10"
+    },
+    {
+      "id": "command_timeout_kill_tree",
+      "description": "execute_command 超时杀进程树",
+      "status": "timeout",
+      "expected": [
+        "timeout"
+      ],
+      "passed": true,
+      "duration_ms": 1641.0,
+      "progress_events": 0,
+      "longest_no_progress_ms": 1641.0,
+      "verify_evidence": true,
+      "detail": "killed=True killed_tree=True timeout_s=1"
+    },
+    {
+      "id": "abort_esc",
+      "description": "Esc / task 中止延迟",
+      "status": "aborted",
+      "expected": [
+        "aborted"
+      ],
+      "passed": true,
+      "duration_ms": 1422.0,
+      "progress_events": 0,
+      "longest_no_progress_ms": 1422.0,
+      "verify_evidence": false,
+      "detail": "abort_latency_ms=610.0",
+      "abort_latency_ms": 610.0
+    },
+    {
+      "id": "job_cancel",
+      "description": "job 提交、进度、取消",
+      "status": "cancelled",
+      "expected": [
+        "cancelled"
+      ],
+      "passed": true,
+      "duration_ms": 125.0,
+      "progress_events": 0,
+      "longest_no_progress_ms": 125.0,
+      "verify_evidence": false,
+      "detail": "job_id=job_20261225_162052_4e8b79 cancel_latency_ms=47.0 status=cancelled",
+      "job_cancel_latency_ms": 47.0
+    },
+    {
+      "id": "external_unreachable",
+      "description": "外部服务不可达 → EXTERNAL_UNAVAILABLE",
+      "status": "failed",
+      "expected": [
+        "failed"
+      ],
+      "passed": true,
+      "duration_ms": 1750.0,
+      "progress_events": 1,
+      "longest_no_progress_ms": 1406.0,
+      "verify_evidence": false,
+      "detail": "error_code=EXTERNAL_UNAVAILABLE category=external auto_retry=1"
+    },
+    {
+      "id": "lock_conflict",
+      "description": "并发锁冲突 → BUSY",
+      "status": "failed",
+      "expected": [
+        "failed"
+      ],
+      "passed": true,
+      "duration_ms": 703.0,
+      "progress_events": 0,
+      "longest_no_progress_ms": 703.0,
+      "verify_evidence": false,
+      "detail": "error_code=BUSY holder=None"
+    }
+  ]
+}

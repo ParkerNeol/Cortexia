@@ -24,7 +24,12 @@
         },
         "required": []
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "project_check",
@@ -38,7 +43,14 @@
           },
           "action": {
             "type": "string",
-            "enum": ["auto", "install", "build", "test", "run", "lint"],
+            "enum": [
+              "auto",
+              "install",
+              "build",
+              "test",
+              "run",
+              "lint"
+            ],
             "description": "要执行的动作。auto 优先 test，其次 build、run、install、lint"
           },
           "ecosystem": {
@@ -54,7 +66,17 @@
         },
         "required": []
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "cost_hint": "slow",
+      "verify": {
+        "kind": "self"
+      },
+      "progress": true,
+      "resource": "workspace"
     }
   ]
 }

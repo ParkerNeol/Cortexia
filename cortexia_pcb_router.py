@@ -499,21 +499,94 @@ def _net_width(name: str, opts: dict) -> float:
     return float(opts.get("track", TRACK))
 
 
+def _router_limits(opts):
+    """node_budget / net_budget：调用参数优先，其次 config.tool_runtime.pcb_route。"""
+    node_budget = opts.get("node_budget")
+    net_budget = opts.get("net_budget")
+    if node_budget is None or net_budget is None:
+        pc = {}
+        try:
+            import cortexia_tool_runtime as _tr
+            cfg = _tr.runtime_config(_root())
+            if isinstance(cfg, dict):
+                pc = cfg.get("pcb_route") or {}
+        except Exception:  # noqa: BLE001
+            pc = {}
+        if node_budget is None:
+            node_budget = pc.get("node_budget", 40000)
+        if net_budget is None:
+            net_budget = pc.get("net_budget", 120000)
+    try:
+        node_budget = int(node_budget)
+    except (TypeError, ValueError):
+        node_budget = 40000
+    try:
+        net_budget = int(net_budget)
+    except (TypeError, ValueError):
+        net_budget = 120000
+    if node_budget <= 0:
+        node_budget = 40000
+    if net_budget <= 0:
+        net_budget = 120000
+    return node_budget, net_budget
+
+
+def _failures_from_stats(stats):
+    """把 stats 里失败的网络整理成 route_board 的 failures 列表。"""
+    out = []
+    for name, s in (stats or {}).items():
+        if s.get("ok"):
+            continue
+        edges = int(s.get("edges") or 0)
+        pads = int(s.get("pads") or 2)
+        rem = s.get("edges_remaining")
+        if rem is None:
+            rem = max(1, pads - 1 - edges)
+        out.append({"net": name, "reason": s.get("reason") or "unroutable",
+                    "expanded": int(s.get("expanded") or 0),
+                    "edges_remaining": int(rem)})
+    return out
+
+
 def _build_router(data, opts):
+    from array import array
+    import heapq
+
     step = opts.get("grid", GRID)
     clear = opts.get("clearance", CLEAR)
     sens_clear = opts.get("sensitive_clearance", SENS_CLEAR)
-    # 默认只跳过地网（靠表层铺铜 + 地过孔连通）；电源网默认在表层拉宽线直连
     skip = set(opts.get("skip_nets", ("GND",)))
-    # 增量：只布指定网络子集；已有走线/过孔当作异网障碍（同网可接续）
     only = opts.get("nets")
     only_set = {str(n) for n in only if str(n).strip()} if only else None
     keep_existing = bool(opts.get("keep_existing", True))
-    # AI 策略：是否允许换层打过孔；布线顺序（net_order）；显式电源平面网（power_net）。
-    # 这些都交由 AI 决定，执行器只照做；未给时退回中性行为。
     allow_vias = bool(opts.get("allow_vias", True))
     net_order_override = [str(n) for n in (opts.get("net_order") or []) if str(n).strip()]
-    power_net_opt = str(opts.get("power_net") or "").strip()
+    node_budget, net_budget = _router_limits(opts)
+
+    deadline_mono = None
+    deadline_at = opts.get("deadline_at")
+    if deadline_at:
+        try:
+            deadline_mono = time.monotonic() + max(0.0, float(deadline_at) - time.time())
+        except (TypeError, ValueError):
+            deadline_mono = None
+
+    def _deadline_passed():
+        return deadline_mono is not None and time.monotonic() >= deadline_mono
+
+    progress_cb = opts.get("progress") or None
+
+    def _progress(phase, message, current=None, total=None, force=False, **detail):
+        if not progress_cb:
+            return
+        ev = {"phase": phase, "message": message, "current": current,
+              "total": total, "detail": detail}
+        if force:
+            ev["force"] = True
+        try:
+            progress_cb(ev)
+        except Exception:  # noqa: BLE001 - 进度回调不能拖垮布线
+            pass
 
     pads = []
     obstacle_seq = 0
@@ -523,7 +596,6 @@ def _build_router(data, opts):
             w, h = _shape_wh(raw_p)
             p = dict(raw_p)
             if not p.get("net"):
-                # 无网络/机械焊盘同样是实体铜皮：必须作为障碍参与避让，否则走线会直接压过引脚
                 obstacle_seq += 1
                 p["net"] = f"__NC_{comp['designator']}_{p.get('number') or p.get('id') or obstacle_seq}"
                 p["_obstacle_only"] = True
@@ -533,7 +605,6 @@ def _build_router(data, opts):
                                 "maxX": p["x"] + w / 2.0, "maxY": p["y"] + h / 2.0}})
             pads.append(p)
             all_pads.append(p)
-    # 独立安装孔也是实体铜皮，过孔同样要避开
     for hole in data.get("holes") or []:
         bb = hole.get("bbox")
         if not isinstance(bb, dict):
@@ -555,58 +626,79 @@ def _build_router(data, opts):
                "maxX": math.ceil((max(xs) + m) / 50) * 50, "maxY": math.ceil((max(ys) + m) / 50) * 50}
 
     g = Grid(box, step)
-    # 丝印区域禁止打过孔（走线可以跨丝印，换层过孔不行）
-    via_block = set()
+    nx, ny = g.nx, g.ny
+    n_cells = nx * ny
+
+    # 网络名 -> 整数 id（0 表示空；-1 表示混合/板边界障碍，对任何网络都算异网）
+    net_ids = {}
+
+    def _nid(name):
+        v = net_ids.get(name)
+        if v is None:
+            v = len(net_ids) + 1
+            net_ids[name] = v
+        return v
+
+    # 平坦数组按 row-major (j * nx + i) 索引；比 dict 查表快一个量级
+    exact = [array("i", bytes(4 * n_cells)) for _ in range(2)]
+    block = [array("i", bytes(4 * n_cells)) for _ in range(2)]
+    occ = [array("i", bytes(4 * n_cells)) for _ in range(2)]
+    vocc = [array("i", bytes(4 * n_cells)) for _ in range(2)]
+    via_block_cells = bytearray(n_cells)
+    via_pad_block_cells = bytearray(n_cells)
+
     silk_boxes = opts.get("silk_boxes") or []
     for sb in silk_boxes:
         x0, y0, x1, y1 = sb["minX"] - 12, sb["minY"] - 12, sb["maxX"] + 12, sb["maxY"] + 12
         for ii in range(g.ci(x0), g.ci(x1) + 1):
+            if ii < 0 or ii >= nx:
+                continue
             for jj in range(g.cj(y0), g.cj(y1) + 1):
-                via_block.add((ii, jj))
+                if 0 <= jj < ny:
+                    via_block_cells[jj * nx + ii] = 1
+
     nets = defaultdict(list)
     for p in pads:
         if p.get("_obstacle_only"):
             continue
         nets[p["net"]].append(p)
 
-    exact = [{}, {}]
-    block = [{}, {}]
-    occ = [{}, {}]
-    # 过孔禁放区：vocc[li] 记录「该格放异网过孔会间距不足」的格（按过孔铜半径算，
-    # 不能用走线半宽算，否则走线会贴着异网过孔过 DRC）
-    vocc = [{}, {}]
-
-    # 过孔禁打区：任何焊盘（含同网络焊盘）外扩 过孔半径+间距 后都不允许落孔。
-    # 只靠 exact 格只能挡焊盘内部，栅格 5mil 时过孔铜皮仍会压进焊盘外沿。
     via_r = float(opts.get("via_diameter", 24.0)) / 2.0
     via_clear = float(opts.get("via_clearance", clear))
-    via_pad_block = set()
     for p in all_pads:
         x0 = p["x"] - p["w"] / 2.0 - via_r - via_clear
         x1 = p["x"] + p["w"] / 2.0 + via_r + via_clear
         y0 = p["y"] - p["h"] / 2.0 - via_r - via_clear
         y1 = p["y"] + p["h"] / 2.0 + via_r + via_clear
         for ii in range(g.ci(x0), g.ci(x1) + 1):
+            if ii < 0 or ii >= nx:
+                continue
+            px = g.x(ii)
+            if not (x0 - 0.01 <= px <= x1 + 0.01):
+                continue
             for jj in range(g.cj(y0), g.cj(y1) + 1):
-                px, py = g.x(ii), g.y(jj)
-                if x0 - 0.01 <= px <= x1 + 0.01 and y0 - 0.01 <= py <= y1 + 0.01:
-                    via_pad_block.add((ii, jj))
+                if 0 <= jj < ny:
+                    py = g.y(jj)
+                    if y0 - 0.01 <= py <= y1 + 0.01:
+                        via_pad_block_cells[jj * nx + ii] = 1
 
-    def mark(li, i, j, net):
-        if g.inside(i, j):
-            cur = occ[li].get((i, j))
-            if cur is None or cur == net:
-                occ[li][(i, j)] = net
+    def mark(li, i, j, nid):
+        if 0 <= i < nx and 0 <= j < ny:
+            idx = j * nx + i
+            arr = occ[li]
+            cur = arr[idx]
+            if cur == 0 or cur == nid:
+                arr[idx] = nid
 
-    def mark_via(li, i, j, net):
-        if g.inside(i, j):
-            cur = vocc[li].get((i, j))
-            if cur is None or cur == net:
-                vocc[li][(i, j)] = net
+    def mark_via(li, i, j, nid):
+        if 0 <= i < nx and 0 <= j < ny:
+            idx = j * nx + i
+            arr = vocc[li]
+            cur = arr[idx]
+            if cur == 0 or cur == nid:
+                arr[idx] = nid
 
-    # 栅格离散化误差余量：5mil 栅格上最近格心可能偏半个格，预留 0.75 格避免 DRC 擦边
     grid_margin = step * 0.75
-    # 增量：已有走线/过孔当作实体铜皮。异网要避让，同网可接续（不重复铺线）
     existing_lines = []
     existing_vias = []
     if keep_existing:
@@ -626,8 +718,7 @@ def _build_router(data, opts):
             existing_lines.append(rec)
             if li not in (0, 1):
                 continue
-            # 无网络的铜皮对任何网络都是障碍
-            copper_net = lnet or "__NO_NET__"
+            copper_nid = _nid(lnet or "__NO_NET__")
             rad = lw / 2.0 + clear + TRACK / 2.0 + grid_margin
             k0 = int(math.ceil(rad / step))
             dx, dy = x1 - x0, y1 - y0
@@ -639,7 +730,7 @@ def _build_router(data, opts):
                     px, py = g.x(ci), g.y(cj)
                     t = 0.0 if L2 <= 1e-9 else max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
                     if math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)) <= rad:
-                        mark(li, ci, cj, copper_net)
+                        mark(li, ci, cj, copper_nid)
         for vv in data.get("vias") or []:
             try:
                 vx, vy = float(vv["x"]), float(vv["y"])
@@ -649,15 +740,15 @@ def _build_router(data, opts):
             vnet = str(vv.get("net") or "")
             existing_vias.append({"net": vnet, "x": vx, "y": vy, "dia": vdia,
                                   "hole": vv.get("hole") or 12})
-            copper_net = vnet or "__NO_NET__"
+            copper_nid = _nid(vnet or "__NO_NET__")
             rad = vdia / 2.0 + clear + TRACK / 2.0 + grid_margin
             k0 = int(math.ceil(rad / step))
             ci0, cj0 = g.ci(vx), g.cj(vy)
-            for li in (0, 1):
-                for di in range(-k0, k0 + 1):
-                    for dj in range(-k0, k0 + 1):
-                        if math.hypot(di * step, dj * step) <= rad:
-                            mark(li, ci0 + di, cj0 + dj, copper_net)
+            for di in range(-k0, k0 + 1):
+                for dj in range(-k0, k0 + 1):
+                    if math.hypot(di * step, dj * step) <= rad:
+                        mark(0, ci0 + di, cj0 + dj, copper_nid)
+                        mark(1, ci0 + di, cj0 + dj, copper_nid)
 
     def _existing_groups(name):
         """同网既有铜皮已经连在一起的焊盘分组；没接上的焊盘各自成组。"""
@@ -731,191 +822,420 @@ def _build_router(data, opts):
             groups[find(k)].append(p)
         return list(groups.values())
 
+    # ---- 焊盘烘焙进位图数组 ----
     for p in pads:
         net = p["net"]
+        nid = _nid(net)
         hw, hh = p["w"] / 2.0, p["h"] / 2.0
         li_list = [0, 1] if p["th"] else [p["layer"] - LAYER_TOP]
         li_list = [x for x in li_list if x in (0, 1)]
         i0, j0 = g.ci(p["x"]), g.cj(p["y"])
         blk_x, blk_y = hw + clear + TRACK / 2 + grid_margin, hh + clear + TRACK / 2 + grid_margin
+        ex_lim = int(math.ceil(hw / step))
+        ey_lim = int(math.ceil(hh / step))
+        bx_lim = int(math.ceil(blk_x / step))
+        by_lim = int(math.ceil(blk_y / step))
+        vhw, vhh = hw + 12.0 + clear + grid_margin, hh + 12.0 + clear + grid_margin
+        vx_lim = int(math.ceil(vhw / step))
+        vy_lim = int(math.ceil(vhh / step))
         for li in li_list:
-            for di in range(-int(math.ceil(hw / step)), int(math.ceil(hw / step)) + 1):
-                for dj in range(-int(math.ceil(hh / step)), int(math.ceil(hh / step)) + 1):
-                    if abs(di) * step <= hw + 0.01 and abs(dj) * step <= hh + 0.01:
-                        exact[li][(i0 + di, j0 + dj)] = net
-            for di in range(-int(math.ceil(blk_x / step)), int(math.ceil(blk_x / step)) + 1):
-                for dj in range(-int(math.ceil(blk_y / step)), int(math.ceil(blk_y / step)) + 1):
-                    if abs(di) * step > blk_x + 0.01 or abs(dj) * step > blk_y + 0.01:
+            ex_arr = exact[li]
+            for di in range(-ex_lim, ex_lim + 1):
+                if abs(di) * step > hw + 0.01:
+                    continue
+                ii = i0 + di
+                if ii < 0 or ii >= nx:
+                    continue
+                for dj in range(-ey_lim, ey_lim + 1):
+                    if abs(dj) * step > hh + 0.01:
                         continue
-                    cell = (i0 + di, j0 + dj)
-                    cur = block[li].get(cell)
-                    if cur is None:
-                        block[li][cell] = net
-                    elif cur != net:
-                        block[li][cell] = "__MIX__"
-            vhw, vhh = hw + 12.0 + clear + grid_margin, hh + 12.0 + clear + grid_margin
-            for di in range(-int(math.ceil(vhw / step)), int(math.ceil(vhw / step)) + 1):
-                for dj in range(-int(math.ceil(vhh / step)), int(math.ceil(vhh / step)) + 1):
-                    if abs(di) * step > vhw + 0.01 or abs(dj) * step > vhh + 0.01:
+                    jj = j0 + dj
+                    if 0 <= jj < ny:
+                        ex_arr[jj * nx + ii] = nid
+            blk_arr = block[li]
+            for di in range(-bx_lim, bx_lim + 1):
+                if abs(di) * step > blk_x + 0.01:
+                    continue
+                ii = i0 + di
+                if ii < 0 or ii >= nx:
+                    continue
+                for dj in range(-by_lim, by_lim + 1):
+                    if abs(dj) * step > blk_y + 0.01:
                         continue
-                    mark_via(li, i0 + di, j0 + dj, net)
+                    jj = j0 + dj
+                    if 0 <= jj < ny:
+                        idx = jj * nx + ii
+                        cur = blk_arr[idx]
+                        if cur == 0:
+                            blk_arr[idx] = nid
+                        elif cur != nid:
+                            blk_arr[idx] = -1
+            v_arr = vocc[li]
+            for di in range(-vx_lim, vx_lim + 1):
+                if abs(di) * step > vhw + 0.01:
+                    continue
+                ii = i0 + di
+                if ii < 0 or ii >= nx:
+                    continue
+                for dj in range(-vy_lim, vy_lim + 1):
+                    if abs(dj) * step > vhh + 0.01:
+                        continue
+                    jj = j0 + dj
+                    if 0 <= jj < ny:
+                        idx = jj * nx + ii
+                        cur = v_arr[idx]
+                        if cur == 0 or cur == nid:
+                            v_arr[idx] = nid
 
-    # 板边禁布
+    # 板边禁布（按列/按行批量写，等价于逐格判断）
     edge = opts.get("edge_clearance", 30.0)
-    for i in range(g.nx):
-        for j in range(g.ny):
-            if (i * step < edge or j * step < edge or
-                    (box["maxX"] - box["minX"] - i * step) < edge or
-                    (box["maxY"] - box["minY"] - j * step) < edge):
-                block[0][(i, j)] = "__EDGE__"
-                block[1][(i, j)] = "__EDGE__"
+    box_w = box["maxX"] - box["minX"]
+    box_h = box["maxY"] - box["minY"]
+    edge_is = [i for i in range(nx) if i * step < edge or (box_w - i * step) < edge]
+    edge_js = [j for j in range(ny) if j * step < edge or (box_h - j * step) < edge]
+    minus_ones = array("i", [-1]) * nx
+    for li in (0, 1):
+        arr = block[li]
+        for i in edge_is:
+            for j in range(ny):
+                arr[j * nx + i] = -1
+        for j in edge_js:
+            off = j * nx
+            arr[off:off + nx] = minus_ones
 
-    # 晶振下方禁布信号；电感下方全禁（走线/过孔/铺铜都不过）
-    keepout = set()
-    keepout_all = set()
+    # 禁布区：晶振（仅信号）/ 电感、挖槽、安装孔（所有网络）
+    keep = bytearray(n_cells)
+    keep_all = bytearray(n_cells)
+    keep_idx = []
+    keep_all_idx = []
     for ko in opts.get("keepouts", []):
         x0, y0, x1, y1 = ko["box"]
-        target = keepout_all if ko.get("all_nets") else keepout
+        target = keep_all if ko.get("all_nets") else keep
+        tlist = keep_all_idx if ko.get("all_nets") else keep_idx
         for i in range(g.ci(x0), g.ci(x1) + 1):
+            if i < 0 or i >= nx:
+                continue
             for j in range(g.cj(y0), g.cj(y1) + 1):
-                target.add((i, j))
+                if 0 <= j < ny:
+                    idx = j * nx + i
+                    if not target[idx]:
+                        target[idx] = 1
+                        tlist.append(idx)
 
-    def is_blocked(li, i, j, net, width):
+    # ---- 位图缓存：每网络按实际线宽烘出每层阻塞图 + 可打孔图 ----
+    map_cache = {}
+
+    def _net_map(name, width):
+        key = (name, width)
+        mp = map_cache.get(key)
+        if mp is not None:
+            return mp
+        _abort_check()
+        nid = _nid(name)
         extra = int(math.ceil(max(0.0, (width - TRACK) / 2) / step))
-        for di in range(-extra, extra + 1):
-            for dj in range(-extra, extra + 1):
-                ci2, cj2 = i + di, j + dj
-                if not g.inside(ci2, cj2):
+        P = max(1, extra)
+        W = nx + 2 * P
+        H = ny + 2 * P
+        N = W * H
+        allow_keep = name in ("GND", "OSC_IN", "OSC_OUT")
+        layer_maps = []
+        for li in (0, 1):
+            ex = exact[li]
+            blk = block[li]
+            oc = occ[li]
+            base = bytearray(N)
+            hit = []
+            for j in range(ny):
+                if (j & 31) == 0:
+                    _abort_check()
+                src = j * nx
+                dst = (j + P) * W + P
+                for i in range(nx):
+                    c = src + i
+                    if ex[c] == nid:
+                        continue
+                    b = blk[c]
+                    if b != 0 and b != nid:
+                        base[dst + i] = 1
+                        hit.append(dst + i)
+                        continue
+                    o = oc[c]
+                    if o != 0 and o != nid:
+                        base[dst + i] = 1
+                        hit.append(dst + i)
+            if extra:
+                out = bytearray(N)
+                span = 2 * extra + 1
+                ones = b"\x01" * span
+                for pidx in hit:
+                    for dj in range(-extra, extra + 1):
+                        q = pidx + dj * W - extra
+                        out[q:q + span] = ones
+                # 外圈 padding 设为阻塞，A* 邻居检查不需要边界判断
+                row_ones = b"\x01" * W
+                border_rows = P * W
+                out[:border_rows] = row_ones * P
+                out[N - border_rows:] = row_ones * P
+                pad_ones = b"\x01" * P
+                for j in range(H):
+                    off = j * W
+                    out[off:off + P] = pad_ones
+                    out[off + W - P:off + W] = pad_ones
+                bm = out
+            else:
+                bm = base
+                row_ones = b"\x01" * W
+                border_rows = P * W
+                bm[:border_rows] = row_ones * P
+                bm[N - border_rows:] = row_ones * P
+                pad_ones = b"\x01" * P
+                for j in range(H):
+                    off = j * W
+                    bm[off:off + P] = pad_ones
+                    bm[off + W - P:off + W] = pad_ones
+            # 禁布区只查中心格（与原 is_blocked 一致，不随线宽外扩）
+            if not allow_keep:
+                for idx in keep_idx:
+                    i = idx % nx
+                    j = idx // nx
+                    bm[(j + P) * W + (i + P)] = 1
+            for idx in keep_all_idx:
+                i = idx % nx
+                j = idx // nx
+                bm[(j + P) * W + (i + P)] = 1
+            layer_maps.append(bm)
+
+        # 可打孔位：via_ok 的条件 + 既有异网铜皮的过孔间距
+        via_map = bytearray(N)
+        xm = exact
+        for j in range(ny):
+            if (j & 31) == 0:
+                _abort_check()
+            src = j * nx
+            dst = (j + P) * W + P
+            for i in range(nx):
+                c = src + i
+                if via_block_cells[c] or via_pad_block_cells[c] or keep_all[c]:
                     continue
-                if exact[li].get((ci2, cj2)) == net:
+                if not allow_keep and keep[c]:
                     continue
-                b = block[li].get((ci2, cj2))
-                if b is not None and b != net:
-                    return True
-                t = occ[li].get((ci2, cj2))
-                if t is not None and t != net:
-                    return True
-        if (i, j) in keepout_all:
-            return True
-        if net not in ("GND", "OSC_IN", "OSC_OUT") and (i, j) in keepout:
-            return True
-        return False
+                ok = True
+                for li2 in (0, 1):
+                    b = block[li2][c]
+                    if b != 0 and b != nid:
+                        ok = False
+                        break
+                    t = vocc[li2][c]
+                    if t != 0 and t != nid:
+                        ok = False
+                        break
+                    if xm[li2][c] == nid:
+                        ok = False
+                        break
+                if ok:
+                    via_map[dst + i] = 1
+        if keep_existing:
+            vr = 12.0
+            for r in existing_lines:
+                if r["net"] == name or r["_li"] not in (0, 1):
+                    continue
+                rad = vr + r["w"] / 2.0 + clear
+                x0, y0 = r["a"]
+                x1, y1 = r["b"]
+                dx, dy = x1 - x0, y1 - y0
+                L2 = dx * dx + dy * dy
+                ci0 = max(0, g.ci(min(x0, x1) - rad))
+                ci1 = min(nx - 1, g.ci(max(x0, x1) + rad))
+                cj0 = max(0, g.cj(min(y0, y1) - rad))
+                cj1 = min(ny - 1, g.cj(max(y0, y1) + rad))
+                for ci in range(ci0, ci1 + 1):
+                    px = g.x(ci)
+                    for cj in range(cj0, cj1 + 1):
+                        pidx = (cj + P) * W + (ci + P)
+                        if not via_map[pidx]:
+                            continue
+                        py = g.y(cj)
+                        t = 0.0 if L2 <= 1e-9 else max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
+                        if math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)) < rad:
+                            via_map[pidx] = 0
+            for r in existing_vias:
+                if r["net"] == name:
+                    continue
+                rad = vr + r["dia"] / 2.0 + clear
+                vx, vy = r["x"], r["y"]
+                ci0 = max(0, g.ci(vx - rad))
+                ci1 = min(nx - 1, g.ci(vx + rad))
+                cj0 = max(0, g.cj(vy - rad))
+                cj1 = min(ny - 1, g.cj(vy + rad))
+                for ci in range(ci0, ci1 + 1):
+                    px = g.x(ci)
+                    for cj in range(cj0, cj1 + 1):
+                        pidx = (cj + P) * W + (ci + P)
+                        if not via_map[pidx]:
+                            continue
+                        if math.hypot(px - vx, g.y(cj) - vy) < rad:
+                            via_map[pidx] = 0
+        mp = {"W": W, "H": H, "P": P, "N": N, "b": (layer_maps[0], layer_maps[1]), "via": via_map}
+        map_cache[key] = mp
+        return mp
 
-    def via_ok(net, i, j):
-        """(i, j) 处能否打异网间距合格的过孔：两层都要离异网铜（焊盘/走线/过孔）足够远，
-        且不压在自己的焊盘上、不落禁布区/丝印区。"""
-        if (i, j) in via_block or (i, j) in via_pad_block or (i, j) in keepout_all:
-            return False
-        if net not in ("GND", "OSC_IN", "OSC_OUT") and (i, j) in keepout:
-            return False
-        for li2 in (0, 1):
-            b = block[li2].get((i, j))
-            if b is not None and b != net:
-                return False
-            t = vocc[li2].get((i, j))
-            if t is not None and t != net:
-                return False
-            if exact[li2].get((i, j)) == net:
-                return False
-        return True
-    def via_blocked_by_existing(i, j, net):
-        """增量：换层过孔按孔径校验对既有异网走线/过孔的间距。"""
-        if not keep_existing:
-            return False
-        px, py = g.x(i), g.y(j)
-        vr = 12.0
-        for r in existing_lines:
-            if r["net"] == net or r["_li"] not in (0, 1):
-                continue
-            if _point_seg_dist(px, py, r["a"], r["b"]) < vr + r["w"] / 2.0 + clear:
-                return True
-        for r in existing_vias:
-            if r["net"] == net:
-                continue
-            if _dist((px, py), (r["x"], r["y"])) < vr + r["dia"] / 2.0 + clear:
-                return True
-        return False
-
-    def neighbors(i, j):
-        for di, dj, c in ((1, 0, 1), (-1, 0, 1), (0, 1, 1), (0, -1, 1),
-                          (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142)):
-            ni, nj = i + di, j + dj
-            if g.inside(ni, nj):
-                yield ni, nj, c, (di, dj)
-
-    def astar(net, start, goal, start_layers, goal_layers, width):
+    def astar(net, start, goal, start_layers, goal_layers, width, pop_limit,
+              on_progress=None):
+        """位图 A*。返回 (path|None, reason, pops)；reason ∈ ok/unroutable/budget/deadline/aborted。"""
+        if not start_layers or not goal_layers:
+            return None, "unroutable", 0
+        if _deadline_passed():
+            return None, "deadline", 0
+        if pop_limit is not None and pop_limit <= 0:
+            return None, "budget", 0
+        mp = _net_map(net, width)
+        W, H, P, N = mp["W"], mp["H"], mp["P"], mp["N"]
+        b0, b1 = mp["b"]
+        via_map = mp["via"]
         si, sj = start
         gi, gj = goal
-        INF = float("inf")
-        dist = {}
-        prev = {}
-        pq = []
-        import heapq
-        # 表层优先：电源网换到底层/打过孔代价很高，尽量顶层直连
+        sidx = (sj + P) * W + (si + P)
+        gidx = (gj + P) * W + (gi + P)
+        gr, gc = divmod(gidx, W)
         is_pwr = bool(net and _is_power_net(net) and not _is_ground_net(net))
         via_cost = 24.0 if is_pwr else 8.0
         lay_pen = 1.0 + (2.0 if is_pwr else 0.25)
+        INF = float("inf")
+        dist = [INF] * (2 * N)
+        prev = [-1] * (2 * N)
+        pq = []
+        dx0 = si - gi
+        if dx0 < 0:
+            dx0 = -dx0
+        dy0 = sj - gj
+        if dy0 < 0:
+            dy0 = -dy0
+        h0 = (dx0 if dx0 > dy0 else dy0) + 0.4142 * (dy0 if dx0 > dy0 else dx0)
+        goals = set()
         for li in start_layers:
-            st = (si, sj, li)
-            dist[st] = 0.0
-            heapq.heappush(pq, (0.0, st))
-        goals = {(gi, gj, li) for li in goal_layers}
-        best = None
+            st = li * N + sidx
+            if dist[st] > 0.0:
+                dist[st] = 0.0
+                heapq.heappush(pq, (h0, 0.0, st))
+        for li in goal_layers:
+            goals.add(li * N + gidx)
+        if not pq or not goals:
+            return None, "unroutable", 0
+        # (off, cost, straight_off1, straight_off2)
+        DIRS = ((1, 1.0, 0, 0), (-1, 1.0, 0, 0), (W, 1.0, 0, 0), (-W, 1.0, 0, 0),
+                (W + 1, 1.4142, 1, W), (W - 1, 1.4142, -1, W),
+                (-W + 1, 1.4142, 1, -W), (-W - 1, 1.4142, -1, -W))
+        best = -1
         pops = 0
+        last_prog_t = time.monotonic()
+        last_prog_p = 0
         while pq:
             pops += 1
-            if (pops & 255) == 0:
+            if pop_limit is not None and pops > pop_limit:
+                return None, "budget", pops - 1
+            if (pops & 63) == 0:
                 _abort_check()
-            d, st = heapq.heappop(pq)
-            if d > dist.get(st, INF) + 1e-9:
+                now = time.monotonic()
+                if deadline_mono is not None and now >= deadline_mono:
+                    return None, "deadline", pops
+                if on_progress is not None and (pops - last_prog_p >= 5000 or now - last_prog_t >= 1.0):
+                    last_prog_t = now
+                    last_prog_p = pops
+                    on_progress(pops)
+            f, d, st = heapq.heappop(pq)
+            if d > dist[st] + 1e-9:
                 continue
             if st in goals:
                 best = st
                 break
-            i, j, li = st
-            other = 1 - li
-            if (allow_vias and via_ok(net, i, j) and not via_blocked_by_existing(i, j, net)
-                    and not is_blocked(other, i, j, net, width)):
-                nst = (i, j, other)
+            if st < N:
+                li = 0
+                pidx = st
+                bm = b0
+                ob = b1
+                base = 0
+                wmul = 1.0
+            else:
+                li = 1
+                pidx = st - N
+                bm = b1
+                ob = b0
+                base = N
+                wmul = lay_pen
+            if allow_vias and via_map[pidx] and not ob[pidx]:
+                nst = (N + pidx) if li == 0 else pidx
                 nd = d + via_cost
-                if nd < dist.get(nst, INF):
+                if nd < dist[nst]:
                     dist[nst] = nd
                     prev[nst] = st
-                    heapq.heappush(pq, (nd, nst))
-            for ni, nj, c, (di, dj) in neighbors(i, j):
-                if di and dj and (is_blocked(li, i + di, j, net, width) or is_blocked(li, i, j + dj, net, width)):
+                    r, c = divmod(pidx, W)
+                    dx = c - gc
+                    if dx < 0:
+                        dx = -dx
+                    dy = r - gr
+                    if dy < 0:
+                        dy = -dy
+                    hh = (dx if dx > dy else dy) + 0.4142 * (dy if dx > dy else dx)
+                    heapq.heappush(pq, (nd + hh, nd, nst))
+            for off, cost, s1, s2 in DIRS:
+                if s1 and (bm[pidx + s1] or bm[pidx + s2]):
                     continue
-                if is_blocked(li, ni, nj, net, width):
+                np_ = pidx + off
+                if bm[np_]:
                     continue
-                nd = d + c * (1.0 if li == 0 else lay_pen)
-                nst = (ni, nj, li)
-                if nd < dist.get(nst, INF):
+                nst = base + np_
+                nd = d + cost * wmul
+                if nd < dist[nst]:
                     dist[nst] = nd
                     prev[nst] = st
-                    heapq.heappush(pq, (nd, nst))
-        if best is None:
-            return None
+                    r, c = divmod(np_, W)
+                    dx = c - gc
+                    if dx < 0:
+                        dx = -dx
+                    dy = r - gr
+                    if dy < 0:
+                        dy = -dy
+                    hh = (dx if dx > dy else dy) + 0.4142 * (dy if dx > dy else dx)
+                    heapq.heappush(pq, (nd + hh, nd, nst))
+        if best == -1:
+            return None, "unroutable", pops
         path = []
+        cur = best
         while True:
-            path.append(best)
-            if best not in prev:
+            if cur < N:
+                li2 = 0
+                pidx = cur
+            else:
+                li2 = 1
+                pidx = cur - N
+            r, c = divmod(pidx, W)
+            path.append((c - P, r - P, li2))
+            pv = prev[cur]
+            if pv == -1:
                 break
-            best = prev[best]
+            cur = pv
         path.reverse()
-        return path
+        return path, "ok", pops
 
     net_width = {}
+    _cur_net = {"name": "", "index": 0, "total": 0}
+
+    def _search_progress(expanded):
+        c = _cur_net
+        _progress("route", f"布线 {c['name']} 已搜索 {expanded} 节点",
+                  c["index"], c["total"], net=c["name"], net_index=c["index"],
+                  net_total=c["total"], expanded=expanded, budget=node_budget)
 
     def route_net(name, clr_override=None, width_override=None):
         ps = nets[name]
         if len(ps) < 2:
-            return True, []
+            return True, [], {"expanded": 0, "reason": "", "failures": [],
+                              "edges_remaining": 0, "width": 0.0}
         width = width_override if width_override is not None else _net_width(name, opts)
         net_width[name] = width
         clr = clr_override if clr_override is not None else (sens_clear if name in SENSITIVE else clear)
         groups = _existing_groups(name) if keep_existing else None
         if groups:
-            # 增量：既有铜皮连在一起的焊盘先合并成起点，只补未连通的组
             seed = max(groups, key=len)
             seed_ids = {id(p) for p in seed}
             connected = list(seed)
@@ -927,8 +1247,19 @@ def _build_router(data, opts):
             connected = [remaining.pop(0)]
         routes = []
         fail = 0
+        expanded = 0
+        failures = []
+        stop_reason = ""
         while remaining:
             _abort_check()
+            if _deadline_passed():
+                stop_reason = "deadline"
+                n_rem = len(remaining)
+                fail += n_rem
+                failures.append({"net": name, "reason": "deadline",
+                                 "expanded": 0, "edges_remaining": n_rem})
+                remaining = []
+                break
             best = None
             bestd = None
             for a in connected:
@@ -942,20 +1273,39 @@ def _build_router(data, opts):
             bl = [0, 1] if b["th"] else [b["layer"] - LAYER_TOP]
             al = [x for x in al if x in (0, 1)]
             bl = [x for x in bl if x in (0, 1)]
-            path = astar(name, (g.ci(a["x"]), g.cj(a["y"])), (g.ci(b["x"]), g.cj(b["y"])), al, bl, width)
+            rem_budget = net_budget - expanded
+            if rem_budget <= 0:
+                path, reason, pops = None, "budget", 0
+            else:
+                limit = min(node_budget, rem_budget)
+                path, reason, pops = astar(
+                    name, (g.ci(a["x"]), g.cj(a["y"])), (g.ci(b["x"]), g.cj(b["y"])),
+                    al, bl, width, limit,
+                    on_progress=lambda p: _search_progress(expanded + p))
+            expanded += pops
             if path is None:
                 fail += 1
+                failures.append({"net": name, "reason": reason, "expanded": pops,
+                                 "edges_remaining": len(remaining)})
                 remaining.remove(b)
+                if reason in ("budget", "deadline"):
+                    stop_reason = reason
+                    if remaining:
+                        n_rem = len(remaining)
+                        fail += n_rem
+                        failures.append({"net": name, "reason": reason,
+                                         "expanded": 0, "edges_remaining": n_rem})
+                        remaining = []
+                    break
                 continue
             routes.append((a, b, path))
             rad = width / 2 + clr + TRACK / 2 + grid_margin
             k0 = int(math.ceil(rad / step))
-            # 过孔禁放区要按「本网络实际线宽」算，宽电源线（20~40mil）贴异网过孔
-            # 时 DRC 距离不够（用 TRACK/2 会漏掉 (width-TRACK)/2）
             rad_v = 12.0 + clr + width / 2 + grid_margin
             kv = int(math.ceil(rad_v / step))
             rad_vv = 12.0 + clr + 12.0 + grid_margin
             kvv = int(math.ceil(rad_vv / step))
+            nid = _nid(name)
             for k in range(1, len(path)):
                 i1, j1, l1 = path[k - 1]
                 i2, j2, l2 = path[k]
@@ -964,37 +1314,57 @@ def _build_router(data, opts):
                         for di in range(-kv, kv + 1):
                             for dj in range(-kv, kv + 1):
                                 if di * di + dj * dj <= kv * kv + 0.25:
-                                    mark(li2, i2 + di, j2 + dj, name)
+                                    mark(li2, i2 + di, j2 + dj, nid)
                         for di in range(-kvv, kvv + 1):
                             for dj in range(-kvv, kvv + 1):
                                 if di * di + dj * dj <= kvv * kvv + 0.25:
-                                    mark_via(li2, i2 + di, j2 + dj, name)
+                                    mark_via(li2, i2 + di, j2 + dj, nid)
                     continue
                 x0, y0 = g.x(i1), g.y(j1)
                 x1, y1 = g.x(i2), g.y(j2)
                 dx, dy = x1 - x0, y1 - y0
                 L2 = dx * dx + dy * dy
                 for ci in range(min(i1, i2) - k0, max(i1, i2) + k0 + 1):
+                    if ci < 0 or ci >= nx:
+                        continue
+                    px = g.x(ci)
                     for cj in range(min(j1, j2) - k0, max(j1, j2) + k0 + 1):
-                        px, py = g.x(ci), g.y(cj)
+                        if cj < 0 or cj >= ny:
+                            continue
+                        py = g.y(cj)
                         if L2 <= 1e-9:
                             t = 0.0
                         else:
                             t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
                         if math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)) <= rad:
-                            mark(l1, ci, cj, name)
+                            mark(l1, ci, cj, nid)
                 for ci in range(min(i1, i2) - kv, max(i1, i2) + kv + 1):
+                    if ci < 0 or ci >= nx:
+                        continue
+                    px = g.x(ci)
                     for cj in range(min(j1, j2) - kv, max(j1, j2) + kv + 1):
-                        px, py = g.x(ci), g.y(cj)
+                        if cj < 0 or cj >= ny:
+                            continue
+                        py = g.y(cj)
                         if L2 <= 1e-9:
                             t = 0.0
                         else:
                             t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / L2))
                         if math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)) <= rad_v:
-                            mark_via(l1, ci, cj, name)
+                            mark_via(l1, ci, cj, nid)
             connected.append(b)
             remaining.remove(b)
-        return fail == 0, routes
+        if not stop_reason and fail:
+            stop_reason = "unroutable"
+        edges_remaining = 0
+        if fail:
+            if failures:
+                edges_remaining = max(int(f.get("edges_remaining") or 0) for f in failures)
+            else:
+                edges_remaining = max(1, len(ps) - 1 - len(routes))
+        info = {"expanded": expanded, "reason": stop_reason if fail else "",
+                "failures": failures, "edges_remaining": edges_remaining, "width": width}
+        return fail == 0, routes, info
 
     def span(n):
         ps = nets[n][:]
@@ -1071,11 +1441,9 @@ def _build_router(data, opts):
         return True
 
     notes = []
-    # 电源网先布（两层模式下优先顶层宽线直连），信号网随后；nets 子集可选
     cand_nets = [n for n in nets if n not in skip]
     if only_set is not None:
         cand_nets = [n for n in cand_nets if n in only_set]
-    # 布线顺序：AI 下发的 net_order 优先（按给定次序先布这些网），其余再按"电源优先 + 跨度"补位。
     if net_order_override:
         guided = [n for n in net_order_override if n in cand_nets]
         rest = [n for n in cand_nets if n not in guided]
@@ -1086,25 +1454,89 @@ def _build_router(data, opts):
                        key=lambda n: (0 if (_is_power_net(n) and not _is_ground_net(n)) else 1, span(n)))
     route_map = {}
     stats = {}
-    for name in order:
+    net_fail_info = {}
+    total_nets = len(order)
+    deadline_hit = False
+    for net_index, name in enumerate(order, 1):
         _abort_check()
-        ok, routes = route_net(name)
-        stats[name] = {"pads": len(nets[name]), "edges": len(routes), "ok": ok}
+        if _deadline_passed():
+            deadline_hit = True
+            for nm in order[net_index - 1:]:
+                pads_n = len(nets[nm])
+                stats[nm] = {"pads": pads_n, "edges": 0, "ok": False,
+                             "reason": "deadline", "expanded": 0,
+                             "edges_remaining": max(1, pads_n - 1)}
+                net_fail_info[nm] = {"failures": [{"net": nm, "reason": "deadline",
+                                                   "expanded": 0, "edges_remaining": max(1, pads_n - 1)}]}
+                route_map[nm] = []
+            break
+        _cur_net.update({"name": name, "index": net_index, "total": total_nets})
+        _progress("route", f"开始布线 {name} ({net_index}/{total_nets})",
+                  net_index, total_nets, force=True, net=name, net_index=net_index,
+                  net_total=total_nets, expanded=0, budget=node_budget)
+        ok, routes, info = route_net(name)
+        stats[name] = {"pads": len(nets[name]), "edges": len(routes), "ok": ok,
+                       "reason": info.get("reason") or "",
+                       "expanded": info.get("expanded", 0),
+                       "edges_remaining": info.get("edges_remaining", 0)}
+        net_fail_info[name] = info
         route_map[name] = routes
+        _progress("route", f"完成 {name}: {'已连通' if ok else '未布通(' + (info.get('reason') or 'unroutable') + ')'} "
+                           f"{len(routes)} 段 / 搜索 {info.get('expanded', 0)} 节点",
+                  net_index, total_nets, force=True, net=name, net_index=net_index,
+                  net_total=total_nets, expanded=info.get("expanded", 0),
+                  budget=node_budget, ok=ok, reason=info.get("reason") or "")
 
-    # 二次布线：失败网络用更小间距和线宽再挤一次（电源网不低于 20mil）
-    for name in [n for n in order if not stats[n]["ok"]]:
-        _abort_check()
-        wide = net_width.get(name) or _net_width(name, opts)
-        if _is_power_net(name) and not _is_ground_net(name):
-            w2 = max(20.0, wide * 0.6)
-        else:
-            w2 = max(5.0, TRACK - 2)
-        ok, routes = route_net(name, clr_override=max(2.5, clear - 1.5),
-                               width_override=w2)
-        if len(routes) > stats[name]["edges"]:
-            route_map[name] = routes
-        stats[name] = {"pads": len(nets[name]), "edges": len(routes), "ok": ok}
+    # 二次布线：只有真正搜完无路（unroutable）才换更小间距/线宽再挤一次；
+    # budget / deadline 已经判负，重试只会翻倍耗时。
+    if not deadline_hit:
+        for name in [n for n in order if not stats[n]["ok"]]:
+            _abort_check()
+            if _deadline_passed():
+                break
+            if stats[name].get("reason") in ("budget", "deadline"):
+                continue
+            wide = net_width.get(name) or _net_width(name, opts)
+            if _is_power_net(name) and not _is_ground_net(name):
+                w2 = max(20.0, wide * 0.6)
+            else:
+                w2 = max(5.0, TRACK - 2)
+            old_edges = stats[name]["edges"]
+            old_expanded = stats[name].get("expanded", 0)
+            idx_retry = order.index(name) + 1
+            _cur_net.update({"name": name, "index": idx_retry, "total": total_nets})
+            _progress("route", f"重试布线 {name}（缩小线宽 {w2:g}mil）",
+                      idx_retry, total_nets, force=True, net=name, net_index=idx_retry,
+                      net_total=total_nets, expanded=old_expanded, budget=node_budget)
+            ok2, routes2, info2 = route_net(name, clr_override=max(2.5, clear - 1.5),
+                                            width_override=w2)
+            if len(routes2) > old_edges:
+                route_map[name] = routes2
+                net_fail_info[name] = info2
+            _progress("route", f"完成 {name}（重试）: {'已连通' if ok2 else '未布通(' + (info2.get('reason') or 'unroutable') + ')'} "
+                               f"{len(routes2)} 段 / 搜索 {old_expanded + info2.get('expanded', 0)} 节点",
+                      idx_retry, total_nets, force=True, net=name, net_index=idx_retry,
+                      net_total=total_nets, expanded=old_expanded + info2.get("expanded", 0),
+                      budget=node_budget, ok=ok2, reason=info2.get("reason") or "")
+            stats[name] = {"pads": len(nets[name]), "edges": len(routes2), "ok": ok2,
+                           "reason": info2.get("reason") or "",
+                           "expanded": old_expanded + info2.get("expanded", 0),
+                           "edges_remaining": info2.get("edges_remaining", 0)}
+            if len(routes2) > old_edges:
+                net_fail_info[name] = info2
+
+    failures = []
+    for name in order:
+        if not stats[name]["ok"]:
+            info = net_fail_info.get(name) or {}
+            fs = info.get("failures") or []
+            if fs:
+                failures.extend(fs)
+            else:
+                failures.append({"net": name,
+                                 "reason": stats[name].get("reason") or "unroutable",
+                                 "expanded": stats[name].get("expanded", 0),
+                                 "edges_remaining": max(1, stats[name]["edges_remaining"])})
 
     segs = []
     vias = []
@@ -1141,6 +1573,11 @@ def _build_router(data, opts):
                                      "a": [round(x1, 3), round(y1, 3)],
                                      "b": [round(x2, 3), round(y2, 3)], "w": width})
     notes.append({"net_order": order, "stats": stats})
+    # failures 存进 stats 之外的旁路：保持 5 元组兼容，route_board 从 stats 组装
+    for name, s in stats.items():
+        if not s.get("ok"):
+            info = net_fail_info.get(name) or {}
+            s["edges_remaining"] = s.get("edges_remaining", 0)
     return segs, vias, stats, pads, box
 
 
@@ -2555,7 +2992,7 @@ def label_connector_pins(session_id: str, data: dict | None = None, apply: bool 
                 sbb = s.get("bbox")
                 if not sbb:
                     continue
-                if _rect_gap(sbb, pra) <= PIN_LABEL_MAX_DIST or _rect_overlap(sbb, cbox, tol=0.0):
+                if _rect_gap(sbb, pra) <= PIN_LABEL_MAX_DIST + 0.01:
                     have = True
                     break
             if have:
@@ -2589,8 +3026,7 @@ def label_connector_pins(session_id: str, data: dict | None = None, apply: bool 
                                 or _hits_any(rect, fixed_rects) \
                                 or _hits_any(rect, placed_rects):
                             continue
-                        near = (_rect_gap(rect, pra) <= PIN_LABEL_MAX_DIST
-                                or _rect_overlap(rect, cbox, tol=0.0))
+                        near = _rect_gap(rect, pra) <= PIN_LABEL_MAX_DIST
                         if not near:
                             continue
                         score = math.hypot(cx - p["x"], cy - p["y"]) + gap * 1.5 + (80.0 if rot else 0.0)
@@ -3017,6 +3453,7 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     _configure(use_4)
     segs, vias, stats, pads, box = _build_router(data, opts)
     failed_nets = [n for n, s in stats.items() if not s["ok"]]
+    failures = _failures_from_stats(stats)
     layout_rounds = []
     # 布局是 AI 的职责：默认不自动挪器件。需要让执行器兜底挪位时，调用方显式传 auto_adjust_layout=True。
     max_layout_rounds = 0 if (incremental or opts.get("auto_adjust_layout", False) is False) else int(opts.get("layout_rounds", 2))
@@ -3024,7 +3461,7 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     crystal_des = opts.get("crystal_designator", "X1")
 
     def _try_layout_adjust(round_no: int) -> bool:
-        nonlocal data, segs, vias, stats, pads, box, failed_nets
+        nonlocal data, segs, vias, stats, pads, box, failed_nets, failures
         _abort_check()
         before = list(failed_nets)
         old_by_des = {c["designator"]: (float(c["x"]), float(c["y"])) for c in data["components"]}
@@ -3043,6 +3480,7 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         if len(new_failed) < len(before):
             segs, vias, stats, pads, box = csegs, cvias, cstats, cpads, cbox
             failed_nets = new_failed
+            failures = _failures_from_stats(stats)
             entry["kept"] = True
             layout_rounds.append(entry)
             return True
@@ -3076,6 +3514,7 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         _configure(True)
         segs, vias, stats, pads, box = _build_router(data, opts)
         failed_nets = [n for n, s in stats.items() if not s["ok"]]
+        failures = _failures_from_stats(stats)
         while failed_nets and rounds_done < max_layout_rounds:
             rounds_done += 1
             if not _try_layout_adjust(rounds_done):
@@ -3131,7 +3570,7 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
             designators = {"count": 0, "error": str(exc)}
     return {"nets": len(stats), "routed_nets": list(stats.keys()),
             "segments": len(segs), "vias": len(vias) + len(stitches),
-            "failed_nets": failed_nets, "emitted": emitted,
+            "failed_nets": failed_nets, "failures": failures, "emitted": emitted,
             "layers": 4 if use_4 else 2, "upgraded_to_4": upgraded,
             "plane_nets": list(opts["plane_nets"]), "power_stubs": len(stubs),
             "power_plane": power_plane,
@@ -3986,7 +4425,8 @@ def _ca_states_feasible(states: dict, box: dict, fixed: set[str] | None = None) 
 def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_ITERS,
              stride: float = CA_STRIDE, apply: bool = False,
              groups: list[dict] | None = None, relations: list[dict] | None = None,
-             fixed: list[str] | None = None, task_id: str | None = None) -> dict:
+             fixed: list[str] | None = None, task_id: str | None = None,
+             progress=None, deadline_at: float | None = None) -> dict:
     """【可选·冷启动建议，不是默认布局路径】用网长+软区域偏好做确定性坐标优化。
 
     布局主决策应由 AI 完成：读 pcb_layout 的器件/焊盘数据 → AI 推理每颗器件该放哪
@@ -3999,8 +4439,30 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
         with _task_scope(task_id):
             return ca_place(session_id, grid_step=grid_step, iterations=iterations,
                             stride=stride, apply=apply, groups=groups, relations=relations,
-                            fixed=fixed, task_id=None)
+                            fixed=fixed, task_id=None, progress=progress,
+                            deadline_at=deadline_at)
     _abort_check()
+    _ca_started = time.monotonic()
+    _ca_last_prog = [0.0]
+
+    def _ca_progress(phase, message, current=None, total=None):
+        if not callable(progress):
+            return
+        now = time.monotonic()
+        if phase != "layout" or now - _ca_last_prog[0] >= 0.5:
+            _ca_last_prog[0] = now
+            try:
+                progress(phase, message, current=current, total=total)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _ca_tick(phase, message, current=None, total=None):
+        _abort_check()
+        if deadline_at is not None and time.time() > float(deadline_at):
+            raise TimeoutError("pcb_ca_place 超过 deadline")
+        _ca_progress(phase, message, current, total)
+
+    _ca_progress("layout", "读取 PCB 器件与板框")
     data = snapshot(session_id)
     box = board_box(session_id)
     if not box:
@@ -4026,10 +4488,11 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
     payload = []
     try:
         for pass_idx in range(CA_PASSES):
-            _abort_check()
+            _ca_tick("layout", f"粗排第 {pass_idx + 1}/{CA_PASSES} 轮", pass_idx, CA_PASSES)
             step = stride if pass_idx == 0 else grid_step
             for unit in units:
-                _abort_check()
+                _ca_tick("layout", f"粗排 {pass_idx + 1}/{CA_PASSES}：{unit['members'][0]}",
+                         pass_idx, CA_PASSES)
                 ds = set(unit["members"])
                 current = [states[d] for d in ds]
                 other_points = _ca_other_points(states, ds)
@@ -4039,7 +4502,8 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
                     if _ca_feasible(current, states, ds, box) else (float("inf"), {})
                 for cand_idx, (dx, dy) in enumerate(_ca_translations(unit, comps, box, step)):
                     if (cand_idx & 31) == 0:
-                        _abort_check()
+                        _ca_tick("layout", f"粗排 {pass_idx + 1}/{CA_PASSES}：{unit['members'][0]}",
+                                 pass_idx, CA_PASSES)
                     members = [_ca_shift_comp(comps[d], dx, dy) for d in ds]
                     if not _ca_feasible(members, states, ds, box):
                         continue
@@ -4058,10 +4522,11 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
                                "dy": round(states[ref]["y"] - comps[ref]["y"], 1)})
 
         for it in range(iterations):
-            _abort_check()
+            _ca_tick("layout", f"微调第 {it + 1}/{iterations} 轮", it, iterations)
             moved = 0
             for unit in units:
-                _abort_check()
+                _ca_tick("layout", f"微调 {it + 1}/{iterations}：{unit['members'][0]}",
+                         it, iterations)
                 ds = set(unit["members"])
                 current = [states[d] for d in ds]
                 if not _ca_feasible(current, states, ds, box):
@@ -4139,6 +4604,8 @@ def ca_place(session_id: str, grid_step: float = CA_GRID, iterations: int = CA_I
     result["remaining_overlaps"] = len(_component_overlaps(after))
     result["conflicts_before"] = {"shorts": len(_pad_conflicts(data)),
                                   "overlaps": len(_component_overlaps(data))}
+    _ca_progress("done", f"候选布局完成（迭代 {len(history)} 轮）", len(history),
+                 max(1, iterations))
     return result
 
 

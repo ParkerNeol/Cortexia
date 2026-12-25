@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"D:/Desktop/Cortexia/cortexia-claude-hooks.py\" --after-message"
+            "command": "python \"E:/Cortexia/cortexia-claude-hooks.py\" --after-message"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python \"D:/Desktop/Cortexia/cortexia-claude-hooks.py\" --guard-repeat-bash"
+            "command": "python \"E:/Cortexia/cortexia-claude-hooks.py\" --guard-repeat-bash"
           }
         ]
       }

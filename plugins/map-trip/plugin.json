@@ -11,17 +11,33 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "city": {"type": "string", "description": "城市名，如 天津"},
+          "city": {
+            "type": "string",
+            "description": "城市名，如 天津"
+          },
           "themes": {
             "type": "array",
-            "items": {"type": "string"},
+            "items": {
+              "type": "string"
+            },
             "description": "主题关键词列表，如 [古文化街, 五大道, 意式风情区, 瓷房子, 天津之眼]"
           },
-          "limit": {"type": "integer", "description": "每个主题取前几个，默认 3"}
+          "limit": {
+            "type": "integer",
+            "description": "每个主题取前几个，默认 3"
+          }
         },
-        "required": ["city", "themes"]
+        "required": [
+          "city",
+          "themes"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "slow"
     },
     {
       "name": "trip_route_legs",
@@ -32,15 +48,42 @@
           "points": {
             "type": "array",
             "description": "有序的点列表，每项 {lng,lat} 或 [lng,lat]",
-            "items": {"type": "object", "properties": {
-              "lng": {"type": "number"}, "lat": {"type": "number"}}}
+            "items": {
+              "type": "object",
+              "properties": {
+                "lng": {
+                  "type": "number"
+                },
+                "lat": {
+                  "type": "number"
+                }
+              }
+            }
           },
-          "mode": {"type": "string", "enum": ["walk", "drive", "transit"], "description": "交通方式，默认 walk"},
-          "city": {"type": "string", "description": "城市名，transit 模式必填"}
+          "mode": {
+            "type": "string",
+            "enum": [
+              "walk",
+              "drive",
+              "transit"
+            ],
+            "description": "交通方式，默认 walk"
+          },
+          "city": {
+            "type": "string",
+            "description": "城市名，transit 模式必填"
+          }
         },
-        "required": ["points"]
+        "required": [
+          "points"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "slow"
     },
     {
       "name": "trip_render_map",
@@ -54,7 +97,9 @@
           },
           "engine": {
             "type": "string",
-            "enum": ["static"],
+            "enum": [
+              "static"
+            ],
             "description": "渲染引擎，当前只支持 static（离线自包含）。默认 static。"
           },
           "out_dir": {
@@ -62,9 +107,19 @@
             "description": "可选，输出目录（相对工作区）。默认 workspace/trips/<date>/"
           }
         },
-        "required": ["trip"]
+        "required": [
+          "trip"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "self"
+      }
     }
   ]
 }

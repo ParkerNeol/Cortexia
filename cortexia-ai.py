@@ -1192,6 +1192,28 @@ def _audit_failure_from_tool(name: str, result) -> tuple[str | None, str | None]
     """
     if not isinstance(result, dict):
         return None, None
+    # 优先读统一封套里的 evidence：v2 工具的验证证据直达交付闸门
+    meta = result.get("_meta")
+    if isinstance(meta, dict):
+        evidence = meta.get("evidence")
+        if isinstance(evidence, list) and evidence:
+            items = [e for e in evidence if isinstance(e, dict)]
+            failed = [e for e in items if e.get("ok") is False]
+            scopes = set()
+            for ev in items:
+                src = str(ev.get("source") or "").lower()
+                if src.startswith("pcb"):
+                    scopes.add("pcb")
+                elif src.startswith("sch"):
+                    scopes.add("sch")
+            if len(scopes) == 1:
+                scope = next(iter(scopes))
+                if failed:
+                    detail = ", ".join(
+                        str(ev.get("summary") or ev.get("source") or "?")
+                        for ev in failed[:8])
+                    return scope, detail
+                return scope, ""
     if name in ("sch_audit", "sch_layout", "sch_route_nets"):
         check = result if name == "sch_audit" else (result.get("check") or {})
         if not isinstance(check, dict):
@@ -1329,12 +1351,28 @@ def _tool_result_text(result, session_id: str = "", tool_name: str = "") -> str:
         from cortexia_spill import spill_text
         from cortexia_workspace import DEFAULT_WORKSPACE
 
-        return spill_text(
+        spilled = spill_text(
             text,
             workspace_root=DEFAULT_WORKSPACE,
             session_id=session_id or "default",
             tool_name=tool_name or "tool",
         )
+        # 落盘路径写进 _meta.artifacts，模型和账本都能知道完整输出在哪
+        if isinstance(result, dict) and "全文已保存到工作区" in spilled:
+            match = re.search(r"全文已保存到工作区 ([^。\s]+)。", spilled)
+            if match:
+                meta = result.get("_meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                    result["_meta"] = meta
+                artifacts = meta.get("artifacts")
+                if not isinstance(artifacts, list):
+                    artifacts = []
+                    meta["artifacts"] = artifacts
+                item = {"kind": "spill", "path": match.group(1)}
+                if item not in artifacts:
+                    artifacts.append(item)
+        return spilled
     except Exception:
         # 落盘不可用时退回截断，保证循环不中断
         return text[:TOOL_RESULT_MAX_CHARS] + "\n... [工具结果已截断]"
@@ -1946,17 +1984,18 @@ def run_tool_loop(
             if executed:
                 fail_streak[name] = (fail_streak.get(name, 0) + 1
                                      if _result_failed(result) else 0)
-            if name in WRITE_TOOLS and "error" not in result:
+            if name in WRITE_TOOLS and not _result_failed(result):
                 write_done = True
             elif (write_done and name in
                   ("read_file", "grep_search", "glob_files", "execute_command")
-                  and "error" not in result):
+                  and not _result_failed(result)):
                 read_after_write = True
             _emit({
                 "type": "tool_result",
                 "tool": name,
-                "ok": "error" not in result,
+                "ok": not _result_failed(result),
                 "preview": _event_preview(result),
+                **_result_event_fields(result),
             })
             if result.get("aborted"):
                 return cortexia_abort.abort_message(task_id or None), trace
@@ -2287,12 +2326,43 @@ def _prune_message(item: dict) -> dict:
 
 
 def _result_failed(result) -> bool:
-    """工具结果算不算失败：插件 _fail 返回 ok=False 且带 error；工作区工具带 error。"""
+    """工具结果算不算失败（未完成）：优先看统一封套 _meta.status。
+
+    success / running 才算成功；partial / failed / aborted / timeout /
+    budget_exceeded 都算未完成（aborted 仍按旧语义不算失败连击）。
+    没有 _meta 的旧结果退回看 error / ok。
+    """
     if not isinstance(result, dict):
         return False
     if result.get("aborted"):
         return False
+    meta = result.get("_meta")
+    if isinstance(meta, dict):
+        status = str(meta.get("status") or "").strip().lower()
+        if status:
+            return status not in ("success", "running")
     return bool(result.get("error")) or result.get("ok") is False
+
+
+def _result_event_fields(result) -> dict:
+    """从 _meta 里摘出流式 tool_result 事件要带的字段。"""
+    if not isinstance(result, dict):
+        return {}
+    meta = result.get("_meta")
+    if not isinstance(meta, dict):
+        return {}
+    evidence = meta.get("evidence")
+    evidence_ok = None
+    if isinstance(evidence, list) and evidence:
+        evidence_ok = all(
+            bool(e.get("ok")) for e in evidence if isinstance(e, dict))
+    return {
+        "run_id": meta.get("run_id") or "",
+        "status": meta.get("status") or "",
+        "duration_ms": meta.get("duration_ms") or 0,
+        "summary": meta.get("summary") or "",
+        "evidence_ok": evidence_ok,
+    }
 
 
 def _repeat_reminder(repeat_counts: dict, tool_name: str, tool_input: dict) -> tuple[int, str]:
@@ -7906,7 +7976,16 @@ def cmd_tool(args, vault_dir) -> None:
             payload = tool_api.list_tools()
         elif action == "describe":
             payload = tool_api.describe_tool(args.name)
-        else:
+        elif action == "runs":
+            payload = tool_api.recent_runs(
+                limit=int(getattr(args, "limit", 20) or 20),
+                status=str(getattr(args, "status", "") or ""),
+                since=str(getattr(args, "since", "") or ""),
+            )
+        elif action == "check":
+            payload = tool_api.run_check(
+                strict=bool(getattr(args, "strict", False)))
+        elif action == "invoke":
             raw = ""
             if getattr(args, "file", None):
                 try:
@@ -7933,6 +8012,10 @@ def cmd_tool(args, vault_dir) -> None:
                     getattr(args, "session", "") or "",
                     vault_dir,
                 )
+        else:
+            raise tool_api.ToolError(
+                "UNKNOWN_ACTION", f"未知 tool 子命令: {action}",
+                "可用: list / describe / invoke / runs / check", exit_code=2)
     except tool_api.ToolError as exc:
         sys.stderr.write(
             json.dumps(exc.to_dict(), ensure_ascii=False) + "\n")
@@ -7945,6 +8028,8 @@ def cmd_tool(args, vault_dir) -> None:
         sys.exit(130)
 
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    if action == "check" and not payload.get("ok"):
+        sys.exit(1)
 
 
 def cmd_privacy(args, vault_dir) -> None:
@@ -8452,6 +8537,13 @@ def main() -> None:
                        help="从文件读取 JSON 参数")
     tl_iv.add_argument("--session", "-s", default="",
                        help="会话 ID（memory_open 需要）")
+    tl_runs = tl_sub.add_parser("runs", help="查看最近工具调用账本（.cortexia/tool_runs.jsonl）")
+    tl_runs.add_argument("--limit", type=int, default=20, help="返回条数，默认 20")
+    tl_runs.add_argument("--status", default="", help="只看某个 status，如 partial / failed")
+    tl_runs.add_argument("--since", default="", help="起始时间（ISO 前缀比较）")
+    tl_ck = tl_sub.add_parser("check", help="校验工具 manifest、legacy 统计与写工具 verify")
+    tl_ck.add_argument("--strict", action="store_true",
+                       help="警告也算失败（legacy 工具始终算失败）")
     tl.set_defaults(func=cmd_tool, tool_command="list")
 
     # privacy: 出网隐私遮罩（本地脱敏，值不落盘）

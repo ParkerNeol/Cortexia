@@ -26,7 +26,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
         task = str(args.get("task") or "").strip()
         if not task:
             return {"ok": False, "error": "缺少 task（任务描述）"}
-        return ext.dispatch(
+        result = ext.dispatch(
             task,
             platform=str(args.get("platform") or "codebuddy"),
             cwd=args.get("cwd"),
@@ -37,6 +37,20 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             root=root,
             session_id=str(getattr(ctx, "session_id", "") or ""),
         )
+        if isinstance(result, dict) and result.get("ok") and result.get("run_id"):
+            run_id = str(result["run_id"])
+            try:
+                import cortexia_jobs as jobs
+                job = jobs.register_external(
+                    run_id, root,
+                    session_id=str(getattr(ctx, "session_id", "") or ""),
+                    task_id=str(getattr(ctx, "task_id", "") or ""),
+                    tool="ext_dispatch")
+                result["job_id"] = run_id
+                result["job_status"] = (job or {}).get("status", "running")
+            except Exception:  # noqa: BLE001 - job 登记失败不影响派发
+                result.setdefault("job_id", run_id)
+        return result
 
     if tool_name == "ext_status":
         run_id = str(args.get("run_id") or "").strip() or None
@@ -45,6 +59,7 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             run = data["run"]
             return {
                 "ok": True,
+                "job_id": run.get("id"),
                 "run": {
                     "id": run.get("id"),
                     "platform": run.get("platform"),
@@ -83,6 +98,16 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
         run_id = str(args.get("run_id") or "").strip()
         if not run_id:
             return {"ok": False, "error": "缺少 run_id"}
-        return ext.cancel(run_id, root=root)
+        try:
+            import cortexia_jobs as jobs
+            res = jobs.cancel(run_id, root)
+        except Exception:  # noqa: BLE001 - job 层异常退回直接取消
+            res = None
+        if not isinstance(res, dict):
+            res = ext.cancel(run_id, root=root)
+        if isinstance(res, dict):
+            res.setdefault("run_id", run_id)
+            res.setdefault("job_id", run_id)
+        return res
 
     return {"ok": False, "error": f"external-agent 不认识工具: {tool_name}"}

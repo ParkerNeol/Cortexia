@@ -11,13 +11,29 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "place": {"type": "string", "description": "地点，如「天津」或「天津 南开区」"},
-          "city": {"type": "string", "description": "上级城市，可空；place 已经是城市时不填"},
-          "days": {"type": "integer", "description": "看几天，1-4，默认 3"}
+          "place": {
+            "type": "string",
+            "description": "地点，如「天津」或「天津 南开区」"
+          },
+          "city": {
+            "type": "string",
+            "description": "上级城市，可空；place 已经是城市时不填"
+          },
+          "days": {
+            "type": "integer",
+            "description": "看几天，1-4，默认 3"
+          }
         },
-        "required": ["place"]
+        "required": [
+          "place"
+        ]
       },
-      "risk": "readonly"
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
     }
   ]
 }

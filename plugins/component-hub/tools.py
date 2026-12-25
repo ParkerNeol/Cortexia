@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -49,8 +50,11 @@ def _ok(**payload) -> dict:
     return {"ok": True, **payload}
 
 
-def _fail(message: str) -> dict:
-    return {"ok": False, "error": message}
+def _fail(message: str, code: str = "") -> dict:
+    out = {"ok": False, "error": message}
+    if code:
+        out["error_code"] = code
+    return out
 
 
 class _ServiceError(RuntimeError):
@@ -231,7 +235,14 @@ def _codes(args: dict) -> list[str]:
     return [str(c).strip() for c in raw if str(c).strip()]
 
 
-def execute(tool_name: str, args: dict, ctx) -> dict:
+_WRITE_TOOLS = {
+    "ch_add", "ch_update", "ch_delete", "ch_bulk", "ch_checkout", "ch_inbound",
+    "ch_import_order", "ch_import_xlsx", "ch_settings_set", "ch_credentials",
+    "ch_export", "ch_lcsc_bom_submit", "ch_lcsc_enquiry", "ch_lcsc_pre_order",
+}
+
+
+def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
     args = args or {}
     try:
         if tool_name == "ch_status":
@@ -559,6 +570,98 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
 
         return _fail(f"未知工具: {tool_name}")
     except _ServiceError as exc:
-        return _fail(f"component-hub 服务不可用: {exc}")
+        msg = str(exc)
+        code = "TIMEOUT" if ("timed out" in msg.lower() or "超时" in msg) else "EXTERNAL_UNAVAILABLE"
+        return _fail(f"component-hub 服务不可用: {exc}", code)
     except Exception as exc:  # noqa: BLE001
         return _fail(f"{type(exc).__name__}: {exc}")
+
+
+def _classify_error(message: str) -> str:
+    text = str(message or "")
+    low = text.lower()
+    if any(k in text for k in ("HTTP 409", "HTTP 423", "HTTP 429")) or any(
+            k in low for k in ("busy", "locked", "in use")) or any(
+            k in text for k in ("占用", "正在执行", "忙碌")):
+        return "BUSY"
+    if "HTTP 5" in text:
+        return "EXTERNAL_ERROR"
+    return ""
+
+
+def _finalize(tool_name: str, result: dict, ctx) -> dict:
+    import cortexia_tool_runtime as tool_runtime
+
+    if not isinstance(result, dict):
+        return {"ok": False, "error": f"{tool_name} 返回格式异常",
+                "error_code": "INTERNAL"}
+    if result.get("ok"):
+        evidence: list[dict] = []
+        artifacts: list[dict] = []
+        status = "success"
+        summary = f"{tool_name} 完成"
+        if tool_name == "ch_export" and result.get("path"):
+            rel = str(result["path"])
+            try:
+                target = _root(ctx) / rel
+                size = target.stat().st_size
+                ok = size > 0
+            except OSError:
+                size, ok = 0, False
+            evidence.append({"kind": "file", "ok": ok, "path": rel, "bytes": size})
+            artifacts.append({"kind": "file", "path": rel, "bytes": size})
+            if not ok:
+                status = "partial"
+                result["ok"] = False
+                result["error_code"] = "VERIFY_FAILED"
+                result["error"] = f"导出文件不存在或为空: {rel}"
+                summary = result["error"]
+            else:
+                summary = f"已导出 {rel}（{size} 字节）"
+        else:
+            evidence.append({"kind": "self", "ok": True, "tool": tool_name,
+                             "service": "component-hub"})
+        result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status=status, summary=summary[:200], evidence=evidence,
+            artifacts=artifacts)
+    else:
+        msg = str(result.get("error") or f"{tool_name} 失败")
+        code = str(result.get("error_code") or "").strip()
+        if not code:
+            code = tool_runtime.infer_error_code(msg) or _classify_error(msg) or "INTERNAL"
+        if code == "INTERNAL":
+            code = _classify_error(msg) or "INTERNAL"
+        result["error_code"] = code
+        result[tool_runtime.META_KEY] = tool_runtime.make_meta(
+            status="timeout" if code == "TIMEOUT" else "failed",
+            summary=msg[:200],
+            evidence=[{"kind": "self", "ok": False, "tool": tool_name,
+                       "error_code": code}],
+            error={"category": tool_runtime.error_info(code)["category"],
+                   "retryable": tool_runtime.error_info(code)["retryable"],
+                   "reason": msg[:500]})
+    return result
+
+
+def execute(tool_name: str, args: dict, ctx) -> dict:
+    import cortexia_tool_runtime as tool_runtime
+
+    args = args or {}
+    try:
+        lock_timeout = 5.0
+        try:
+            rem = ctx.remaining_ms()
+            if rem is not None:
+                lock_timeout = max(0.05, min(5.0, rem / 1000.0))
+        except Exception:
+            pass
+        lock_cm = (ctx.lock("component-hub:write", mode="exclusive", timeout_s=lock_timeout)
+                   if tool_name in _WRITE_TOOLS and hasattr(ctx, "lock")
+                   else contextlib.nullcontext())
+        with lock_cm:
+            result = _execute_inner(tool_name, args, ctx)
+    except tool_runtime.ResourceBusy as exc:
+        result = _fail(f"component-hub 正被占用: {exc}", "BUSY")
+    except Exception as exc:  # noqa: BLE001
+        result = _fail(f"{type(exc).__name__}: {exc}", "INTERNAL")
+    return _finalize(tool_name, result, ctx)

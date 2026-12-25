@@ -11,52 +11,148 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "name": {"type": "string", "description": "触发器名称，不超过 40 字"},
-          "code": {"type": "string", "description": "Python 脚本全文，必须定义 check(ctx)"},
-          "message": {"type": "string", "description": "命中时推送的文案，可用 {value} 和 {detail}"},
-          "fire_once": {"type": "boolean", "description": "命中一次后是否停用，默认 true"},
-          "interval_seconds": {"type": "integer", "description": "多久检查一次，默认 300 秒，最小 30"},
-          "cooldown_seconds": {"type": "integer", "description": "重复触发的最小间隔秒数，默认 0"}
+          "name": {
+            "type": "string",
+            "description": "触发器名称，不超过 40 字"
+          },
+          "code": {
+            "type": "string",
+            "description": "Python 脚本全文，必须定义 check(ctx)"
+          },
+          "message": {
+            "type": "string",
+            "description": "命中时推送的文案，可用 {value} 和 {detail}"
+          },
+          "fire_once": {
+            "type": "boolean",
+            "description": "命中一次后是否停用，默认 true"
+          },
+          "interval_seconds": {
+            "type": "integer",
+            "description": "多久检查一次，默认 300 秒，最小 30"
+          },
+          "cooldown_seconds": {
+            "type": "integer",
+            "description": "重复触发的最小间隔秒数，默认 0"
+          }
         },
-        "required": ["name", "code"]
+        "required": [
+          "name",
+          "code"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "trigger_list"
+        ]
+      },
+      "resource": "trigger"
     },
     {
       "name": "trigger_list",
       "description": "列出所有条件触发器及其状态、脚本全文，供用户审阅。用户问「我设了哪些触发器」「那个链尾提醒还在吗」时用。",
-      "input_schema": {"type": "object", "properties": {}, "required": []},
-      "risk": "readonly"
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast"
     },
     {
       "name": "trigger_approve",
       "description": "批准并启用一条 pending 触发器。用户看过脚本并明确同意后调用。",
       "input_schema": {
         "type": "object",
-        "properties": {"id": {"type": "string", "description": "触发器 id"}},
-        "required": ["id"]
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "触发器 id"
+          }
+        },
+        "required": [
+          "id"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "trigger_list"
+        ]
+      },
+      "resource": "trigger"
     },
     {
       "name": "trigger_cancel",
       "description": "取消一条触发器。用户说「不用盯着了」时用。",
       "input_schema": {
         "type": "object",
-        "properties": {"id": {"type": "string", "description": "触发器 id"}},
-        "required": ["id"]
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "触发器 id"
+          }
+        },
+        "required": [
+          "id"
+        ]
       },
-      "risk": "normal"
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "trigger_list"
+        ]
+      },
+      "resource": "trigger"
     },
     {
       "name": "trigger_run_now",
       "description": "立即执行一次脚本并返回结果，不推送。用来验证脚本写得对不对，可在批准前调用。",
       "input_schema": {
         "type": "object",
-        "properties": {"id": {"type": "string", "description": "触发器 id"}},
-        "required": ["id"]
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "触发器 id"
+          }
+        },
+        "required": [
+          "id"
+        ]
       },
-      "risk": "high"
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": {
+        "kind": "self"
+      },
+      "resource": "trigger"
     }
   ]
 }

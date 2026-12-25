@@ -1,0 +1,33 @@
+{
+  "name": "tool-undo",
+  "version": "0.1.0",
+  "description": "通用撤销：按 run_id 或 undo token 从工具账本找到快照并调用对应的恢复工具（PCB 转 pcb_rollback）",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "tool_undo",
+      "description": "撤销一次写工具调用：传 run_id 或 _meta.undo.token，从工具账本（.cortexia/tool_runs.jsonl）找到留底并分发恢复工具（PCB 快照走 pcb_rollback(to=token)）。可传 dry_run=true 只预览将调用的恢复工具。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "run_id": {"type": "string", "description": "要撤销的工具调用 run_id（工具结果 _meta.run_id）"},
+          "token": {"type": "string", "description": "撤销 token（_meta.undo.token / backup.id），或 last / baseline"},
+          "session_id": {"type": "string", "description": "可选：EDA 编辑器会话 id；不传自动选可见会话"},
+          "dry_run": {"type": "boolean", "description": "只返回将执行的恢复动作，不真正恢复"}
+        },
+        "required": []
+      },
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "eda",
+      "verify": {"kind": "self", "require": ["restore_result_ok"]},
+      "cost_hint": "normal"
+    }
+  ]
+}

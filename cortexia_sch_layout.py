@@ -12,11 +12,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import hashlib
 import heapq
 import json
 import math
 import subprocess
+import time
 from pathlib import Path
 
 DEFAULT_EXE = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
@@ -77,6 +80,44 @@ def _exe() -> str:
     return DEFAULT_EXE
 
 
+# 工具运行时钩子（由 eda 插件在调用前设置）：允许进度上报 / 取消 / deadline
+_RUNTIME: contextvars.ContextVar = contextvars.ContextVar("sch_layout_runtime", default=None)
+
+
+@contextlib.contextmanager
+def tool_scope(abort_check=None, progress=None, deadline_at=None):
+    token = _RUNTIME.set({"abort": abort_check, "progress": progress,
+                          "deadline_at": deadline_at})
+    try:
+        yield
+    finally:
+        _RUNTIME.reset(token)
+
+
+def _hook_check() -> None:
+    hooks = _RUNTIME.get() or {}
+    abort = hooks.get("abort")
+    if callable(abort):
+        abort()
+    deadline = hooks.get("deadline_at")
+    if deadline is not None:
+        try:
+            if time.time() > float(deadline):
+                raise TimeoutError("sch_layout 超过 deadline")
+        except (TypeError, ValueError):
+            pass
+
+
+def _hook_progress(phase: str, message: str = "", current=None, total=None, **detail) -> None:
+    hooks = _RUNTIME.get() or {}
+    fn = hooks.get("progress")
+    if callable(fn):
+        try:
+            fn(phase, message, current=current, total=total, **detail)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _invoke(session_id: str, code: str, args: dict | None = None,
             timeout_ms: int = 120000) -> dict:
     exe = _exe()
@@ -86,11 +127,55 @@ def _invoke(session_id: str, code: str, args: dict | None = None,
            "--timeout", str(timeout_ms)]
     if args is not None:
         cmd += ["--args", json.dumps(args, ensure_ascii=False)]
-    proc = subprocess.run(
-        cmd, input=code.encode("utf-8"), capture_output=True,
-        timeout=timeout_ms / 1000.0 + 60,
-    )
-    raw = proc.stdout.decode("utf-8", "replace").strip()
+    hooks = _RUNTIME.get() or {}
+    if hooks.get("abort") or hooks.get("progress") or hooks.get("deadline_at") is not None:
+        _hook_check()
+        proc_obj = subprocess.Popen(cmd, stdin=subprocess.PIPE if code is not None else None,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        data = code.encode("utf-8")
+        started = time.time()
+        last_progress = 0.0
+        limit = time.time() + timeout_ms / 1000.0 + 60
+        try:
+            while True:
+                try:
+                    out_b, err_b = proc_obj.communicate(input=data if data else None, timeout=0.2)
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None
+                    _hook_check()
+                    now = time.time()
+                    if now - last_progress >= 2.0:
+                        last_progress = now
+                        _hook_progress("waiting", f"等待 lceda-pro 响应（已等 {now - started:.0f}s）")
+                    if now > limit:
+                        proc_obj.kill()
+                        try:
+                            proc_obj.communicate(timeout=5)
+                        except Exception:
+                            pass
+                        raise TimeoutError(f"lceda-pro 命令超时（{timeout_ms} ms）")
+        except BaseException:
+            try:
+                proc_obj.kill()
+            except OSError:
+                pass
+            try:
+                proc_obj.communicate(timeout=5)
+            except Exception:
+                pass
+            raise
+        raw = out_b.decode("utf-8", "replace").strip()
+        err_text = err_b.decode("utf-8", "replace").strip()
+        returncode = proc_obj.returncode
+    else:
+        proc = subprocess.run(
+            cmd, input=code.encode("utf-8"), capture_output=True,
+            timeout=timeout_ms / 1000.0 + 60,
+        )
+        raw = proc.stdout.decode("utf-8", "replace").strip()
+        err_text = proc.stderr.decode("utf-8", "replace").strip()
+        returncode = proc.returncode
     envelope = None
     for line in reversed(raw.splitlines()):
         line = line.strip()
@@ -101,8 +186,7 @@ def _invoke(session_id: str, code: str, args: dict | None = None,
             except ValueError:
                 continue
     if envelope is None:
-        err = proc.stderr.decode("utf-8", "replace").strip()
-        raise RuntimeError(f"lceda-pro 返回非 JSON: {(raw or err)[:400]}")
+        raise RuntimeError(f"lceda-pro 返回非 JSON: {(raw or err_text)[:400]}")
     if not envelope.get("ok"):
         error = envelope.get("error") or {}
         raise RuntimeError(f"{error.get('code')}: {error.get('message')}")
@@ -2162,6 +2246,8 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
                      draw_frames: bool = True, verify: bool = True,
                      wire_first: bool = True, auto_nc: bool = True,
                      timeout_ms: int = 300000) -> dict:
+    _hook_check()
+    _hook_progress("layout", "读取原理图并规划布局")
     data = read_schematic(session_id, schematic, page)
     components, labels = prepare_components(data)
     if not components:
@@ -2187,6 +2273,7 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
     candidates = ([page_size] if page_size in SHEET_SIZES
                   else SHEET_ORDER[SHEET_ORDER.index(current_size):])
     for size in candidates:
+        _hook_check()
         sw, sh = SHEET_SIZES[size]
         cap = max(400.0, sw - 2 * SHEET_MARGIN)
         usable_w = min(float(sheet_width), cap) if sheet_width else cap
@@ -2263,6 +2350,7 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
         "delete_rectangles": delete_rectangles,
         "delete_texts": delete_texts,
     }
+    _hook_progress("apply", "写入重布线结果")
     result, errors = _apply_plan(session_id, payload, key, timeout_ms)
     summary["ok"] = not errors
     summary["errors"] = errors
@@ -2270,6 +2358,7 @@ def layout_schematic(session_id: str, groups: list[dict] | None = None,
     if errors:
         summary["warnings"].append(f"有 {len(errors)} 步执行失败，请看 errors")
     if verify and not errors:
+        _hook_progress("verify", "验收审计原理图")
         _verify_summary(session_id, schematic, page, summary)
     return summary
 
@@ -2278,6 +2367,8 @@ def route_nets(session_id: str, schematic: str | None = None, page: str | None =
                apply: bool = True, wire_first: bool = True, auto_nc: bool = True,
                verify: bool = True, timeout_ms: int = 300000) -> dict:
     """不移动器件，只按现有网络重新生成导线 / 电源地符号 / 标签 / 非连接。"""
+    _hook_check()
+    _hook_progress("route", "读取原理图并规划网络连线")
     data = read_schematic(session_id, schematic, page)
     components, labels = prepare_components(data)
     if not components:
@@ -2329,12 +2420,14 @@ def route_nets(session_id: str, schematic: str | None = None, page: str | None =
         "delete_rectangles": [],
         "delete_texts": [],
     }
+    _hook_progress("apply", "写入原理图布局与连线")
     result, errors = _apply_plan(session_id, payload, None, timeout_ms)
     summary["ok"] = not errors
     summary["errors"] = errors
     if errors:
         summary["warnings"].append(f"有 {len(errors)} 步执行失败，请看 errors")
     if verify and not errors:
+        _hook_progress("verify", "验收审计原理图")
         _verify_summary(session_id, schematic, page, summary)
     return summary
 
