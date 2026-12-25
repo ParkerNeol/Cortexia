@@ -91,7 +91,8 @@ def test_eval_baseline_compare():
 def test_health_check_includes_tool_check():
     report = rt.check_tool_runtime(strict=True)
     text = health.format_tool_check(report)
-    assert "[工具校验]" in text and "v2=234/234" in text and "通过" in text, text
+    expect = f"v2={report['total']}/{report['total']}"
+    assert "[工具校验]" in text and expect in text and "通过" in text, text
     legacy = health.format_tool_check({
         "ok": False, "v2": 1, "total": 3, "legacy": 2,
         "legacy_tools": ["old_a", "old_b"], "problems": ["missing verify: foo"],
@@ -117,7 +118,7 @@ def test_health_check_includes_tool_check():
     finally:
         health.HealthCheck = orig
     out = buf.getvalue()
-    assert "[工具校验]" in out and "v2=234/234" in out, out[-500:]
+    assert "[工具校验]" in out and expect in out, out[-500:]
     print("  [OK] health-check 输出包含 tool check 摘要")
 
 

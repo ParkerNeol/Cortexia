@@ -779,6 +779,9 @@ EAGER_PLUGIN_TOOLS = {
     "course_import", "course_list",
     "hw_devices", "hw_status", "hw_command",
     "ch_status", "ch_search", "ch_low_stock",
+    "task_create", "task_plan", "task_status", "task_checkpoint", "task_resume",
+    "task_complete", "task_verify", "task_block", "task_cancel", "task_note",
+    "task_evidence", "task_milestone", "task_list",
 }
 
 
@@ -1584,6 +1587,11 @@ def _tool_system_prompt(bundle: CapabilityBundle, skills: dict | None = None,
             "先用只读工具把情况摸清楚，然后调用 exit_plan_mode 提交完整计划"
             "（说明要做什么、改哪些文件、按什么顺序）。用户批准后才能开始执行。"
         )
+    try:
+        import cortexia_task_runtime as _task_rt
+        prompt += "\n\n" + _task_rt.attach_task_tools_prompt()
+    except Exception:
+        pass
     catalog = skill_catalog_prompt(skills)
     if catalog:
         prompt += "\n\n" + catalog
@@ -1734,6 +1742,23 @@ def _process_chat_inner(message: str, history: list | None = None,
                       f"{round(decision.confidence * 100)}%"
                       + (" · 续接" if decision.conversational else ""),
         })
+
+    # 长程任务：已有活动任务就挂上；强长任务信号自动建一个，后续每步注入简报。
+    task_rt = None
+    active_task = None
+    auto_created_task = False
+    if tools:
+        try:
+            import cortexia_task_runtime as _task_rt
+            task_rt = _task_rt
+            active_task, auto_created_task = _task_rt.attach_for_chat(
+                message, session_id=session_id, mode=mode, root=VAULT_DIR)
+            if active_task is not None and emit is not None:
+                emit({"type": "task_state", "task": _task_rt.public_task(active_task)})
+        except Exception:
+            task_rt = None
+            active_task = None
+            auto_created_task = False
 
     memory_stats: dict = {}
     # 分词、分面这两次 LLM 调用只依赖用户原话，先并发跑起来，语义召回同时进行
@@ -2090,6 +2115,17 @@ def _process_chat_inner(message: str, history: list | None = None,
                 result = ctx.execute_one(name, tool_input)
                 if isinstance(result, dict):
                     _add_path_hint(name, result)
+            if (task_rt is not None and isinstance(result, dict)
+                    and name.startswith("task_")):
+                try:
+                    snap = result.get("task")
+                    if not snap:
+                        cur = task_rt.active_task(session_id=session_id, root=VAULT_DIR)
+                        snap = task_rt.public_task(cur) if cur else None
+                    if snap and emit is not None:
+                        emit({"type": "task_state", "task": snap})
+                except Exception:
+                    pass
             trace.append({"tool": name, "input": tool_input, "result": result})
             return result
 
@@ -2223,6 +2259,64 @@ def _process_chat_inner(message: str, history: list | None = None,
                                         {"type": "text", "text": hint}]
                 else:
                     loop_user_prompt = f"{loop_user_prompt}\n\n{hint}"
+            task_kwargs = {}
+            if task_rt is not None:
+                def _current_task():
+                    try:
+                        return task_rt.active_task(session_id=session_id, root=VAULT_DIR)
+                    except Exception:
+                        return None
+
+                def _task_engaged(cur):
+                    # 系统自动建但还没拆计划的任务不算真正进入任务流程：
+                    # 不注入简报、不跑看门狗、不触发完成闸门，避免普通长问题被当成任务。
+                    if not cur:
+                        return False
+                    if (cur.get("auto_created") and cur.get("status") == "planning"
+                            and not cur.get("milestones")
+                            and not cur.get("acceptance")
+                            and not cur.get("checkpoints")):
+                        return False
+                    return True
+
+                def _task_brief():
+                    cur = _current_task()
+                    if not _task_engaged(cur):
+                        return ""
+                    return task_rt.render_brief(cur)
+
+                def _task_observe(name, result):
+                    cur = _current_task()
+                    if not _task_engaged(cur):
+                        return {}
+                    return task_rt.observe_tool_result(
+                        cur["id"], name, result, root=VAULT_DIR)
+
+                def _task_gate():
+                    cur = _current_task()
+                    if not _task_engaged(cur):
+                        return {}
+                    return task_rt.completion_report(cur, root=VAULT_DIR)
+
+                def _task_checkpoint(reason):
+                    cur = _current_task()
+                    if _task_engaged(cur):
+                        return task_rt.checkpoint_task(
+                            cur["id"], summary=reason, root=VAULT_DIR)
+                    return None
+
+                task_kwargs = {
+                    "task_brief_fn": _task_brief,
+                    "task_observe_fn": _task_observe,
+                    "task_gate_fn": _task_gate,
+                    "task_checkpoint_fn": _task_checkpoint,
+                }
+                if active_task is not None:
+                    budget = task_rt.budget_for_loop(active_task)
+                    if any(budget.values()):
+                        task_kwargs["task_budget"] = budget
+                    if budget.get("max_tool_calls"):
+                        task_kwargs["max_tool_calls"] = budget["max_tool_calls"]
             response, tool_trace = cx.run_tool_loop(
                 cfg,
                 loop_prompt,
@@ -2234,12 +2328,27 @@ def _process_chat_inner(message: str, history: list | None = None,
                 on_event=emit,
                 requires_vision=requires_vision,
                 task_id=task_id,
+                **task_kwargs,
             )
         except Exception as exc:
             traceback.print_exc()
             response, tool_trace = f"处理出错: {exc}", []
         if trace:
             print(f"  [tools] {', '.join(item['tool'] for item in trace)}", flush=True)
+        # 自动建的任务如果这一轮完全没进入任务流程，撤掉，避免污染后续会话
+        if auto_created_task and task_rt is not None:
+            try:
+                cur = task_rt.get_task(active_task["id"], root=VAULT_DIR)
+                # 自动建的任务只要这轮结束时还没进入计划（仍是 planning），就撤掉，
+                # 避免普通长问题在会话里留下一个永不结束的活动任务。
+                if cur and cur.get("status") == "planning":
+                    cur = task_rt.cancel_task(
+                        cur["id"], "自动创建但未进入任务计划流程", root=VAULT_DIR)
+                    if emit is not None and cur is not None:
+                        emit({"type": "task_state",
+                              "task": task_rt.public_task(cur)})
+            except Exception:
+                pass
         # 工具路径只查复述/垫场/emoji，不查长度（回答常含代码）
         response = _post_check(response, message, _style_level(message), strict=False)
     else:

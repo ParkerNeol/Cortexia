@@ -195,6 +195,15 @@ function ProcessList({ events }: { events: LiveEvent[] }) {
               {event.message ? ` · ${event.message}` : ''}
             </span>
           )}
+          {event.type === 'task_state' && event.task && (
+            <span className="text-[#c792ea]">
+              ▣ 任务 {event.task.id} · {event.task.status}
+              {event.task.gate?.summary ? ` · ${event.task.gate.summary}` : ''}
+              {typeof event.task.no_progress_steps === 'number' && event.task.no_progress_steps > 0
+                ? ` · 无进展 ${event.task.no_progress_steps} 步`
+                : ''}
+            </span>
+          )}
         </li>
       ))}
     </ul>

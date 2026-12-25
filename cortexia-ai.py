@@ -1283,6 +1283,17 @@ _VERIFY_NUDGE = (
     "写入工具已成功返回。现在必须回读改动点：用 read_file / grep_search，"
     "或用 execute_command 跑 git diff，确认内容真的落盘，再回答用户。"
 )
+_TASK_BUDGET_NUDGE = (
+    "任务的执行预算已用尽。不要再开新的探索或大批量操作；"
+    "先把当前进展、产物路径、未完成项和下一步写入 task_checkpoint，"
+    "再基于已有结果给用户一个清楚的阶段汇报。"
+)
+_TASK_CONTINUE_NUDGE = (
+    "任务闸门拦截：任务还没有通过验收，不能现在结束。未完成项：{remaining}。"
+    "按任务简报继续做：完成一个里程碑就 task_checkpoint；"
+    "如果确实被外部条件阻塞，调用 task_block 说明缺什么；"
+    "只有 task_verify / task_complete 通过后才能把完成当最终答案。"
+)
 _HW_UNRESOLVED_NUDGE = (
     "审计还有未通过的项：{detail}。不要带着未解决项交付。"
     "继续找办法修：原理图问题优先重跑 sch_layout / sch_route_nets（跨分区信号改用网络标签、"
@@ -1768,6 +1779,12 @@ def run_tool_loop(
     requires_vision: bool = False,
     task_id: str = "",
     background: bool = False,
+    max_tool_calls: int | None = None,
+    task_brief_fn=None,
+    task_observe_fn=None,
+    task_gate_fn=None,
+    task_checkpoint_fn=None,
+    task_budget: dict | None = None,
 ) -> tuple[str, list]:
     """模型自主调用工具的多轮循环。
 
@@ -1812,6 +1829,17 @@ def run_tool_loop(
     max_calls = int(loop_cfg.get("max_tool_calls") or MAX_TOOL_CALLS_PER_TURN)
     if loop_cfg.get("max_steps"):
         max_steps = int(loop_cfg["max_steps"])
+    if max_tool_calls is not None:
+        max_calls = max(1, int(max_tool_calls))
+    task_budget = task_budget or {}
+    if task_budget.get("max_steps"):
+        max_steps = max(max_steps, int(task_budget["max_steps"]))
+    if task_budget.get("max_tool_calls"):
+        max_calls = max(max_calls, int(task_budget["max_tool_calls"]))
+    task_wall_limit = float(task_budget.get("max_wall_seconds") or 0)
+    loop_started = time.monotonic()
+    task_gate_nudges = 0
+    task_compact_checkpointed = False
     total_calls = 0
     budget_hit = False
     requires_delivery = (False if background else _requires_delivery(user_prompt))
@@ -1863,6 +1891,21 @@ def run_tool_loop(
                 return cortexia_abort.abort_message(task_id or None), trace
         except Exception:
             pass
+        if task_wall_limit and time.monotonic() - loop_started > task_wall_limit:
+            if task_checkpoint_fn:
+                try:
+                    task_checkpoint_fn("任务时间预算耗尽，自动保存检查点")
+                except Exception:
+                    pass
+            messages.append({"role": "user", "content": _TASK_BUDGET_NUDGE})
+            break
+        if (task_checkpoint_fn and not task_compact_checkpointed
+                and len(str(messages)) > TOOL_LOOP_CONTEXT_BUDGET // 3):
+            try:
+                task_checkpoint_fn("上下文压缩前自动检查点")
+                task_compact_checkpointed = True
+            except Exception:
+                pass
         messages = _clear_old_tool_results(messages)
         messages = _compact_tool_messages(cfg, messages)
         try:
@@ -1872,9 +1915,17 @@ def run_tool_loop(
             _lm.set_stage(f"工具循环 第{step}步")
         except Exception:
             _lm = None
+        step_system_prompt = system_prompt
+        if task_brief_fn is not None:
+            try:
+                brief = task_brief_fn() or ""
+            except Exception:
+                brief = ""
+            if brief:
+                step_system_prompt = f"{system_prompt}\n\n{brief}"
         try:
             text, calls, error = call_llm_with_tools(
-                cfg, system_prompt, messages, tools,
+                cfg, step_system_prompt, messages, tools,
                 requires_vision=requires_vision,
                 backend_name=loop_backend, model=loop_model)
         finally:
@@ -1926,7 +1977,34 @@ def run_tool_loop(
                 messages.append({"role": "assistant", "content": text})
                 messages.append({"role": "user", "content": _DELIVERY_NUDGE})
                 continue
+            task_gate = {}
+            if task_gate_fn is not None and not background and not _needs_clarification(text):
+                try:
+                    task_gate = task_gate_fn() or {}
+                except Exception:
+                    task_gate = {}
+                if (task_gate and not task_gate.get("ready")
+                        and task_gate.get("should_continue")
+                        and task_gate_nudges < 2):
+                    task_gate_nudges += 1
+                    if task_checkpoint_fn is not None:
+                        try:
+                            task_checkpoint_fn("任务闸门触发：继续执行未完成项")
+                        except Exception:
+                            pass
+                    messages.append({"role": "assistant", "content": text})
+                    remaining = "；".join((task_gate.get("remaining") or [])[:8])
+                    messages.append({
+                        "role": "user",
+                        "content": _TASK_CONTINUE_NUDGE.format(
+                            remaining=remaining or task_gate.get("summary") or "未完成"),
+                    })
+                    continue
             notice = ""
+            if task_gate and not task_gate.get("ready"):
+                remaining = "；".join((task_gate.get("remaining") or [])[:8])
+                notice = (f"\n\n[任务未完成：{task_gate.get('summary') or '还有未通过项'}。"
+                          f"{remaining}]")
             if requires_delivery and not write_done and not hardware_flow:
                 notice = ("\n\n[未完成实际修改：本轮没有调用写入工具，"
                           "以上只是说明，不是已落盘的改动。]")
@@ -1937,6 +2015,7 @@ def run_tool_loop(
         messages.append({"role": "assistant", "content": text, "tool_calls": calls})
         empty_retries = 0
 
+        task_hints: list[str] = []
         for call in calls:
             if total_calls >= max_calls:
                 budget_hit = True
@@ -1977,6 +2056,14 @@ def run_tool_loop(
                 except Exception as exc:
                     result = {"error": f"{name} 执行失败: {exc}"}
             trace.append({"name": name, "input": tool_input, "result": result})
+            if task_observe_fn is not None and isinstance(result, dict):
+                try:
+                    directive = task_observe_fn(name, result) or {}
+                except Exception:
+                    directive = {}
+                hint = str(directive.get("message") or "").strip()
+                if hint:
+                    task_hints.append("[任务看门狗] " + hint)
             if hardware_flow:
                 scope, detail = _audit_failure_from_tool(name, result)
                 if scope and detail is not None:
@@ -2071,6 +2158,11 @@ def run_tool_loop(
                                 else _BUDGET_WARNING).format(remain=remain),
                 })
 
+        # 任务看门狗提示必须等所有 tool 响应回填后再发，否则会插在
+        # assistant(tool_calls) 和 tool 消息之间，破坏消息顺序。
+        for hint in task_hints:
+            messages.append({"role": "user", "content": hint})
+
         # 同一工具连续失败多次就强制换策略，不允许死磕同一条路
         strategy_hits = []
         for tool_name, streak in list(fail_streak.items()):
@@ -2126,8 +2218,16 @@ def run_tool_loop(
         "role": "user",
         "content": "工具调用步数已用尽。请基于以上工具结果直接回答用户，不要再调用工具。",
     })
+    final_system_prompt = system_prompt
+    if task_brief_fn is not None:
+        try:
+            brief = task_brief_fn() or ""
+        except Exception:
+            brief = ""
+        if brief:
+            final_system_prompt = f"{system_prompt}\n\n{brief}"
     text, _, error = call_llm_with_tools(
-        cfg, system_prompt, messages, [], requires_vision=requires_vision,
+        cfg, final_system_prompt, messages, [], requires_vision=requires_vision,
         backend_name=loop_backend, model=loop_model)
     if error:
         return f"ERROR: {error}", trace
@@ -2140,6 +2240,15 @@ def run_tool_loop(
     elif write_done and not read_after_write:
         text += ("\n\n[已写入但没有回读验证：请下一轮先 read_file / grep_search "
                  "确认改动真的落盘，再继续。]")
+    if task_gate_fn is not None and not background:
+        try:
+            gate = task_gate_fn() or {}
+        except Exception:
+            gate = {}
+        if gate and not gate.get("ready"):
+            remaining = "；".join((gate.get("remaining") or [])[:8])
+            text += (f"\n\n[任务未完成：{gate.get('summary') or '还有未通过项'}。"
+                     f"{remaining}]")
     return text, trace
 
 

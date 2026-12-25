@@ -31,6 +31,14 @@ export interface LiveEvent {
   current?: number | null;
   total?: number | null;
   pct?: number | null;
+  // 长程任务状态事件
+  task?: {
+    id?: string;
+    title?: string;
+    status?: string;
+    no_progress_steps?: number;
+    gate?: { summary?: string; remaining?: string[] };
+  };
 }
 
 export interface TaskSnapshot {

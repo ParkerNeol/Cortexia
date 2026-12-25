@@ -1,0 +1,75 @@
+{
+  "generated_at": "2026-12-25T20:13:37+08:00",
+  "aggregates": {
+    "case_pass_rate": 1.0,
+    "completion_rate": 0.4286,
+    "constraint_retention_rate": 1.0,
+    "recovery_rate": 1.0,
+    "resume_rate": 1.0,
+    "watchdog_detection_rate": 1.0,
+    "premature_completion_blocked_rate": 1.0,
+    "replan_rate": 1.0,
+    "acceptance_verified_rate": 1.0,
+    "interventions": 34,
+    "simulated_steps": 57,
+    "cases": 7
+  },
+  "results": [
+    {
+      "premature_blocked": true,
+      "completed": true,
+      "acceptance_verified": true,
+      "steps": 3,
+      "name": "completion_gate",
+      "ok": true
+    },
+    {
+      "constraint_retained": true,
+      "completed": false,
+      "interventions": 26,
+      "steps": 30,
+      "name": "constraint_retention",
+      "ok": true
+    },
+    {
+      "recovery": true,
+      "completed": true,
+      "acceptance_verified": true,
+      "steps": 4,
+      "name": "transient_recovery",
+      "ok": true
+    },
+    {
+      "replan_triggered": true,
+      "blocked": true,
+      "interventions": 8,
+      "completed": false,
+      "steps": 8,
+      "name": "persistent_failure_replan",
+      "ok": true
+    },
+    {
+      "resume_ok": true,
+      "completed": true,
+      "acceptance_verified": true,
+      "steps": 5,
+      "name": "resume_after_restart",
+      "ok": true
+    },
+    {
+      "watchdog_detected": true,
+      "completed": false,
+      "steps": 6,
+      "name": "no_progress_watchdog",
+      "ok": true
+    },
+    {
+      "budget_in_brief": true,
+      "checkpoint_on_budget": true,
+      "completed": false,
+      "steps": 1,
+      "name": "budget_checkpoint",
+      "ok": true
+    }
+  ]
+}

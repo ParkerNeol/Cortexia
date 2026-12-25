@@ -51,13 +51,13 @@ def test_workspace_specs_and_legacy_zero():
     assert report["ok"] is True, report
     assert report["problems"] == [] and report["warnings"] == [], report
     assert report["legacy"] == 0, report
-    assert report["v2"] == report["total"] == 234, report
+    assert report["v2"] == report["total"] >= 247, report
     for name in WORKSACE_NAMES:
         spec = rt.resolve_tool_spec(name)
         assert spec["v2_declared"] is True, (name, spec)
     assert rt.resolve_tool_spec("write_file")["verify"]["require"] == ["readback"]
     assert rt.resolve_tool_spec("execute_command")["verify"]["require"] == ["process"]
-    print("  [OK] 234 工具全部 v2，legacy=0，strict 通过")
+    print(f"  [OK] {report['total']} 工具全部 v2，legacy=0，strict 通过")
 
 
 WORKSACE_NAMES = ("read_file", "list_dir", "glob_files", "grep_search",
