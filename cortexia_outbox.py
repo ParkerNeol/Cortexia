@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -189,6 +190,21 @@ def atomic_write_json(path: Path, data) -> None:
     tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+
+
+# 内驱力统一投递用：在 capture 上下文里，enqueue 只把候选信号收进 sink，
+# 不写 outbox、不记账本；由 cortexia_drive.dispatch_signals 统一真正入队。
+_CAPTURE = threading.local()
+
+
+@contextmanager
+def capture(sink: list):
+    prev = getattr(_CAPTURE, "sink", None)
+    _CAPTURE.sink = sink
+    try:
+        yield sink
+    finally:
+        _CAPTURE.sink = prev
 
 
 @contextmanager
@@ -499,6 +515,11 @@ def enqueue(kind: str, dedupe_key: str, title: str, body: str, *,
         "shadow": shadow,
         "data": data or {},
     }
+
+    sink = getattr(_CAPTURE, "sink", None)
+    if sink is not None:
+        sink.append(dict(item))
+        return item
 
     def decide(ledger: dict) -> str:
         blocked = _blocked_reason(ledger, dedupe_key, now)

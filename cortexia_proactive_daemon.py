@@ -152,6 +152,65 @@ def _dream_step(now: datetime, root, cfg) -> dict:
     return dream.run(now=now, root=root, cfg=cfg)
 
 
+def _drive_step(now: datetime, root, cfg, dry_run: bool = False) -> dict:
+    """内驱力节拍：按事件 + 自适应间隔跑一拍。默认 observe，只记日志不投递。"""
+    try:
+        import cortexia_drive as drive
+        import cortexia_drive_beat as beat
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    dcfg = drive.load_config(root)
+    if not dcfg.get("enabled", True):
+        return {"skipped": "disabled"}
+    run, reason = beat.should_run(now, root=root, cfg=dcfg)
+    if not run:
+        return {"skipped": reason}
+    log = beat.run_once(now=now, root=root, cfg=dcfg,
+                        mode=("observe" if dry_run else None), reason=reason)
+    return {"seq": log["seq"], "reason": reason,
+            "items": log["items"], "proposals": log["proposals"],
+            "actions": len(log["actions"])}
+
+
+def _integrated_sources(now: datetime, root, cfg, dry_run: bool,
+                        fetch, call_llm, drive_cfg: dict) -> dict:
+    """来源模块（日程/天气/订阅/想法/库存/触发器）降级为信号源。
+
+    在 outbox.capture 下跑它们各自的检测与文案，收集本该推送的信号，
+    再交给 drive.dispatch_signals 统一入队（去重/静默/配额仍由 outbox 把关）。
+    """
+    try:
+        import cortexia_drive as drive
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"{type(exc).__name__}: {exc}"}
+    sink: list = []
+    reports: dict = {}
+    runners = (
+        ("reminders", lambda: _reminder_items(now, root, cfg)),
+        ("weather", lambda: weather.run(now=now, root=root, cfg=cfg, fetch=fetch)),
+        ("watch", lambda: watch.run(now=now, root=root, cfg=cfg,
+                                    fetch=fetch, call_llm=call_llm, dry_run=dry_run)),
+        ("component_hub", lambda: component_hub.run(
+            now=now, root=root, cfg=cfg, dry_run=dry_run)),
+        ("ideas", lambda: idea_review.review(
+            now=now, root=root, cfg=cfg, dry_run=dry_run)),
+        ("triggers", lambda: triggers.run(
+            now=now, root=root, cfg=cfg, dry_run=dry_run)),
+    )
+    with outbox.capture(sink):
+        for name, fn in runners:
+            try:
+                reports[name] = fn()
+            except Exception as exc:  # noqa: BLE001
+                reports[name] = {"error": f"{type(exc).__name__}: {exc}"}
+                _log(f"[sources:{name}] 失败: {exc}", root)
+    dispatched = drive.dispatch_signals(sink, root=root, now=now,
+                                        cfg=drive_cfg, dry_run=dry_run)
+    reports["captured"] = len(sink)
+    reports["dispatched"] = len(dispatched)
+    return reports
+
+
 def run_once(now: datetime | None = None, root: str | Path | None = None,
              cfg: dict | None = None, dry_run: bool = False,
              fetch=None, call_llm=None) -> dict:
@@ -161,7 +220,8 @@ def run_once(now: datetime | None = None, root: str | Path | None = None,
         cfg = outbox._deep_merge(cfg, {"dry_run": True})
 
     stats: dict = {"at": outbox.to_iso(now)}
-    steps = (
+
+    pre_steps = (
         # 晨报必须先读会话日志，再让 session closeout 清空它们
         ("brief", lambda: _brief_item(now, root, cfg)),
         ("experience", lambda: _experience_item(now, root, cfg)),
@@ -170,21 +230,45 @@ def run_once(now: datetime | None = None, root: str | Path | None = None,
         ("agent_sessions", lambda: _agent_sessions_step(
             now, root, cfg, dry_run=dry_run)),
         ("dream", lambda: _dream_step(now, root, cfg)),
-        ("reminders", lambda: _reminder_items(now, root, cfg)),
-        ("weather", lambda: weather.run(now=now, root=root, cfg=cfg,
-                                        fetch=fetch)),
-        ("watch", lambda: watch.run(now=now, root=root, cfg=cfg,
-                                    fetch=fetch, call_llm=call_llm,
-                                    dry_run=dry_run)),
-        ("component_hub", lambda: component_hub.run(
-            now=now, root=root, cfg=cfg, dry_run=dry_run)),
-        ("ideas", lambda: idea_review.review(
-            now=now, root=root, cfg=cfg, dry_run=dry_run)),
-        ("triggers", lambda: triggers.run(
-            now=now, root=root, cfg=cfg, dry_run=dry_run)),
+    )
+
+    integrated = False
+    drive_cfg: dict = {}
+    try:
+        import cortexia_drive as _drive
+        drive_cfg = _drive.load_config(root)
+        integrated = bool(drive_cfg.get("enabled") and drive_cfg.get("integrate_sources"))
+    except Exception:
+        integrated = False
+
+    if integrated:
+        # 来源模块降级为信号源：在 capture 下跑检测，由 drive 统一投递
+        source_steps = (
+            ("sources", lambda: _integrated_sources(
+                now, root, cfg, dry_run, fetch, call_llm, drive_cfg)),
+        )
+    else:
+        source_steps = (
+            ("reminders", lambda: _reminder_items(now, root, cfg)),
+            ("weather", lambda: weather.run(now=now, root=root, cfg=cfg,
+                                            fetch=fetch)),
+            ("watch", lambda: watch.run(now=now, root=root, cfg=cfg,
+                                        fetch=fetch, call_llm=call_llm,
+                                        dry_run=dry_run)),
+            ("component_hub", lambda: component_hub.run(
+                now=now, root=root, cfg=cfg, dry_run=dry_run)),
+            ("ideas", lambda: idea_review.review(
+                now=now, root=root, cfg=cfg, dry_run=dry_run)),
+            ("triggers", lambda: triggers.run(
+                now=now, root=root, cfg=cfg, dry_run=dry_run)),
+        )
+
+    tail_steps = (
+        ("drive", lambda: _drive_step(now, root, cfg, dry_run=dry_run)),
         ("cleanup", lambda: outbox.cleanup(now=now, root=root)),
     )
-    for name, step in steps:
+
+    for name, step in pre_steps + source_steps + tail_steps:
         try:
             stats[name] = step()
         except Exception as exc:  # noqa: BLE001 - 单步失败不能拖垮守护进程

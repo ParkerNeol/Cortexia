@@ -8294,6 +8294,108 @@ def cmd_proactive(args, vault_dir: Path) -> None:
     print("  未知 proactive 子命令")
 
 
+def cmd_drive(args, vault_dir: Path) -> None:
+    """内驱力：记忆投影成权重、节拍驱动自主行为（设计见 docs/drive-beat-plan.md）。"""
+    import cortexia_drive as drive
+    import cortexia_drive_beat as beat
+
+    action = getattr(args, "drive_command", None) or "snapshot"
+    drive.ensure_config(vault_dir)
+    cfg = drive.load_config(vault_dir)
+
+    if action == "snapshot":
+        snap = drive.build_snapshot(vault_dir, cfg=cfg)
+        if getattr(args, "json", False):
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+        else:
+            print(drive.render_snapshot_text(snap))
+        return
+
+    if action == "show":
+        snap = drive.load_snapshot(vault_dir) or drive.build_snapshot(vault_dir, cfg=cfg)
+        target = drive._norm(getattr(args, "target", ""))
+        matches = [
+            item for item in snap.get("items") or []
+            if item["id"] == getattr(args, "target", None)
+            or drive._norm(item["object"]) == target
+            or target in drive._norm(item["object"])
+        ]
+        if not matches:
+            print("  没找到匹配的内驱力项")
+            return
+        for item in matches:
+            print(json.dumps(item, ensure_ascii=False, indent=2))
+        return
+
+    if action in ("boost", "suppress", "pin", "mute"):
+        days = getattr(args, "days", None)
+        rec = drive.set_override(
+            args.target, action, value=getattr(args, "value", None),
+            hours=(days * 24 if days else None), note=getattr(args, "note", ""),
+            root=vault_dir)
+        print(f"  override 已写入：{args.target} -> {json.dumps(rec, ensure_ascii=False)}")
+        return
+
+    if action == "overrides":
+        ov = drive.load_overrides(vault_dir)
+        if not ov:
+            print("  （无手动 override）")
+            return
+        for key, value in ov.items():
+            print(f"  {key}: {json.dumps(value, ensure_ascii=False)}")
+        return
+
+    if action == "clear":
+        ok = drive.clear_override(args.target, root=vault_dir)
+        print("  已清除" if ok else "  没有这个 override")
+        return
+
+    if action == "propose":
+        snap = drive.build_snapshot(vault_dir, cfg=cfg)
+        props = drive.propose_actions(snap.get("items") or [], cfg=cfg)
+        if not props:
+            print("  这一拍没有候选动作")
+            return
+        for prop in props:
+            print(f"  [{prop['tier']}] {prop['title']}  ({prop['strength']:.2f})  {prop['dedupe_key']}")
+        return
+
+    if action == "beats":
+        rows = beat.read_beats(vault_dir, limit=getattr(args, "limit", 20))
+        if getattr(args, "json", False):
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return
+        for row in rows:
+            acts = ",".join(a.get("type", "") for a in row.get("actions") or []) or "空"
+            print(f"  #{row['seq']} {row['at']} {row['mode']} {row.get('reason', '')} "
+                  f"items={row['items']} props={row['proposals']} acts={acts}")
+        return
+
+    if action == "tick":
+        mode = "observe" if getattr(args, "dry_run", False) else None
+        log = beat.run_once(root=vault_dir, cfg=cfg, mode=mode, reason="cli")
+        print(json.dumps(log, ensure_ascii=False, indent=2))
+        return
+
+    if action == "daemon":
+        beat.run_forever(interval=getattr(args, "interval", 30), root=vault_dir,
+                         dry_run=getattr(args, "dry_run", False))
+        return
+
+    if action == "status":
+        snap = drive.load_snapshot(vault_dir) or drive.build_snapshot(vault_dir, cfg=cfg)
+        cursors = beat.load_cursors(vault_dir)
+        print(f"  启用={cfg.get('enabled')} 模式={cfg.get('mode')} "
+              f"推进={cfg.get('advance_enabled')}")
+        print(f"  上次节拍={cursors.get('last_beat_at') or '无'} "
+              f"空拍连击={cursors.get('empty_streak', 0)}")
+        print(f"  {snap.get('summary', '')}")
+        print(f"  项数={len(snap.get('items') or [])}")
+        return
+
+    print("  未知 drive 子命令")
+
+
 def cmd_tool(args, vault_dir) -> None:
     """机器可读工具接口：stdout 只有一个 JSON，日志走 stderr。"""
     import contextlib
@@ -9323,6 +9425,57 @@ def main() -> None:
     pro_p = pro_sub.add_parser("parse", help="只解析不落库（调试）")
     pro_p.add_argument("message", help="要解析的一句话")
     pro_p.set_defaults(func=cmd_proactive)
+
+    # ------------------------------------------------------------------
+    # drive — 内驱力与节拍（docs/drive-beat-plan.md）
+    # ------------------------------------------------------------------
+    drv = subparsers.add_parser(
+        "drive", help="内驱力：记忆投影出权重，节拍驱动自主行为")
+    drv_sub = drv.add_subparsers(dest="drive_command", help="drive 子命令")
+
+    d_snap = drv_sub.add_parser("snapshot", help="查看当前内驱力快照")
+    d_snap.add_argument("--json", action="store_true", help="JSON 输出")
+    d_snap.set_defaults(func=cmd_drive)
+
+    d_show = drv_sub.add_parser("show", help="查看单项详情（对象文本或 id）")
+    d_show.add_argument("target")
+    d_show.set_defaults(func=cmd_drive)
+
+    for _name, _help in (("boost", "手动加权"), ("suppress", "手动降档"),
+                         ("pin", "冻结不衰减"), ("mute", "静默回避")):
+        _p = drv_sub.add_parser(_name, help=_help)
+        _p.add_argument("target", help="对象文本")
+        _p.add_argument("--value", type=float, default=None, help="强度（0~1）")
+        _p.add_argument("--days", type=float, default=None, help="持续天数")
+        _p.add_argument("--note", default="", help="备注")
+        _p.set_defaults(func=cmd_drive)
+
+    d_ov = drv_sub.add_parser("overrides", help="列出手动 override")
+    d_ov.set_defaults(func=cmd_drive)
+
+    d_cl = drv_sub.add_parser("clear", help="清除某个 override")
+    d_cl.add_argument("target")
+    d_cl.set_defaults(func=cmd_drive)
+
+    d_pr = drv_sub.add_parser("propose", help="查看这一拍的候选动作")
+    d_pr.set_defaults(func=cmd_drive)
+
+    d_bt = drv_sub.add_parser("beats", help="读节拍日志")
+    d_bt.add_argument("--limit", type=int, default=20)
+    d_bt.add_argument("--json", action="store_true")
+    d_bt.set_defaults(func=cmd_drive)
+
+    d_tk = drv_sub.add_parser("tick", help="跑一拍")
+    d_tk.add_argument("--dry-run", action="store_true", help="强制 observe 模式")
+    d_tk.set_defaults(func=cmd_drive)
+
+    d_dm = drv_sub.add_parser("daemon", help="常驻节拍")
+    d_dm.add_argument("--interval", type=float, default=30, help="轮询间隔秒")
+    d_dm.add_argument("--dry-run", action="store_true", help="只 observe 不投递")
+    d_dm.set_defaults(func=cmd_drive)
+
+    d_st = drv_sub.add_parser("status", help="内驱力与节拍状态")
+    d_st.set_defaults(func=cmd_drive)
 
     # ------------------------------------------------------------------
     # worker — 空闲后台工作者（自主调研 / 整理）
