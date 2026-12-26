@@ -90,7 +90,8 @@ def test_node_budget_exhausted_continues_next_net():
     fails = router._failures_from_stats(stats)
     assert len(fails) == 1 and fails[0]["net"] == "SIG", fails
     assert fails[0]["reason"] == "budget" and fails[0]["expanded"] <= 500, fails
-    assert set(fails[0]) == {"net", "reason", "expanded", "edges_remaining"}, fails
+    assert set(fails[0]) == {"net", "reason", "expanded", "edges_remaining", "diagnosis"}, fails
+    assert fails[0]["diagnosis"]["kind"] == "budget", fails
     print("  [OK] 节点预算耗尽判负并继续下一个网络")
 
 
@@ -375,6 +376,22 @@ def test_plugin_verify_failure_and_skip():
     assert r3["ok"] is False and r3["_meta"]["status"] == "partial", r3
     assert r3["error_code"] == "PARTIAL", r3
     print("  [OK] 验证失败降级 partial / verify=false 跳过 / 审计不可用")
+
+
+def test_route_failure_diagnosis():
+    """失败分型：budget / 局部堵死 / 整板拥堵，别把局部堵死当预算问题。"""
+    f = router._diagnose_route_failure
+    assert f("budget", 120000, 1)["kind"] == "budget", f("budget", 120000, 1)
+    assert f("unroutable", 14, 1)["kind"] == "local_blocked", f("unroutable", 14, 1)
+    assert f("unroutable", 507906, 1)["kind"] == "congestion", f("unroutable", 507906, 1)
+    assert f("unroutable", 1000, 1)["kind"] == "unroutable", f("unroutable", 1000, 1)
+    assert "预算无效" in f("unroutable", 14, 1)["advice"] or "堵" in f("unroutable", 14, 1)["advice"]
+    # _failures_from_stats 带上 diagnosis
+    stats = {"X": {"ok": False, "pads": 2, "edges": 0, "reason": "unroutable",
+                   "expanded": 20, "edges_remaining": 1}}
+    fails = router._failures_from_stats(stats)
+    assert fails[0]["diagnosis"]["kind"] == "local_blocked", fails
+    print("  [OK] 布线失败分型（budget/局部堵死/整板拥堵）")
 
 
 def main() -> int:

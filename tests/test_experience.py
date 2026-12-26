@@ -54,7 +54,7 @@ def test_attach_flow(tmp: Path):
 
     second = ce.attach(
         "web_2", "session_export", args,
-        {"error": "模块没有 export_session!"},
+        {"error": "模块没有 export_session!", "error_code": "INTERNAL"},
         root=tmp)
     assert "similar_failures" in second, second
     assert len(second["similar_failures"]) == 1
@@ -68,7 +68,7 @@ def test_attach_flow(tmp: Path):
     ce.attach("web_1", "session_export", args, {"ok": True}, root=tmp)
     third = ce.attach(
         "web_3", "session_export", args,
-        {"error": "模块没有 export_session"},
+        {"error": "模块没有 export_session", "error_code": "INTERNAL"},
         root=tmp)
     assert any(item["resolved_after"] for item in third["similar_failures"])
     print("  [OK] 失败附回与解决判定")
@@ -363,6 +363,159 @@ def test_review(tmp: Path):
     print("  [OK] 每日归纳与验证")
 
 
+def test_experiment_sessions_filtered():
+    """探测/评测会话（含连字符写法）不算真实使用，不能进经验库。"""
+    for sid in ("eval-timeout", "eval-lock", "eval-external", "sess-1",
+                "sess-prog", "probe_watch_1", "test_abort", "eval_write"):
+        assert ce._is_experiment_session(sid), sid
+    for sid in ("web_my3v4ref_eb7s", "wecom_ShiYe_20261218", "cli_10"):
+        assert not ce._is_experiment_session(sid), sid
+    print("  [OK] 实验会话过滤（含连字符前缀）")
+
+
+def test_source_classification():
+    cases = {"web_x": "real", "wecom_a": "real", "external:run1": "external",
+             "eval-timeout": "eval", "sess-1": "test", "probe_watch_1": "probe",
+             "subagent_3": "subagent", "": "unknown"}
+    for sid, exp in cases.items():
+        assert ce.classify_source(sid) == exp, (sid, ce.classify_source(sid))
+    assert ce.event_source({"session": "eval-x"}) == "eval"
+    assert ce.event_source({"source": "real", "session": "eval-x"}) == "real"
+    assert ce._event_is_real({"session": "web_1"})
+    assert not ce._event_is_real({"session": "eval_1"})
+    print("  [OK] 来源归类")
+
+
+def test_signature_finer():
+    assert ce.failure_signature("t", "err x", {"a": 1}, "E1") != \
+        ce.failure_signature("t", "err x", {"a": 1}, "E2")
+    c = ce.failure_signature("read_file",
+                             "文件不存在：.spill/s/pcb_query-deadbeef.txt", {"path": 1})
+    d = ce.failure_signature("read_file",
+                             "文件不存在：.spill/s/read_file-deadbeef.txt", {"path": 1})
+    assert c != d, (c, d)
+    assert ce.error_feature("x pcb_query-abcdef12.txt") == "pcb_query"
+    print("  [OK] 签名细分（error_code / 路径族）")
+
+
+def test_gap_auto_resolve(tmp: Path):
+    ce.record_missing_capability(
+        "当前会话未加载 EDA 插件，缺少 eda_status / eda_invoke 工具", "web_1", root=tmp)
+    gaps = ce.load_gaps(tmp)
+    assert len(gaps) == 1 and "eda_status" in gaps[0]["tools"], gaps
+    assert gaps[0]["status"] == "open"
+    ce._resolve_gaps_for_tool("eda_status", root=tmp)
+    assert ce.load_gaps(tmp)[0]["status"] == "resolved"
+    # 换种措辞但工具集有交集，仍并到同一条
+    ce.record_missing_capability("缺少 eda_invoke 等工具", "web_2", root=tmp)
+    assert len(ce.load_gaps(tmp)) == 1
+    print("  [OK] 能力缺口按工具归一并可自动恢复")
+
+
+def test_repair_closure(tmp: Path):
+    ce.save_rules([{
+        "id": "rule_x", "status": "candidate", "signatures": ["sig1"],
+        "tools": ["read_file"], "trigger": "文件不存在时", "check": "看目录",
+        "action": "换实际文件名", "verify": "读取成功",
+        "hits": 5, "successes": 0, "relapses": 3,
+    }], tmp)
+    written = ce.export_repair_tickets(tmp, threshold=3)
+    assert written, "应生成修复清单"
+    text = Path(written[0]).read_text(encoding="utf-8")
+    assert "cortexia_workspace_tools.py" in text and "回归测试桩" in text
+    stubs = list((ce._repair_dir(tmp) / "stubs").glob("*.py"))
+    assert stubs, "应生成测试桩"
+    print("  [OK] 修复候选与回归测试桩")
+
+
+def test_low_efficiency(tmp: Path):
+    ce.record_low_efficiency("stall", "连续14步无进展", "web_1",
+                             tool="pcb_route", root=tmp)
+    ce.record_low_efficiency("stall", "eval 噪声", "eval-1", root=tmp)
+    sigs = [e for e in ce._load_events(ce._store_path(tmp))
+            if e.get("kind") == "signal"]
+    assert len(sigs) == 1 and sigs[0]["category"] == "stall", sigs
+    summ = ce.summary(tmp, days=7)
+    assert summ["signals"] == 1 and summ["signal_categories"].get("stall") == 1, summ
+    print("  [OK] 低效信号记录与统计")
+
+
+def test_migrate(tmp: Path):
+    import json as _j
+    path = ce._store_path(tmp)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    old = ce.failure_signature("t", "boom", {"a": 1})  # 无 error_code 的旧签名
+    path.write_text(_j.dumps({
+        "kind": "fail", "ts": ce._now(), "tool": "t", "session": "web_1",
+        "source": "real", "signature": old, "error_code": "INTERNAL",
+        "error": "boom", "args_keys": ["a"], "args": {"a": 1},
+    }) + "\n", encoding="utf-8")
+    ce.save_rules([{"id": "r", "status": "candidate", "signatures": [old],
+                    "tools": ["t"], "trigger": "x", "check": "x",
+                    "action": "x", "verify": "x"}], tmp)
+    res = ce.migrate_signatures(tmp)
+    assert res["events"] == 1 and res["rules"] == 1, res
+    new = ce._load_events(ce._store_path(tmp))[0]["signature"]
+    assert new != old
+    assert ce.load_rules(tmp)[0]["signatures"] == [new]
+    print("  [OK] 签名迁移与规则同步")
+
+
+def test_audit_and_prune(tmp: Path):
+    import json as _j
+
+    def ev(**kw):
+        return _j.dumps(kw, ensure_ascii=False)
+
+    path = ce._store_path(tmp)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        ev(kind="fail", ts="2026-01-01T00:00:00", tool="t", session="web_1",
+           source="real", signature="sigA", error="boom", args_keys=["a"], args={"a": 1}),
+        ev(kind="fail", ts="2026-01-01T00:01:00", tool="t", session="web_1",
+           source="real", signature="sigA", error="boom", args_keys=["a"], args={"a": 1}),
+        ev(kind="fail", ts="2026-01-01T00:02:00", tool="t", session="web_1",
+           source="real", signature="sigB", error="x", args_keys=[], args={}),
+        ev(kind="fail", ts="2026-01-01T00:03:00", tool="t", session="web_1",
+           source="real", signature="sigC", error="y", args_keys=[], args={}),
+        ev(kind="fail", ts="2026-01-01T00:04:00", tool="t", session="eval-x",
+           source="eval", signature="sigD", error="z", args_keys=[], args={}),
+        ev(kind="ok", ts="2026-01-01T00:05:00", tool="eda_status",
+           session="web_1", source="real"),
+    ]
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    ce.save_rules([{"id": "r_bad", "status": "candidate", "signatures": ["sigA"],
+                    "tools": ["t"], "trigger": "注意", "check": "注意",
+                    "action": "注意", "verify": "注意"}], tmp)
+    ce.save_gaps([
+        {"id": "gap_x", "type": "tool_missing", "capability": "缺 eda_status",
+         "detail": "x", "error_kind": "no_tool", "tools": ["eda_status"],
+         "status": "open", "blocked_calls": 1, "first_seen": ce._now(),
+         "last_seen": ce._now(), "workaround": "", "evidence": []},
+        {"id": "gap_old", "type": "tool_missing", "capability": "old",
+         "detail": "old", "error_kind": "no_tool", "tools": [],
+         "status": "resolved", "resolved_at": "2020-01-01T00:00:00",
+         "blocked_calls": 1, "first_seen": "2020-01-01T00:00:00",
+         "last_seen": "2020-01-01T00:00:00", "workaround": "", "evidence": []},
+    ], tmp)
+
+    rep = ce.audit(tmp)
+    kinds = {f["kind"] for f in rep["findings"]}
+    assert "empty_rule_text" in kinds, kinds
+    assert "false_positive_gap" in kinds, kinds
+    assert "non_real_residue" in kinds, kinds
+    assert rep["verdict"] == "dirty", rep["verdict"]
+
+    pruned = ce.prune(tmp)
+    assert pruned["events"] == 1, pruned
+    assert pruned["gaps"] == 1, pruned
+    assert ce.audit(tmp)["scale"]["events"] == 5
+    # health-check 摘要格式
+    import cortexia_health as health
+    assert "[经验库]" in health.format_experience_audit(rep)
+    print("  [OK] 经验库体检与清理")
+
+
 if __name__ == "__main__":
     print("=" * 50)
     print()
@@ -376,6 +529,19 @@ if __name__ == "__main__":
         test_rule_lifecycle(Path(tmp))
     test_rule_metrics_thresholds()
     test_backfill_session_outcomes()
+    test_experiment_sessions_filtered()
+    test_source_classification()
+    test_signature_finer()
+    with tempfile.TemporaryDirectory() as tmp:
+        test_gap_auto_resolve(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        test_repair_closure(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        test_low_efficiency(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        test_migrate(Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        test_audit_and_prune(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_replay(Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:

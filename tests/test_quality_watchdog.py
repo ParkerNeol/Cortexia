@@ -96,11 +96,51 @@ def test_quality_signal_extraction():
     print("  [OK] 质量指标抽取正确")
 
 
+def test_router_playbook_nudged():
+    """布线反复失败（failed_nets 不降）时，注入专用排查手册：读 failures[].reason、
+    读 cortexia_pcb_router.py 实现、禁止同参重跑——而不是把布线器当黑盒一直重跑。"""
+    cx = _load_cx()
+    responses = [("写文件", [{"id": "c0", "name": "write_file",
+                            "input": {"path": "out.txt", "content": "x"}}], "")]
+    for i in range(20):
+        responses.append((f"布{i}", [{"id": f"c{i+1}", "name": "pcb_route",
+                                     "input": {"pass_no": i}}], ""))
+    seen = []
+
+    def fake_llm(cfg_, system_prompt, messages, tools, **kw):
+        for m in messages:
+            if m.get("role") == "user":
+                c = str(m.get("content"))
+                if c not in seen:
+                    seen.append(c)
+        return responses.pop(0) if responses else ("结束", [], "")
+
+    def fake_execute(name, tool_input):
+        if name == "write_file":
+            return {"ok": True}
+        return {"ok": True, "failed_nets": ["PA9", "PB2"],
+                "_meta": {"status": "partial", "undo": {"token": "s"}}}
+
+    original = cx.call_llm_with_tools
+    cx.call_llm_with_tools = fake_llm
+    try:
+        cx.run_tool_loop({}, "system", "继续改板子布线到能用", [{"name": "dummy"}],
+                         fake_execute, max_steps=30, max_tool_calls=40)
+    finally:
+        cx.call_llm_with_tools = original
+    blob = "\n".join(seen)
+    assert "failures[].reason" in blob, blob
+    assert "cortexia_pcb_router.py" in blob, blob
+    assert "禁止用完全相同的参数再跑一次" in blob, blob
+    print("  [OK] 布线卡住注入专用排查手册（读 failures/读实现/禁止同参重跑）")
+
+
 if __name__ == "__main__":
     tests = [
         test_quality_signal_extraction,
         test_drc_deadlock_aborts_early,
         test_drc_improving_does_not_abort,
+        test_router_playbook_nudged,
     ]
     failed = 0
     for fn in tests:

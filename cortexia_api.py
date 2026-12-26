@@ -1401,6 +1401,49 @@ _PATH_ERROR_RE = re.compile(
     r"(目录不存在|文件不存在|不是目录|不是文件)[：:]\s*(.+?)\s*$", re.S)
 
 
+def _sibling_hint(raw: str, limit: int = 12) -> str:
+    """目标路径不存在时，列出同级目录里实际存在的条目，尽量指出最接近的名字。
+
+    经验层里复发最多的一类失败是模型猜出来的路径（尤其 .spill 下带哈希的临时
+    文件名、中文项目目录），失败原文不告诉它「这里到底有什么」，于是原地重试。
+    这里把真实条目和最接近的名字回给它，把死路变成一次重试。
+    """
+    import difflib
+    from itertools import islice
+
+    bases = [VAULT_DIR / raw]
+    if not raw.startswith("workspace/"):
+        bases.append(VAULT_DIR / "workspace" / raw)
+    name = Path(raw).name
+    seen: set[str] = set()
+    for base in bases:
+        parent = base.parent
+        try:
+            if not parent.is_dir():
+                continue
+            if parent != VAULT_DIR and VAULT_DIR not in parent.parents:
+                continue
+            entries = sorted(p.name for p in islice(parent.iterdir(), 500))
+        except OSError:
+            continue
+        if not entries:
+            continue
+        try:
+            prel = parent.relative_to(VAULT_DIR).as_posix() or "."
+        except (OSError, ValueError):
+            continue
+        if prel in seen:
+            continue
+        seen.add(prel)
+        close = difflib.get_close_matches(name, entries, n=3, cutoff=0.5)
+        shown = ", ".join(entries[:limit]) + (" …" if len(entries) > limit else "")
+        if close:
+            return (f"{prel} 里没有 {name}，最接近的有：{', '.join(close)}；"
+                    f"直接用其中实际存在的名字重试。该目录现有：{shown}")
+        return f"{prel} 里没有 {name}。该目录现有：{shown}；用实际存在的名字重试"
+    return ""
+
+
 def _add_path_hint(name: str, result: dict) -> None:
     """路径类失败补一条可用建议，把死路变成一次重试。
 
@@ -1455,9 +1498,12 @@ def _add_path_hint(name: str, result: dict) -> None:
                     candidates.append(rel)
             except OSError:
                 continue
-    if not candidates:
+    if candidates:
+        result["error"] = f"{err}\n（提示：实际路径可能是 {candidates[0]}，用这个重试）"
         return
-    result["error"] = f"{err}\n（提示：实际路径可能是 {candidates[0]}，用这个重试）"
+    sibling = _sibling_hint(raw)
+    if sibling:
+        result["error"] = f"{err}\n（提示：{sibling}）"
 
 
 def _single_action_hint(message: str) -> str:
@@ -1505,6 +1551,12 @@ def _tool_system_prompt(bundle: CapabilityBundle, skills: dict | None = None,
         "平替料，在方案里标注「平替」，不要停下来等用户给编号。eda_invoke 里成批放器件和贴标签，"
         "sch_layout / pcb_route 各自一次调用（原理图默认导线优先、电源朝上/地朝下、悬空脚自动打叉），别逐颗试错；全部做完后一次性汇报工程路径、"
         "导出文件、DRC 结果和未解决项。"
+        "自主决策：你已经给出方案或推荐做法后，只要不涉及用户专属决策——花钱采购、不可逆删除、"
+        "改硬件规格（铜层数/器件型号/封装/板框尺寸）、对外发送或发布——就直接按你的推荐执行，"
+        "不要在消息结尾再问「要不要」「你看这个方向」「授权我」「你说一声」。"
+        "能用工具自己做到的（包括用 localclaw 桌面工具去操作界面、用 pcb_*/eda_* 自己改），就直接做，"
+        "不要让用户手动点界面，也不要问是否授权。被看门狗中止或遇到阻塞时，说出你决定的下一步并接着做，"
+        "不要把多个方案甩回给用户挑。只有撞到上面那些硬边界才停下来问。"
         "工具返回错误或被用户拒绝时，如实说明，不要声称执行了没有成功完成的操作。"
         "工具结果统一带 _meta 字段：status=success 才算真正完成可交付；status=partial 表示有产出但没达全部目标，"
         "必须按 next_actions / evidence 里没过的项继续处理或如实说明未完成；"

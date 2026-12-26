@@ -531,8 +531,33 @@ def _router_limits(opts):
     return node_budget, net_budget
 
 
+def _diagnose_route_failure(reason, expanded, edges_remaining) -> dict:
+    """把布线失败原因翻成可执行的判断，避免模型把「局部堵死」当「预算不够」乱加预算。"""
+    r = str(reason or "unroutable")
+    e = int(expanded or 0)
+    er = max(1, int(edges_remaining or 0))
+    if r == "budget":
+        return {"kind": "budget",
+                "advice": "搜索预算耗尽（不是无路）：先单独布这条网或提高 node_budget；"
+                          "若提高后变成 unroutable，说明确实被堵，别再堆预算"}
+    if r == "deadline":
+        return {"kind": "deadline", "advice": "超时：缩小范围分批布或提高 deadline"}
+    if r == "aborted":
+        return {"kind": "aborted", "advice": "被中止：重跑即可"}
+    if r == "unroutable" and e < 300:
+        return {"kind": "local_blocked",
+                "advice": f"局部被堵死（只扩展 {e} 个节点就差 {er} 条边）：焊盘出口被相邻铜/走线按间距封住。"
+                          "加预算无效，要挪旁边器件或挡路走线、在焊盘处打过孔换层、或临时缩线宽"}
+    if r == "unroutable" and e >= 100000:
+        return {"kind": "congestion",
+                "advice": f"整板拥堵（搜了 {e} 个节点仍差 {er} 条边）：当前间距/线宽下没有合法路径。"
+                          "考虑把这几个网挪内层（需用户同意升 4 层）、放宽间距、或改布局"}
+    return {"kind": "unroutable",
+            "advice": f"中等搜索无路（{e} 节点，差 {er} 边）：先试单独布或换 net_order；仍不行就腾空间"}
+
+
 def _failures_from_stats(stats):
-    """把 stats 里失败的网络整理成 route_board 的 failures 列表。"""
+    """把 stats 里失败的网络整理成 route_board 的 failures 列表（附失败分型和下一步建议）。"""
     out = []
     for name, s in (stats or {}).items():
         if s.get("ok"):
@@ -542,9 +567,12 @@ def _failures_from_stats(stats):
         rem = s.get("edges_remaining")
         if rem is None:
             rem = max(1, pads - 1 - edges)
-        out.append({"net": name, "reason": s.get("reason") or "unroutable",
-                    "expanded": int(s.get("expanded") or 0),
-                    "edges_remaining": int(rem)})
+        reason = s.get("reason") or "unroutable"
+        expanded = int(s.get("expanded") or 0)
+        rem = int(rem)
+        out.append({"net": name, "reason": reason, "expanded": expanded,
+                    "edges_remaining": rem,
+                    "diagnosis": _diagnose_route_failure(reason, expanded, rem)})
     return out
 
 
@@ -3353,11 +3381,12 @@ def _pad_touches_net_copper(pad, lines, vias, tol=1.0):
 
 
 def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
-    """给当前 PCB 布线：默认两层优先，只有布不通（或显式 layers=4）才升四层。
+    """给当前 PCB 布线：默认只走两层；不再「布不通就自动升四层」。
 
+    升四层会改内层平面、影响整板，只有显式 layers=4（且调用方须先征得用户同意）才走四层。
     两层模式：地网靠表层 GND 铺铜 + 地过孔连通；VCC3V3/VDD 等电源网在表层用
     20~40mil 线宽直接连线（不打过孔绕底层/内层，避免破坏地平面），不打孔走平面。
-    四层模式（两层布不通时回退）：内层铺 GND 平面 + 主电源平面，电源/地 SMD 焊盘
+    四层模式（显式 layers=4 时）：内层铺 GND 平面 + 主电源平面，电源/地 SMD 焊盘
     打短线+过孔接平面。收尾统一文字方向、给连接器焊盘加网络名丝印、把位号贴到器件旁。
     布不通时默认自动小幅调整相关器件位置（auto_adjust_layout=false 可关）；支持任务中止。
     增量模式：`nets=[...]` 只布这些网络；`ripup_nets=[...]` 只拆这些网络的旧走线/过孔；
@@ -3381,7 +3410,21 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         keep_existing = not bool(opts.get("clear_existing"))
     cleared = None
     ripped = None
+    pre_clear_nets: set[str] = set()
     if opts.get("clear_existing"):
+        # 清板前先记下原本有走线/过孔的网络，事后核对哪些被清掉却没重布（3V3/5V 踩过这个坑）
+        try:
+            pre = snapshot(session_id)
+            for l in pre.get("lines") or []:
+                n = str(l.get("net") or "")
+                if n:
+                    pre_clear_nets.add(n)
+            for v in pre.get("vias") or []:
+                n = str(v.get("net") or "")
+                if n:
+                    pre_clear_nets.add(n)
+        except Exception:  # noqa: BLE001
+            pass
         cleared = _invoke(session_id, _CLEAR, 600000)
     board = board_box(session_id)
     if not board:
@@ -3428,6 +3471,13 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         if pl in (LAYER_GND, LAYER_VCC) and p.get("net"):
             inner_plane_nets.add(str(p["net"]))
     protected_nets = set(gnd_nets) | inner_plane_nets
+    # clear_existing 把整板走线清空后，只布 nets 子集会把没列进 nets 的网络留成断连。
+    # 这里把「原本有走线、但不在本次 nets、也不是 GND/平面」的网络挑出来警告。
+    dropped_nets: list[str] = []
+    if cleared and only_nets:
+        req = set(only_nets)
+        dropped_nets = sorted(n for n in pre_clear_nets
+                              if n and n not in req and n not in protected_nets)
     if not cleared and ripup_nets:
         rip_names = [n for n in ripup_nets if n not in protected_nets]
         if rip_names:
@@ -3539,22 +3589,13 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         rounds_done += 1
         if not _try_layout_adjust(rounds_done):
             break
-    # 两层优先：只有两层布不通（且没有显式要求 layers=2）才升四层走内层平面；增量模式不自动升层
-    if (failed_nets and not use_4 and want_layers != 2 and not incremental
-            and not upgrade_blocked):
-        _abort_check()
-        _configure(True)
-        if not upgrade_blocked:
-            # 只有真的变成四层、内层平面建成功才按四层重跑
-            use_4 = True
-            upgraded = True
-            segs, vias, stats, pads, box = _build_router(data, opts)
-            failed_nets = [n for n, s in stats.items() if not s["ok"]]
-            failures = _failures_from_stats(stats)
-            while failed_nets and rounds_done < max_layout_rounds:
-                rounds_done += 1
-                if not _try_layout_adjust(rounds_done):
-                    break
+    # 默认只走两层。不再「两层布不通就自动升四层」——升四层会改内层平面、影响整板，
+    # 必须由用户确认。要四层只能显式传 layers=4（调用方应先征得用户同意再传）。
+    upgrade_hint = ""
+    if failed_nets and not use_4:
+        upgrade_hint = (
+            "两层布不通。升级四层会改内层平面（增删铜层/平面），影响整板，"
+            "必须先征得用户同意；用户同意后传 layers=4 重跑。不要在未询问用户时自行升层。")
 
     if incremental:
         # 增量只给新布局/未连上同网铜皮的电源地焊盘补 stub，已接好的一律不动
@@ -3604,11 +3645,29 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
                            "unresolved": [x.get("designator") for x in res_des.get("unresolved") or []]}
         except Exception as exc:  # noqa: BLE001
             designators = {"count": 0, "error": str(exc)}
+    kinds: dict[str, int] = {}
+    next_actions: list[str] = []
+    _seen_advice = set()
+    for f in failures:
+        dg = f.get("diagnosis") or {}
+        k = dg.get("kind") or "unroutable"
+        kinds[k] = kinds.get(k, 0) + 1
+        adv = dg.get("advice")
+        if adv and adv not in _seen_advice:
+            _seen_advice.add(adv)
+            next_actions.append(adv)
+    if dropped_nets:
+        next_actions.insert(0, "clear_existing 清掉了这些原本有走线的网络但没重布：" + ",".join(dropped_nets)
+                               + "；把它们加入 nets 一起布（3V3/5V 单独布过是成功的）")
+    failure_summary = {"total": len(failures), "by_kind": kinds, "next_actions": next_actions}
     return {"nets": len(stats), "routed_nets": list(stats.keys()),
             "segments": len(segs), "vias": len(vias) + len(stitches),
             "failed_nets": failed_nets, "failures": failures, "emitted": emitted,
+            "failure_summary": failure_summary, "dropped_nets": dropped_nets,
             "layers": 4 if use_4 else 2, "upgraded_to_4": upgraded,
             "upgrade_blocked": upgrade_blocked,
+            "upgrade_requires_approval": bool(failed_nets and not use_4),
+            "upgrade_hint": upgrade_hint,
             "plane_nets": list(opts["plane_nets"]), "power_stubs": len(stubs),
             "power_plane": power_plane,
             "surface_pours": pours, "stitching_vias": stitch_res.get("created", 0), "box": box,

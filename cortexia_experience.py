@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 import uuid
 from datetime import datetime, timedelta
@@ -100,12 +101,49 @@ def _parse_time(value: object) -> datetime | None:
         return None
 
 
-# 探测/测试会话不是真实使用，不能进经验库，否则会归纳出给模型看的假规则
-_EXPERIMENT_PREFIXES = ("probe_", "test_", "eval_")
+# 每条经验都要能说清来源，归纳只吃真实使用。来源由会话类型显式归类，
+# 不再只靠猜名字：探测/评测/子代理/外部 agent 的样本一律隔离。
+_EXPERIMENT_PREFIXES = ("probe_", "test_", "eval_", "sess_")
+_SOURCE_LABELS = ("real", "probe", "test", "eval", "subagent", "external", "unknown")
+_REAL_SOURCES = ("real", "unknown")
+
+
+def classify_source(session_id: object) -> str:
+    """按会话类型归来源。连字符/下划线都认，外部 agent、子代理单列。"""
+    raw = str(session_id or "").strip()
+    if not raw:
+        return "unknown"
+    low = raw.lower()
+    if low.startswith("external:") or low.startswith("external_") or low.startswith("ext:"):
+        return "external"
+    norm = re.sub(r"[-]+", "_", low)
+    if norm.startswith("subagent"):
+        return "subagent"
+    if norm.startswith("probe_"):
+        return "probe"
+    if norm.startswith("test_"):
+        return "test"
+    if norm.startswith("eval_"):
+        return "eval"
+    if norm.startswith("sess_"):
+        return "test"
+    return "real"
 
 
 def _is_experiment_session(session_id: object) -> bool:
-    return str(session_id or "").startswith(_EXPERIMENT_PREFIXES)
+    return classify_source(session_id) not in _REAL_SOURCES
+
+
+def event_source(event: dict) -> str:
+    """读取事件来源；历史事件没有 source 字段就按会话名回推。"""
+    src = str((event or {}).get("source") or "").strip()
+    if src in _SOURCE_LABELS:
+        return src
+    return classify_source((event or {}).get("session"))
+
+
+def _event_is_real(event: dict) -> bool:
+    return event_source(event) in _REAL_SOURCES
 
 
 def _read_json(path: Path) -> dict | list | None:
@@ -213,6 +251,18 @@ def _external_kind(error: object) -> str | None:
     return None
 
 
+_TOOL_NAME_RE = re.compile(
+    r"\b(eda_[a-z0-9_]+|pcb_[a-z0-9_]+|sch_[a-z0-9_]+|claw_[a-z0-9_]+|ch_[a-z0-9_]+"
+    r"|task_[a-z0-9_]+|memory_[a-z0-9_]+|hw_[a-z0-9_]+|ext_[a-z0-9_]+|job_[a-z0-9_]+"
+    r"|write_file|read_file|apply_patch|execute_command|grep_search|list_dir|glob_files"
+    r"|vision_assist|skill|subagent|project_probe)\b")
+
+
+def _extract_tool_names(text: object) -> list[str]:
+    """从「缺什么能力」的描述里抽出具体工具名，作为 gap 的可判定标识。"""
+    return sorted({m.group(1) for m in _TOOL_NAME_RE.finditer(str(text or ""))})
+
+
 def _gap_id(gap_type: str, capability: str, error_kind: str) -> str:
     raw = f"{gap_type}|{capability}|{error_kind}"
     return "gap_" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
@@ -220,20 +270,33 @@ def _gap_id(gap_type: str, capability: str, error_kind: str) -> str:
 
 def _upsert_gap(gap_type: str, capability: str, error_kind: str,
                 evidence: dict | None, root: str | Path | None,
+                tools: list[str] | None = None,
                 ) -> None:
     gaps = load_gaps(root)
     stamp = _now()
     gap_id = _gap_id(gap_type, capability, error_kind)
+    toolset = sorted({t for t in (tools or []) if t})
+    target = None
     for gap in gaps:
-        if gap.get("id") != gap_id:
+        if gap.get("type") != gap_type:
             continue
-        gap["blocked_calls"] = int(gap.get("blocked_calls") or 0) + 1
-        gap["last_seen"] = stamp
-        gap["status"] = "open"
-        items = gap.get("evidence") or []
+        if gap.get("id") == gap_id:
+            target = gap
+            break
+        # 工具集有交集就并到同一条，避免同一能力换种措辞就重复登记
+        if toolset and set(toolset) & set(gap.get("tools") or []):
+            target = gap
+            break
+    if target is not None:
+        target["blocked_calls"] = int(target.get("blocked_calls") or 0) + 1
+        target["last_seen"] = stamp
+        target["status"] = "open"
+        if toolset:
+            target["tools"] = sorted(set(target.get("tools") or []) | set(toolset))
+        items = target.get("evidence") or []
         if evidence:
             items = (items + [evidence])[-MAX_GAP_EVIDENCE:]
-        gap["evidence"] = items
+        target["evidence"] = items
         save_gaps(gaps, root)
         return
 
@@ -241,7 +304,9 @@ def _upsert_gap(gap_type: str, capability: str, error_kind: str,
         "id": gap_id,
         "type": gap_type,
         "capability": capability,
+        "detail": capability,
         "error_kind": error_kind,
+        "tools": toolset,
         "status": "open",
         "blocked_calls": 1,
         "first_seen": stamp,
@@ -269,17 +334,27 @@ def _record_external_gap(session_id: str, tool: str, error: object,
             "error": str(error)[:300], "args": _brief_args(args),
         },
         root,
+        tools=[tool],
     )
 
 
 def _resolve_gaps_for_tool(tool: str, root: str | Path | None = None) -> None:
-    """工具后来成功了，说明缺口恢复，登记为 resolved。"""
+    """工具后来成功了，说明缺口恢复，登记为 resolved。
+
+    external_unavailable 按工具名匹配；tool_missing 按登记时抽取的工具名匹配——
+    以前 tool_missing 用自由文本当标识，永远没法自动恢复，只能人工清。
+    """
     gaps = load_gaps(root)
     changed = False
     for gap in gaps:
-        if (gap.get("type") == "external_unavailable"
-                and gap.get("capability") == tool
-                and gap.get("status") == "open"):
+        if gap.get("status") != "open":
+            continue
+        hit = False
+        if gap.get("type") == "external_unavailable" and gap.get("capability") == tool:
+            hit = True
+        if tool and tool in (gap.get("tools") or []):
+            hit = True
+        if hit:
             gap["status"] = "resolved"
             gap["resolved_at"] = _now()
             changed = True
@@ -298,6 +373,7 @@ def record_missing_capability(description: str, session_id: str = "",
         "tool_missing", capability, "no_tool",
         {"ts": _now(), "session": session_id, "source": source},
         root,
+        tools=_extract_tool_names(capability),
     )
     return capability
 
@@ -317,6 +393,30 @@ def process_gap_markers(text: str, session_id: str = "",
     return cleaned
 
 
+def record_low_efficiency(category: str, detail: str = "", session_id: str = "",
+                          tool: str = "", root: str | Path | None = None) -> None:
+    """记录「没报错但低效」的信号：停摆、质量停滞、重复探测。
+
+    经验层原来只认工具失败。工具循环的看门狗能发现反复打转、DRC 不降这类
+    低效模式，但它们不产生 error，进不了失败记录。这里把这类负反馈也落进
+    事件流，归纳时当作「低效经验」处理，避免经验层只看见报错的坑。
+    """
+    try:
+        if not session_id:
+            return
+        if _is_experiment_session(session_id):
+            return
+        _append(_store_path(root), {
+            "kind": "signal", "ts": _now(),
+            "category": str(category or "")[:40],
+            "detail": str(detail or "")[:300],
+            "tool": str(tool or ""), "session": session_id,
+            "source": classify_source(session_id),
+        })
+    except Exception:  # noqa: BLE001
+        return
+
+
 # ---------------------------------------------------------------------------
 # 待修复清单
 #
@@ -330,6 +430,52 @@ REPAIR_DIR_NAME = "待处理"
 
 def _repair_dir(root: str | Path | None = None) -> Path:
     return Path(root or VAULT_DIR) / REPAIR_DIR_NAME
+
+
+# 工具 → 实现文件。修复候选据此把「提示教不动的坑」直接指到要改的源码，
+# 让经验链条从「提醒」延伸到「改这一处」。只做定位，不自动改源码。
+_TOOL_IMPL_MAP = {
+    "read_file": "cortexia_workspace_tools.py",
+    "grep_search": "cortexia_workspace_tools.py",
+    "list_dir": "cortexia_workspace_tools.py",
+    "glob_files": "cortexia_workspace_tools.py",
+    "write_file": "cortexia_workspace_tools.py",
+    "apply_patch": "cortexia_workspace_tools.py",
+    "execute_command": "cortexia_workspace_tools.py",
+    "eda_invoke": "plugins/eda/tools.py",
+    "eda_open": "plugins/eda/tools.py",
+    "eda_documents": "plugins/eda/tools.py",
+    "eda_open_document": "plugins/eda/tools.py",
+    "eda_doc_api": "plugins/eda/tools.py",
+    "pcb_route": "cortexia_pcb_router.py",
+    "pcb_check_drc": "plugins/eda/tools.py",
+    "pcb_query": "plugins/eda/tools.py",
+    "sch_read": "plugins/eda/tools.py",
+    "memory_search": "cortexia_memory_search.py",
+    "ch_status": "cortexia_component_hub.py",
+    "ch_search": "cortexia_component_hub.py",
+}
+
+
+def _impl_file(tool: str) -> str:
+    return _TOOL_IMPL_MAP.get(str(tool or ""), "")
+
+
+def _stub_content(tool: str, signature: str, rule: dict) -> str:
+    trigger = str(rule.get("trigger") or "").strip()
+    verify = str(rule.get("verify") or "").strip()
+    return (
+        '"""回归测试桩：经验层判定的工具实现缺陷。\n\n'
+        f"工具：{tool}  签名：{signature}\n"
+        f"触发特征：{trigger}\n"
+        f"期望行为：{verify}\n\n"
+        "补上可离线跑的复现与断言后，迁到 tests/ 运行。\n"
+        '"""\n\n\n'
+        f"def test_{tool}_{signature}():\n"
+        "    # TODO: 构造最小输入复现「上面描述的错误」\n"
+        "    # TODO: 断言修复后返回正确结果 / 不再报该错误\n"
+        '    raise NotImplementedError("补上复现与断言")\n'
+    )
 
 
 def export_repair_tickets(root: str | Path | None = None,
@@ -389,18 +535,28 @@ def export_repair_tickets(root: str | Path | None = None,
         else:
             lines.extend(["（日志已轮转，没有保留最近失败原文，按签名复现即可。）", ""])
 
+        impl = _impl_file(tool)
+        safe_tool = re.sub(r"[^A-Za-z0-9_]+", "_", tool).strip("_") or "tool"
+        stub_rel = f"stubs/{safe_tool}-{first_sig}_test.py"
         lines.extend([
+            "## 修复候选（经验→代码闭环）",
+            "",
+            f"- 目标实现：{impl or '（未映射到具体文件，需人工定位）'}",
+            f"- 回归测试桩：`{stub_rel}`（已生成在同目录，补上复现与断言即可跑）",
+            "- 落法：先补桩里的复现与断言，再改实现让测试通过，最后跑相关测试确认。",
+            "",
             "## 为什么交给人",
             "",
             "提示词规则已经教过，仍然以同一签名失败，说明问题在调用路径、外部依赖"
-            "或实现本身，不是措辞能解决的。系统只生成清单，不改源码。",
+            "或实现本身，不是措辞能解决的。系统生成修复候选和测试桩，但不自动改源码。",
             "",
             "## 处理建议",
             "",
             "1. 按上面的参数复现一次，确认错误可重现。",
-            "2. 在工具实现里定位：优先看报错点附近的异常分支和外部依赖。",
-            "3. 改完跑 `python cortexia-ai.py health-check` 和相关测试。",
-            "4. 用 `python cortexia-ai.py experience rules` 看规则是否还在复发。",
+            "2. 在「目标实现」里定位：优先看报错点附近的异常分支和外部依赖。",
+            "3. 补全测试桩，改实现直到测试通过。",
+            "4. 跑 `python cortexia-ai.py health-check` 和相关测试。",
+            "5. 用 `python cortexia-ai.py experience rules` 看规则是否还在复发。",
             "",
             "注意：cortexia_workspace.py、cortexia_workspace_tools.py、"
             "cortexia_permissions.py、cortexia_spill.py、tests/ 是只读内核，不在可改范围。",
@@ -412,6 +568,10 @@ def export_repair_tickets(root: str | Path | None = None,
             directory.mkdir(parents=True, exist_ok=True)
             path = directory / f"待修复-{rule.get('id')}-{now.strftime('%Y%m%d')}.md"
             path.write_text("\n".join(lines), encoding="utf-8")
+            stub_dir = directory / "stubs"
+            stub_dir.mkdir(parents=True, exist_ok=True)
+            (stub_dir / f"{safe_tool}-{first_sig}_test.py").write_text(
+                _stub_content(tool, first_sig, rule), encoding="utf-8")
         except OSError:
             continue
 
@@ -435,9 +595,32 @@ def normalize_error(text: object) -> str:
     return value[:160] or "unknown"
 
 
-def failure_signature(tool: str, error: object, args: dict | None) -> str:
+_PATH_FAMILY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]{1,30})-[0-9a-f]{6,}")
+
+
+def error_feature(error: object) -> str:
+    """抽不参与抹平的结构特征：路径族这类能区分根因、又不该被合并的标记。
+
+    .spill 下 pcb_query-<hash>.txt、read_file-<hash>.txt 这类临时文件，抹平路径
+    后全变成一个签名，但它们族不同、根因也不同。保留族名让同类聚在一起、
+    异类不混。
+    """
+    text = str(error or "")
+    families = sorted({m.group(1) for m in _PATH_FAMILY_RE.finditer(text)})
+    return ",".join(families)[:80]
+
+
+def failure_signature(tool: str, error: object, args: dict | None,
+                      error_code: object = "") -> str:
+    """签名 = 工具 + 归一化错误模板 + 参数键 + error_code + 路径族。
+
+    旧签名只看前三项，会把「同工具不同错误类别」并成一个坑；这里把
+    error_code 和路径族带进来，让同签名真正同根因。
+    """
     keys = ",".join(sorted((args or {}).keys()))
-    raw = f"{tool}|{normalize_error(error)}|{keys}"
+    code = str(error_code or "").strip()
+    feature = error_feature(error)
+    raw = f"{tool}|{normalize_error(error)}|{keys}|{code}|{feature}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
@@ -516,7 +699,7 @@ def similar_failures(events: list[dict], signature: str,
         event for event in events
         if event.get("kind") == "fail"
         and event.get("signature") == signature
-        and not _is_experiment_session(event.get("session"))
+        and _event_is_real(event)
     ][-limit:]
     return [
         {
@@ -546,10 +729,10 @@ def summary(root: str | Path | None = None, days: int = 7,
     events = _load_events(_store_path(root))
     recent = [event for event in events
               if (event.get("ts") or "") >= cutoff
-              and not _is_experiment_session(event.get("session"))]
+              and _event_is_real(event)]
     fails = [event for event in recent
              if event.get("kind") == "fail"
-             and not _is_experiment_session(event.get("session"))]
+             and _event_is_real(event)]
 
     groups: dict[str, list[dict]] = {}
     for event in fails:
@@ -569,6 +752,13 @@ def summary(root: str | Path | None = None, days: int = 7,
     unresolved = sum(
         1 for event in fails if not _resolved_after(events, event))
 
+    signals = [event for event in recent
+               if event.get("kind") == "signal" and _event_is_real(event)]
+    signal_categories: dict[str, int] = {}
+    for event in signals:
+        cat = str(event.get("category") or "other")
+        signal_categories[cat] = signal_categories.get(cat, 0) + 1
+
     return {
         "days": days,
         "events": len(recent),
@@ -576,6 +766,8 @@ def summary(root: str | Path | None = None, days: int = 7,
         "signatures": len(groups),
         "repeated": len(repeated),
         "unresolved": unresolved,
+        "signals": len(signals),
+        "signal_categories": signal_categories,
         "span_days": span_days,
         "max_repeat": max((len(items) for items in groups.values()), default=0),
         "ready": (
@@ -584,6 +776,199 @@ def summary(root: str | Path | None = None, days: int = 7,
             and len(repeated) >= REVIEW_MIN_REPEATED
         ),
     }
+
+
+# ---------------------------------------------------------------------------
+# 经验库体检（监察机制）
+#
+# 经验层会自己长东西：一次性噪声签名、空话规则、误报缺口、低效信号扎堆。
+# 光靠每日归纳不会清掉这些，久了库就被垃圾撑大、规则也失真。audit 用确定性
+# 判据给出「健康 / 需关注 / 脏」，分级列问题；prune 只清明确安全的垃圾
+# （非真实来源事件、过期的已解决缺口），其余只报告不自动删。
+# ---------------------------------------------------------------------------
+
+AUDIT_ONE_SHOT_WARN = 0.5      # 一次性签名占比超过它，提示签名碎片化/噪声多
+AUDIT_EMPTY_TEXT_MIN = 6       # 规则 trigger/action 短于它，疑似空话
+AUDIT_INEFFECTIVE_MIN_HITS = 5  # 命中这么多次仍常复发，判定规则无效
+AUDIT_INEFFECTIVE_MAX_RATE = 0.3
+AUDIT_STALE_CANDIDATE_DAYS = 30
+AUDIT_SIGNAL_FLOOD = 5          # 单会话低效信号达到它，提示扎堆
+AUDIT_LOG_WARN_BYTES = 1_500_000
+_VAGUE_RULE_WORDS = ("注意", "谨慎", "小心", "保持", "检查环境", "尽量", "适当", "尝试")
+
+
+def _rule_looks_empty(rule: dict) -> bool:
+    action = str(rule.get("action") or "").strip()
+    trigger = str(rule.get("trigger") or "").strip()
+    if len(action) < AUDIT_EMPTY_TEXT_MIN or len(trigger) < AUDIT_EMPTY_TEXT_MIN:
+        return True
+    return len(action) <= 24 and any(w in action for w in _VAGUE_RULE_WORDS)
+
+
+def audit(root: str | Path | None = None, days: int = 7,
+          now: datetime | None = None) -> dict:
+    """对经验库做确定性体检，返回规模、规则质量、缺口、信号的判定与分级问题。"""
+    now = now or datetime.now()
+    events = _load_events(_store_path(root))
+    real = [e for e in events if _event_is_real(e)]
+    non_real = [e for e in events if not _event_is_real(e)]
+    fails = [e for e in real if e.get("kind") == "fail"]
+    oks = [e for e in real if e.get("kind") == "ok"]
+    signals = [e for e in real if e.get("kind") == "signal"]
+    rules = load_rules(root)
+    gaps = load_gaps(root)
+
+    groups: dict[str, list[dict]] = {}
+    for event in fails:
+        groups.setdefault(event.get("signature") or "?", []).append(event)
+    one_shot = {s: items for s, items in groups.items() if len(items) == 1}
+    one_shot_resolved = {s: items for s, items in one_shot.items()
+                         if _resolved_after(events, items[0])}
+    sig_count = len(groups)
+    one_shot_ratio = len(one_shot) / sig_count if sig_count else 0.0
+
+    empty_rules, ineffective, stale = [], [], []
+    status_counts = {"active": 0, "candidate": 0, "retired": 0}
+    for rule in rules:
+        status = rule.get("status") or "candidate"
+        status_counts[status] = status_counts.get(status, 0) + 1
+        if status == "retired":
+            continue
+        rid = rule.get("id")
+        if _rule_looks_empty(rule):
+            empty_rules.append(rid)
+        hits = int(rule.get("hits") or 0)
+        succ = int(rule.get("successes") or 0)
+        if hits >= AUDIT_INEFFECTIVE_MIN_HITS and (succ / max(hits, 1)) < AUDIT_INEFFECTIVE_MAX_RATE:
+            ineffective.append(rid)
+        if status == "candidate" and not rule_metrics(rule)["sessions"]:
+            created = _parse_time(rule.get("created") or rule.get("updated") or "")
+            if created and (now.replace(tzinfo=None) - created).days >= AUDIT_STALE_CANDIDATE_DAYS:
+                stale.append(rid)
+
+    ok_tools = {e.get("tool") for e in oks if e.get("tool")}
+    fp_gaps = []
+    for gap in gaps:
+        if gap.get("status") != "open":
+            continue
+        if gap.get("type") == "tool_missing" and (set(gap.get("tools") or []) & ok_tools):
+            fp_gaps.append(gap.get("id"))
+        elif gap.get("type") == "external_unavailable" and gap.get("capability") in ok_tools:
+            fp_gaps.append(gap.get("id"))
+
+    session_signals: dict[str, int] = {}
+    for event in signals:
+        sess = event.get("session") or "?"
+        session_signals[sess] = session_signals.get(sess, 0) + 1
+    flood = [s for s, n in session_signals.items() if n >= AUDIT_SIGNAL_FLOOD]
+
+    path = _store_path(root)
+    try:
+        size = path.stat().st_size if path.exists() else 0
+    except OSError:
+        size = 0
+
+    findings: list[dict] = []
+
+    def _add(level: str, kind: str, count: int, action: str, sample=None) -> None:
+        if count > 0:
+            findings.append({"level": level, "kind": kind, "count": count,
+                             "action": action, "sample": (sample or [])[:5]})
+
+    if one_shot and one_shot_ratio >= AUDIT_ONE_SHOT_WARN:
+        resolved_sample = list(one_shot_resolved) or list(one_shot)
+        _add("warn", "one_shot_noise", len(one_shot),
+             f"一次性失败签名占比高（其中 {len(one_shot_resolved)} 条之后已成功，可为噪声）；"
+             "确认后不必逐条追", resolved_sample)
+    _add("bad", "empty_rule_text", len(empty_rules),
+         "规则措辞空泛，收紧 trigger/action 或退役", empty_rules)
+    _add("bad", "ineffective_rule", len(ineffective),
+         "规则命中多却常复发，转 repair 出修复候选或退役", ineffective)
+    _add("warn", "stale_candidate_rule", len(stale),
+         "候选规则长期无验证，复核来源或退役", stale)
+    _add("warn", "false_positive_gap", len(fp_gaps),
+         "缺口对应工具已成功过，属误报；下次该工具成功会自动 resolved", fp_gaps)
+    _add("warn", "signal_flood", len(flood),
+         "低效信号集中在少数会话，排查是否真的低效或信号误记", flood)
+    _add("warn", "non_real_residue", len(non_real),
+         "库里有非真实来源事件，可 audit --prune 清掉", [
+             f"{e.get('kind')}:{e.get('session') or '-'}" for e in non_real])
+    if size >= AUDIT_LOG_WARN_BYTES:
+        _add("bad", "log_size", 1,
+             f"事件文件 {size} 字节接近上限，考虑清理旧记录", [size])
+
+    verdict = ("dirty" if any(f["level"] == "bad" for f in findings)
+               else "attention" if findings else "healthy")
+
+    return {
+        "generated": _now(),
+        "window_days": days,
+        "verdict": verdict,
+        "scale": {
+            "events": len(events),
+            "failures": len(fails),
+            "signatures": sig_count,
+            "one_shot": len(one_shot),
+            "one_shot_ratio": round(one_shot_ratio, 3),
+            "one_shot_resolved": len(one_shot_resolved),
+            "signals": len(signals),
+            "file_bytes": size,
+        },
+        "rules": {
+            "active": status_counts.get("active", 0),
+            "candidate": status_counts.get("candidate", 0),
+            "retired": status_counts.get("retired", 0),
+            "empty_text": len(empty_rules),
+            "ineffective": len(ineffective),
+            "stale": len(stale),
+        },
+        "gaps": {
+            "open": sum(1 for g in gaps if g.get("status") == "open"),
+            "resolved": sum(1 for g in gaps if g.get("status") == "resolved"),
+            "false_positive": len(fp_gaps),
+        },
+        "signals": {"total": len(signals), "flood_sessions": flood},
+        "findings": findings,
+        "prunable": {
+            "non_real_events": len(non_real),
+            "stale_resolved_gaps": sum(
+                1 for g in gaps if g.get("status") == "resolved"),
+        },
+    }
+
+
+def prune(root: str | Path | None = None, now: datetime | None = None,
+          gap_days: int = 7) -> dict:
+    """清掉明确安全的垃圾：非真实来源事件、已解决且过了 gap_days 的缺口。"""
+    now = now or datetime.now()
+    path = _store_path(root)
+    events = _load_events(path)
+    kept = [e for e in events if _event_is_real(e)]
+    removed_events = len(events) - len(kept)
+    if removed_events:
+        backup = path.with_suffix(f".jsonl.bak-prune-{now.strftime('%Y%m%d_%H%M%S')}")
+        try:
+            shutil.copy2(path, backup)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(
+                "\n".join(json.dumps(e, ensure_ascii=False) for e in kept) + "\n",
+                encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            return {"error": "清理事件失败", "events": 0, "gaps": 0}
+
+    gaps = load_gaps(root)
+    kept_gaps = []
+    for gap in gaps:
+        if gap.get("status") == "resolved":
+            rt = _parse_time(gap.get("resolved_at") or "")
+            if rt and (now.replace(tzinfo=None) - rt).days >= gap_days:
+                continue
+        kept_gaps.append(gap)
+    removed_gaps = len(gaps) - len(kept_gaps)
+    if removed_gaps:
+        save_gaps(kept_gaps, root)
+    return {"events": removed_events, "gaps": removed_gaps}
 
 
 SYSTEM_REVIEW = """你是经验归纳员。给你一批工具失败记录和现有规则。
@@ -600,6 +985,7 @@ SYSTEM_REVIEW = """你是经验归纳员。给你一批工具失败记录和现�
 5. 现有规则可以改措辞（带 id 输出）或淘汰（放进 retire 数组），不要重复造同签名的规则。
 6. 规则必须能在调用侧执行：选对工具、补齐真正缺失的参数、换参数、先查询再操作。不能要求修改源码或打补丁。
 7. 参数结构以工具 schema 为准，不要臆造必填字段。错误里出现 traceback、插件内部路径、库内部报错，或 schema 本身没有缺失字段时，这是实现缺陷，不要写成“补齐参数”；这类不要产出规则，交给 relapse 待修复清单。
+8. low_efficiency 里是「没报错但低效」的信号（反复探测、原地打转、质量指标不降）。这类可归纳成「换策略/不要同参重试」的规则，但不要写成具体工具调用步骤。
 
 严格输出 JSON，不要 markdown 代码块：
 {"rules":[{"id":"已有规则 id（可选）","signatures":["..."],"tools":["..."],"trigger":"...","check":"...","action":"...","verify":"..."}],"retire":["rule_id"]}"""
@@ -945,7 +1331,7 @@ def review(root: str | Path | None = None, now: datetime | None = None,
         event for event in events
         if event.get("kind") == "fail"
         and (event.get("ts") or "") > last_review
-        and not _is_experiment_session(event.get("session"))
+        and _event_is_real(event)
     ]
     if not fails and not force:
         return {"skipped": "no_new_failures", "failures": 0}
@@ -991,6 +1377,17 @@ def review(root: str | Path | None = None, now: datetime | None = None,
             }
             for rule in rules if rule.get("status") != "retired"
         ],
+        "low_efficiency": [
+            {
+                "ts": event.get("ts"),
+                "category": event.get("category"),
+                "tool": event.get("tool"),
+                "detail": str(event.get("detail") or "")[:200],
+            }
+            for event in events
+            if event.get("kind") == "signal" and _event_is_real(event)
+            and (event.get("ts") or "") > last_review
+        ][-30:],
     }
 
     if not dry_run:
@@ -1128,7 +1525,8 @@ def review(root: str | Path | None = None, now: datetime | None = None,
 
 
 def attach(session_id: str, tool: str, args: dict, result: dict,
-           root: str | Path | None = None) -> dict:
+           root: str | Path | None = None,
+           source: str | None = None) -> dict:
     """给工具结果补历史失败和规则提示，并记录闭环验证事件。
 
     任何异常都吞掉，不影响工具调用本身。
@@ -1140,6 +1538,7 @@ def attach(session_id: str, tool: str, args: dict, result: dict,
             return result
         if _is_experiment_session(session_id):
             return result
+        src = source if source in _SOURCE_LABELS else classify_source(session_id)
         path = _store_path(root)
         # 用户主动拒绝 / Esc 中止不记，避免污染；但越权路径（denied 且带
         # error_code，如 PATH_ESCAPE）是 agent 的真实错误，必须记下来
@@ -1154,20 +1553,21 @@ def attach(session_id: str, tool: str, args: dict, result: dict,
         if "error" not in result:
             _append(path, {
                 "kind": "ok", "ts": stamp, "tool": tool,
-                "session": session_id,
+                "session": session_id, "source": src,
             })
             _settle_outcomes(events, session_id, tool, None, "ok", root=root)
             _resolve_gaps_for_tool(tool, root=root)
             return result
 
         error = result.get("error")
-        signature = failure_signature(tool, error, args)
+        signature = failure_signature(tool, error, args, result.get("error_code"))
+
         prior = similar_failures(events, signature)
 
         # 先落盘本次失败，再结算旧规则：待修复清单要能读到这次失败的参数和错误原文
         _append(path, {
             "kind": "fail", "ts": stamp, "tool": tool,
-            "session": session_id, "signature": signature,
+            "session": session_id, "source": src, "signature": signature,
             "error_code": result.get("error_code", ""),
             "error": str(error)[:800],
             "args_keys": sorted((args or {}).keys()),
@@ -1196,6 +1596,65 @@ def attach(session_id: str, tool: str, args: dict, result: dict,
         return result
     except Exception:  # noqa: BLE001
         return result
+
+
+# ---------------------------------------------------------------------------
+# 签名迁移：把历史事件的签名重算成新算法（加 error_code + 路径族）
+#
+# 新签名更细，会带来一批新哈希。为了让老规则不断链，迁移时把所有历史失败
+# 重算一遍，建 旧→新 映射，再把规则里的 signatures 一并替换。
+# ---------------------------------------------------------------------------
+
+
+def migrate_signatures(root: str | Path | None = None) -> dict:
+    path = _store_path(root)
+    events = _load_events(path)
+    mapping: dict[str, set[str]] = {}
+    changed = 0
+    for event in events:
+        if event.get("kind") != "fail" or not event.get("signature"):
+            continue
+        old = str(event.get("signature"))
+        new = failure_signature(
+            event.get("tool") or "", event.get("error") or "",
+            event.get("args") or {}, event.get("error_code") or "")
+        if old != new:
+            mapping.setdefault(old, set()).add(new)
+            event["signature"] = new
+            changed += 1
+
+    if changed:
+        tmp = path.with_suffix(".tmp")
+        try:
+            tmp.write_text(
+                "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n",
+                encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            return {"error": "写入事件文件失败", "events": 0, "rules": 0}
+
+    rules = load_rules(root)
+    rchanged = 0
+    for rule in rules:
+        sigs = rule.get("signatures") or []
+        new_sigs: list[str] = []
+        for sig in sigs:
+            if sig in mapping:
+                new_sigs.extend(sorted(mapping[sig]))
+            else:
+                new_sigs.append(sig)
+        deduped = sorted(set(new_sigs))
+        if deduped != sigs:
+            rule["signatures"] = deduped
+            rchanged += 1
+    if rchanged:
+        save_rules(rules, root)
+
+    return {
+        "events": changed,
+        "rules": rchanged,
+        "old_signatures": len(mapping),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1382,10 +1841,10 @@ def cmd_experience(args, vault_dir: Path) -> None:
     events = _load_events(path)
     fails = [event for event in events
              if event.get("kind") == "fail"
-             and not _is_experiment_session(event.get("session"))]
+             and _event_is_real(event)]
     oks = [event for event in events
            if event.get("kind") == "ok"
-           and not _is_experiment_session(event.get("session"))]
+           and _event_is_real(event)]
 
     if sub == "eval":
         result = replay(vault_dir)
@@ -1530,6 +1989,43 @@ def cmd_experience(args, vault_dir: Path) -> None:
             print("  没有达到阈值的规则。")
         return
 
+    if sub == "migrate":
+        result = migrate_signatures(vault_dir)
+        print(f"  {json.dumps(result, ensure_ascii=False)}")
+        return
+
+    if sub == "signals":
+        signals = [event for event in events
+                   if event.get("kind") == "signal" and _event_is_real(event)]
+        if not signals:
+            print("  没有低效信号。")
+            return
+        for event in signals[-getattr(args, "limit", 20):]:
+            print(f"  {event.get('ts')}  [{event.get('category')}]  "
+                  f"{event.get('tool') or '-'}  {str(event.get('detail') or '')[:100]}")
+        return
+
+    if sub == "audit":
+        result = audit(vault_dir)
+        if getattr(args, "prune", False):
+            result["pruned"] = prune(vault_dir)
+        if getattr(args, "json", False):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+        print(f"  经验库体检: {result['verdict']}")
+        s = result["scale"]
+        print(f"  规模: 失败 {s['failures']} / 签名 {s['signatures']} / "
+              f"一次性 {s['one_shot']}（{s['one_shot_ratio']:.0%}）/ 信号 {s['signals']}")
+        if not result["findings"]:
+            print("  未发现垃圾。")
+        for f in result["findings"]:
+            print(f"  [{f['level']}] {f['kind']} x{f['count']} -> {f['action']}")
+            if f.get("sample"):
+                print(f"      样本: {', '.join(str(x) for x in f['sample'])}")
+        if result.get("pruned"):
+            print(f"  已清理: {result['pruned']}")
+        return
+
     if sub == "review":
         result = review(vault_dir, force=getattr(args, "force", False),
                         dry_run=getattr(args, "dry_run", False))
@@ -1550,6 +2046,10 @@ def cmd_experience(args, vault_dir: Path) -> None:
     print(f"  规则: 生效 {rules['counts']['active']} / "
           f"候选 {rules['counts']['candidate']} / 退役 {rules['counts']['retired']}")
     print(f"  能力缺口: 未解决 {open_gaps} / 共 {len(gaps)}")
+    if stats.get("signals"):
+        cats = "、".join(f"{k} {v}"
+                        for k, v in sorted(stats.get("signal_categories", {}).items()))
+        print(f"  低效信号（近 7 天）: {stats['signals']} 条（{cats}）")
     if stats["ready"]:
         print("  状态: 数据量已过阈值，每日归纳会自动跑；也可以 experience review 手动触发。")
     else:

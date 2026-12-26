@@ -1341,6 +1341,9 @@ _STRATEGY_NUDGE = (
 STALL_NUDGE_AT = 6
 STALL_WARN_AT = 10
 STALL_STOP_AT = 14
+# 连续多少步「只有只读 EDA 诊断」仍算数（清零停摆计数）。硬件排障要先读规则/查图元/跑
+# DRC 才能定位，这段不该被当原地打转砍掉；额度用完后诊断读不再清零，照常会中止。
+STALL_DIAG_BUDGET = 12
 QUALITY_STALL_NUDGE_AT = 3
 QUALITY_STALL_STOP_AT = 6
 # 同一族命令（数字归一后的骨架相同，例如 tmp/pour_probe15.py 和 pour_probe16.py）
@@ -1354,6 +1357,7 @@ _PLUGIN_WRITE_TOOLS = {
     "pcb_layout", "pcb_move", "pcb_move_text", "pcb_clear_routing",
     "pcb_add_components", "pcb_add_tracks", "pcb_add_vias", "pcb_set_outline",
     "pcb_set_copper_layers", "pcb_export", "pcb_sync_schematic",
+    "pcb_rollback", "pcb_modify_tracks", "pcb_remove_vias",
     "sch_layout", "sch_place_components", "sch_add_net_labels", "sch_add_wires",
     "sch_connect_pins", "sch_update_components", "sch_replace_components",
     "sch_remove_primitives", "sch_add_texts", "sch_remove_pin_wires",
@@ -1383,18 +1387,21 @@ def _is_scratch_path(path: str) -> bool:
 
 def _tool_progress_signal(name: str, tool_input: dict, result) -> bool:
     """这次工具调用是否算「有效进展」——看门狗用它决定是否清零停摆计数。"""
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    meta = result.get("_meta") if isinstance(result, dict) else None
+    # undo 快照 = 板子/文件被真正改过。partial（部分网络没布通、DRC 还没清）
+    # 不等于「没动」，所以只要带 undo 就算进展，死结交质量看门狗按指标兜底。
+    # 必须在 _result_failed 判断之前：_result_failed 把 partial 也算未完成。
+    if isinstance(meta, dict) and meta.get("undo"):
+        return True
     if _result_failed(result):
         return False
-    tool_input = tool_input if isinstance(tool_input, dict) else {}
     if name in WRITE_TOOLS:
         path = str(tool_input.get("file_path") or tool_input.get("path") or "")
         return not _is_scratch_path(path)
     if not isinstance(result, dict):
         return False
-    meta = result.get("_meta")
     if isinstance(meta, dict):
-        if meta.get("undo"):
-            return True
         evidence = meta.get("evidence")
         if isinstance(evidence, list) and evidence:
             items = [e for e in evidence if isinstance(e, dict)]
@@ -1419,6 +1426,53 @@ def _tool_progress_signal(name: str, tool_input: dict, result) -> bool:
 
 
 _QUALITY_TOOL_HINTS = ("drc", "audit", "pcb_route", "pcb_review")
+
+
+# 纯只读 EDA 诊断工具：读设计规则、查图元、跑 DRC/审计、读原理图等。它们不改板，
+# 但在硬件排障里必须先读才能定位。_tool_diag_signal 判定一次调用是否属于这类，
+# 供停摆看门狗在「只诊断还没动手」的早期阶段不被误杀（额度见 STALL_DIAG_BUDGET）。
+_EDA_DIAG_TOOLS = {
+    "pcb_drc_config", "pcb_query", "pcb_state", "pcb_net_info", "pcb_layers",
+    "pcb_dfm", "pcb_diff", "pcb_check_drc", "pcb_audit", "pcb_review",
+    "sch_read", "sch_audit", "sch_drc", "sch_verify_netlist",
+    "eda_documents", "eda_boards", "eda_schematic_pages",
+    "eda_document_control", "eda_markers", "eda_status", "eda_sessions",
+}
+# 既可写也可读的工具：只有这些 action 才算「诊断读」。
+_DIAG_READ_ACTIONS = {
+    "pcb_pour": {"list", "get", "info", "status", "verify"},
+    "pcb_drc_config": {"get", "list_configs", "get_config", "pour_connect_get"},
+    "pcb_netclass": {"list"},
+    "pcb_diff_pair": {"list"},
+    "pcb_equal_length": {"list"},
+    "pcb_pad_pair_group": {"list"},
+    "pcb_layers": {"list", "stackup"},
+    "pcb_net_info": {"all", "info", "primitives", "length"},
+    "pcb_add_keepout": {"list", "get"},
+    "pcb_modify_tracks": {"list"},
+    "pcb_modify_vias": {"list"},
+    "pcb_remove_components": {"list"},
+}
+
+
+def _tool_diag_signal(name: str, tool_input: dict, result) -> bool:
+    """这次调用是否算「只读 EDA 诊断进展」。
+
+    只在 _tool_progress_signal 判为无进展时作为补充信号使用：把读规则/查图元/跑 DRC
+    这类不改板但必要的步骤也算作进展，让硬件排障能先诊断再动手。失败/中止不算。
+    """
+    if name not in _EDA_DIAG_TOOLS and name not in _DIAG_READ_ACTIONS:
+        return False
+    if not isinstance(result, dict) or _result_failed(result):
+        return False
+    action = ""
+    if isinstance(tool_input, dict):
+        action = str(tool_input.get("action") or "").lower()
+    allowed = _DIAG_READ_ACTIONS.get(name)
+    if allowed is not None:
+        return action in allowed
+    # 纯读工具（pcb_query/pcb_state/sch_read/eda_documents 等）没有 action 限制
+    return True
 
 
 def _quality_signal(name: str, result):
@@ -1488,7 +1542,8 @@ _STALL_WARN_NUDGE = (
 _STALL_ABORT_NOTE = (
     "本轮已强制中止：连续 {steps} 步没有任何可验证的进展"
     "（用时 {minutes} 分钟、工具调用 {calls} 次）。不要再调用工具，"
-    "基于已有结果直接回答：已经完成了什么、当前卡在哪、缺什么条件、建议下一步怎么做。"
+    "基于已有结果直接回答：已经完成了什么、当前卡在哪、缺什么条件、你决定的下一步怎么做。"
+    "不要在结尾把多个方案或「要不要我…」甩给我挑，能自己决定的就自己定、下一轮直接接着做。"
 )
 _STALL_FOOTER = (
     "\n\n[已中止本轮：连续 {steps} 步无有效进展，用时 {minutes} 分钟、调用 {calls} 次。"
@@ -1499,10 +1554,22 @@ _QUALITY_STALL_NUDGE = (
     "禁止再用原来的路径重试：换一个根因假设，比如从“重布走线”改成“先调设计规则/线宽/层策略”，"
     "或改“先保连通、铺铜贴框、再收间距”的分步顺序。"
 )
+# 布线/DRC 卡住时的专用排查手册：别再拿相同参数重跑布线器，先读失败原因、再读实现。
+_ROUTER_DEBUG_PLAYBOOK = (
+    "布线/DRC 卡住别把布线器当黑盒重跑，按这个顺序排查："
+    "1) 先读结果里的 failures[].reason：budget/deadline 是搜索爆预算、不是没路——缩小范围分批布"
+    "（nets=[...] 逐组）或单独重跑难网；unroutable 是局部拥堵（常见于连接器细间距逃逸）——换 net_order "
+    "先布最挤的网、减小线宽/间距，或对难网用 pcb_add_tracks/pcb_add_vias 人工给几何，或 pcb_move 微调布局后 "
+    "pcb_diff 增量布。"
+    "2) 仍不明白就去读实现：cortexia_pcb_router.py 的 route_board / _build_router / astar，确认它有几层信号层、"
+    "过孔代价、节点/网络预算、布线顺序，别猜。"
+    "3) 禁止用完全相同的参数再跑一次 pcb_route。"
+)
 _QUALITY_STALL_ABORT = (
     "本轮强制中止：关键指标连续 {rounds} 次没有改善（{detail}）。"
     "不要继续调用工具，直接回答：已经试过哪些策略、各自的指标变化、当前卡在哪个硬约束、"
-    "以及建议换哪条路线（含需要我手动确认的高风险操作）。"
+    "以及你决定的下一步怎么做并说明会直接执行。不要把多个方案甩回来让我挑；"
+    "只有花钱/不可逆删除/改硬件规格（层数·器件型号·封装·板框）/对外发送这类硬边界才列出来等我确认。"
 )
 _PROBE_FAMILY_NUDGE = (
     "你已经用同一类命令重复探测 {count} 次（{family}），每次都要付出工具耗时和上下文。"
@@ -2073,6 +2140,11 @@ def run_tool_loop(
     stall_stop_at = int(loop_cfg.get("stall_stop_at", STALL_STOP_AT) or 0)
     stall_steps = 0
     stall_aborted = False
+    # 纯只读 EDA 诊断（读设计规则、查图元、跑 DRC/审计）本身不改板，但在硬件排障里是
+    # 必须的步骤。给它有限额度：连续若干步「只有诊断读」时也清零停摆计数，避免在
+    # 「先诊断再下手」阶段被误判原地打转中止；额度用完后诊断读不再清零，仍会正常中止。
+    stall_diag_budget = int(loop_cfg.get("stall_diag_budget", STALL_DIAG_BUDGET) or 0)
+    diag_streak = 0
     # 质量指标看门狗（DRC 违规数 / 未连通网络数等连续不改善就算死结）
     quality_stall_nudge_at = int(loop_cfg.get("quality_stall_nudge_at", QUALITY_STALL_NUDGE_AT) or 0)
     quality_stall_stop_at = int(loop_cfg.get("quality_stall_stop_at", QUALITY_STALL_STOP_AT) or 0)
@@ -2233,6 +2305,7 @@ def run_tool_loop(
         task_hints: list[str] = []
         step_hints: list[str] = []
         step_progress = False
+        step_diag = False
         step_quality_seen = False
         step_quality_improved = False
         for call in calls:
@@ -2277,6 +2350,8 @@ def run_tool_loop(
             trace.append({"name": name, "input": tool_input, "result": result})
             if executed and _tool_progress_signal(name, tool_input, result):
                 step_progress = True
+            elif executed and _tool_diag_signal(name, tool_input, result):
+                step_diag = True
             if executed:
                 q = _quality_signal(name, result)
                 if q:
@@ -2321,7 +2396,7 @@ def run_tool_loop(
                     hw_audit_fail[scope] = detail
             if executed:
                 fail_streak[name] = (fail_streak.get(name, 0) + 1
-                                     if _result_failed(result) else 0)
+                                     if _result_hard_failed(result) else 0)
             if name in WRITE_TOOLS and not _result_failed(result):
                 write_done = True
             elif (write_done and name in
@@ -2433,6 +2508,14 @@ def run_tool_loop(
                     for fam in qm_stall if qm_stall[fam] >= quality_stall_stop_at)
                 stall_steps = max(stall_steps, q_max)
                 stall_aborted = True
+                try:
+                    import cortexia_experience as _ce
+                    _ce.record_low_efficiency(
+                        "quality_stall", f"质量指标连续不降：{bad}",
+                        session_id=session_id,
+                        tool=",".join(sorted(qm_stall)))
+                except Exception:
+                    pass
                 messages.append({
                     "role": "user",
                     "content": _QUALITY_STALL_ABORT.format(rounds=q_max, detail=bad),
@@ -2444,22 +2527,46 @@ def run_tool_loop(
                 bad = ", ".join(
                     f"{fam}={qm_best.get(fam):g} 停留 {qm_stall[fam]} 次"
                     for fam in qm_stall if qm_stall[fam] >= quality_stall_nudge_at)
+                nudge = _QUALITY_STALL_NUDGE.format(detail=bad)
+                # 布线/DRC 卡住时附上专用排查手册（读失败原因→读实现→禁止同参重跑）
+                if any(fam in ("pcb_failed_nets", "pcb_drc")
+                       for fam in qm_stall if qm_stall[fam] >= quality_stall_nudge_at):
+                    nudge += "\n" + _ROUTER_DEBUG_PLAYBOOK
                 messages.append({
                     "role": "user",
-                    "content": _QUALITY_STALL_NUDGE.format(detail=bad),
+                    "content": nudge,
                 })
 
         # 原地打转看门狗：修改类任务 / 硬件流程里连续没有有效进展就提醒，直到强制中止。
         # 「有效进展」见 _tool_progress_signal：写到 tmp/ 的探测脚本、只读命令、
-        # 失败/超时的工具都不算，所以反复试错不会把计数清零。
+        # 失败/超时的工具都不算；但纯只读 EDA 诊断（读规则/查图元/跑 DRC）在额度内
+        # 算进展（_tool_diag_signal + STALL_DIAG_BUDGET），让排障能先诊断再动手。
         if (requires_delivery or hardware_flow or write_done) and not budget_hit:
-            if step_progress:
+            if step_progress or step_quality_improved:
+                # 有真实改动，或关键指标（DRC/未连网络）在改善，都算进展：
+                # 否则“这轮把 DRC 从 268 降到 47、然后花几步看数据”会被当成原地打转砍掉。
+                stall_steps = 0
+                diag_streak = 0
+            elif step_diag and stall_diag_budget and diag_streak < stall_diag_budget:
+                # 只读 EDA 诊断（读规则/查图元/跑 DRC）：硬件排障先诊断再动手，早期阶段
+                # 不算原地打转。额度用完后不再清零，恢复正常中止逻辑，避免无限空读。
+                diag_streak += 1
                 stall_steps = 0
             else:
+                if not step_diag:
+                    diag_streak = 0
                 stall_steps += 1
                 stall_minutes = max(int((time.monotonic() - loop_started) / 60.0), 1)
                 if stall_stop_at and stall_steps >= stall_stop_at:
                     stall_aborted = True
+                    try:
+                        import cortexia_experience as _ce
+                        _ce.record_low_efficiency(
+                            "stall",
+                            f"连续 {stall_steps} 步无有效进展，{stall_minutes} 分钟，已中止本轮",
+                            session_id=session_id, tool=locals().get("name", ""))
+                    except Exception:
+                        pass
                     messages.append({
                         "role": "user",
                         "content": _STALL_ABORT_NOTE.format(
@@ -2777,6 +2884,26 @@ def _result_failed(result) -> bool:
     meta = result.get("_meta")
     if isinstance(meta, dict):
         status = str(meta.get("status") or "").strip().lower()
+        if status:
+            return status not in ("success", "running")
+    return bool(result.get("error")) or result.get("ok") is False
+
+
+def _result_hard_failed(result) -> bool:
+    """算不算「该工具真的失败了」——用于连续失败计数/暂停工具。
+
+    与 _result_failed 的区别：partial 但如果带 undo（确实改了东西）不算硬失败，
+    避免 pcb_route 正常的部分成功（少数网络没通）被当成连续失败把工具锁死。
+    """
+    if not isinstance(result, dict):
+        return False
+    if result.get("aborted"):
+        return False
+    meta = result.get("_meta")
+    if isinstance(meta, dict):
+        status = str(meta.get("status") or "").strip().lower()
+        if status == "partial":
+            return not bool(meta.get("undo"))
         if status:
             return status not in ("success", "running")
     return bool(result.get("error")) or result.get("ok") is False
@@ -9301,6 +9428,13 @@ def main() -> None:
     ex_eval.add_argument("--apply", action="store_true",
                          help="把回放结果应用到规则状态（退役不复活）")
     ex_sub.add_parser("gaps", help="列出能力缺口（外部依赖缺失 / 无对应工具）")
+    ex_sub.add_parser("migrate", help="重算历史签名（加入 error_code/路径族）并同步规则")
+    ex_signals = ex_sub.add_parser("signals", help="列出低效信号（停摆/质量停滞/重复探测）")
+    ex_signals.add_argument("--limit", "-n", type=int, default=20, help="最多显示多少条")
+    ex_audit = ex_sub.add_parser("audit", help="经验库体检：发现垃圾/低质规则并给处理建议")
+    ex_audit.add_argument("--json", action="store_true", help="输出 JSON")
+    ex_audit.add_argument("--prune", action="store_true",
+                          help="顺带清掉非真实来源事件和过期的已解决缺口")
     ex_repair = ex_sub.add_parser("repair", help="把反复复发的规则导出成待修复清单")
     ex_repair.add_argument("--threshold", type=int, default=3,
                            help="复发次数阈值，默认 3")

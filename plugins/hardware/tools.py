@@ -48,6 +48,81 @@ STATE_WAIT_SECONDS = 1.5
 CHANGE_WAIT_SECONDS = 2.5
 POLL_INTERVAL = 0.05
 
+# 状态 JSON 里这些字段每次都变（心跳时间/运行时长/信号之类），不能拿来判断
+# 指令是否生效，否则一条心跳就会让 changed 恒为真，误报"已生效"。
+VOLATILE_STATE_KEYS = {
+    "uptime", "ts", "timestamp", "time", "rssi", "heap", "free_heap",
+    "ms", "millis", "seq",
+}
+
+
+def _strip_volatile(state) -> dict:
+    if not isinstance(state, dict):
+        return {}
+    return {k: v for k, v in state.items() if k not in VOLATILE_STATE_KEYS}
+
+
+def _is_on(state) -> bool:
+    if not isinstance(state, dict):
+        return False
+    value = state.get("on")
+    if value is None:
+        value = state.get("raw")
+    return bool(value)
+
+
+def _pct(state):
+    if isinstance(state, dict):
+        value = state.get("pct")
+        if isinstance(value, (int, float)):
+            return int(value)
+    return None
+
+
+def _describe(state) -> str:
+    """把状态渲染成一句人话，用于回执摘要。"""
+    if not isinstance(state, dict):
+        return "无状态"
+    if not _is_on(state) and not (state.get("pct") or 0):
+        return "关灯"
+    if not _is_on(state):
+        return "关灯"
+    pct = _pct(state)
+    return f"亮度 {pct}%" if pct is not None else "开灯"
+
+
+def _expect_met(command: str, value, before, after) -> bool:
+    """按指令语义判断回读状态是否达到预期。语义不清楚时退回"有实质变化"。"""
+    cmd = (command or "").strip()
+    if cmd == "on":
+        return _is_on(after)
+    if cmd == "off":
+        return isinstance(after, dict) and not _is_on(after)
+    if cmd == "brightness":
+        target = _pct(after)
+        if target is None or value is None:
+            return False
+        try:
+            return abs(target - int(value)) <= 2
+        except (TypeError, ValueError):
+            return False
+    if cmd == "dim":
+        b, a = _pct(before), _pct(after)
+        if a is None:
+            return False
+        if b is None:
+            return _strip_volatile(before) != _strip_volatile(after)
+        return a < b or b <= 0  # 已在最低亮度也算到位
+    if cmd == "bright":
+        b, a = _pct(before), _pct(after)
+        if a is None:
+            return False
+        if b is None:
+            return _strip_volatile(before) != _strip_volatile(after)
+        return a > b or b >= 100  # 已在最高亮度也算到位
+    # 未知指令：只要有实质字段变化就算生效
+    return _strip_volatile(before) != _strip_volatile(after)
+
 _links: dict[tuple, "_Link"] = {}
 _links_lock = threading.Lock()
 _call_lock = threading.Lock()
@@ -137,6 +212,20 @@ class _Link:
             self.updated.wait(POLL_INTERVAL)
         return self.state.get(topic)
 
+    def wait_until(self, topic: str, predicate, timeout: float) -> str | None:
+        """轮询到状态满足 predicate(parsed_state) 为止；超时返回最后一次状态。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            current = self.state.get(topic)
+            if current is not None:
+                try:
+                    if predicate(_parse_state(current)):
+                        return current
+                except Exception:
+                    pass
+            self.updated.wait(POLL_INTERVAL)
+        return self.state.get(topic)
+
     def close(self) -> None:
         try:
             self.client.loop_stop()
@@ -162,9 +251,20 @@ def _get_link(cfg: dict, devices: list[dict]) -> _Link:
 
 def _find_device(cfg: dict, name: str) -> dict | None:
     wanted = (name or "").strip()
-    for device in cfg.get("devices") or []:
+    devices = cfg.get("devices") or []
+    for device in devices:
         if device.get("name") == wanted:
             return device
+    if not wanted:
+        return None
+    # 模型常把中文别名（"台灯"）当 device 传进来，按 label 兜底匹配；
+    # 只在一个设备命中时才认，避免多个硬件时误配。
+    hits = [d for d in devices
+            if wanted in (d.get("label") or "")
+            or (d.get("label") or "") in wanted
+            or wanted.lower() == (d.get("name") or "").lower()]
+    if len(hits) == 1:
+        return hits[0]
     return None
 
 
@@ -267,6 +367,8 @@ def hw_command(args: dict, ctx) -> dict:
 
     state_topic = device.get("state_topic")
     avail_topic = device.get("avail_topic")
+    command = (args.get("command") or "").strip()
+    value = args.get("value")
 
     with _call_lock:
         try:
@@ -281,6 +383,7 @@ def hw_command(args: dict, ctx) -> dict:
             return _ok(
                 device=device.get("name"), sent=payload, online="offline",
                 state_before=_parse_state(before_raw), changed=False,
+                verified=False,
                 note="板子当前离线，指令已进 broker，等它上线才会执行")
 
         info = link.client.publish(device.get("cmd_topic"), payload, qos=1)
@@ -291,19 +394,36 @@ def hw_command(args: dict, ctx) -> dict:
         if info.rc != 0:
             return _fail(f"发布失败 rc={info.rc}，检查 cmd_topic 和 broker 连接")
 
-        after_raw = link.wait_change(state_topic, before_raw,
-                                     CHANGE_WAIT_SECONDS)
+        before_state = _parse_state(before_raw)
+        # 等到回读状态满足指令预期为止（不是等到"有任意变化"：心跳的 uptime
+        # 每次都变，按原始字符串比较会恒为已生效，误报成功）。
+        after_raw = link.wait_until(
+            state_topic,
+            lambda st: _expect_met(command, value, before_state, st),
+            CHANGE_WAIT_SECONDS)
 
-    changed = after_raw is not None and after_raw != before_raw
+    before_state = _parse_state(before_raw)
+    after_state = _parse_state(after_raw)
+    verified = _expect_met(command, value, before_state, after_state)
+    changed = _strip_volatile(before_state) != _strip_volatile(after_state)
+    if verified:
+        note = f"已生效：{_describe(before_state)} → {_describe(after_state)}"
+    elif changed:
+        note = (f"回读有变化但未达到预期指令效果："
+                f"{_describe(before_state)} → {_describe(after_state)}，"
+                f"板子可能没完全执行 {command}")
+    else:
+        note = (f"指令已发送但回读未确认生效（{_describe(after_state)}），"
+                f"板子可能没收到或不支持该指令")
     return _ok(
         device=device.get("name"),
         sent=payload,
         online=(avail or "").strip() or None,
-        state_before=_parse_state(before_raw),
-        state_after=_parse_state(after_raw),
+        state_before=before_state,
+        state_after=after_state,
         changed=changed,
-        note="状态已变化，指令生效" if changed
-        else "状态没变化：可能板子没收到，或指令没有改变当前状态",
+        verified=verified,
+        note=note,
     )
 
 
@@ -314,20 +434,34 @@ def _with_meta(tool_name: str, result: dict) -> dict:
         return {"ok": False, "error": f"{tool_name} 返回格式异常", "error_code": "INTERNAL"}
     if result.get("ok"):
         evidence: list[dict] = []
+        status = "success"
+        summary = result.get("note") or f"{tool_name} 完成"
+        error = None
         if tool_name == "hw_command":
             changed = bool(result.get("changed"))
             online = result.get("online")
+            # 旧调用方不带 verified 时退回 changed，保持向后兼容
+            verified = bool(result.get("verified", changed))
+            queued_offline = online == "offline"
+            ok = queued_offline or verified
+            if not ok:
+                status = "partial"
+                error = {"category": "verification", "retryable": True,
+                         "reason": summary[:500]}
             evidence.append({
-                "kind": "readback", "ok": changed or online == "offline",
-                "changed": changed, "online": online,
+                "kind": "readback", "ok": ok,
+                "changed": changed, "verified": verified, "online": online,
                 "state_before": result.get("state_before"),
                 "state_after": result.get("state_after"),
             })
         else:
             evidence.append({"kind": "self", "ok": True, "tool": tool_name})
-        result[tool_runtime.META_KEY] = tool_runtime.make_meta(
-            status="success", summary=result.get("note") or f"{tool_name} 完成",
-            evidence=evidence)
+        meta_kwargs = {"status": status, "summary": summary, "evidence": evidence}
+        if error is not None:
+            meta_kwargs["error"] = error
+            if status == "partial" and not result.get("error_code"):
+                result["error_code"] = "VERIFY_FAILED"
+        result[tool_runtime.META_KEY] = tool_runtime.make_meta(**meta_kwargs)
     else:
         msg = str(result.get("error") or f"{tool_name} 失败")
         code = str(result.get("error_code") or "") or tool_runtime.infer_error_code(msg) or "INTERNAL"

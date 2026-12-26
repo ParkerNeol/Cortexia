@@ -118,14 +118,33 @@ def _brief_item(now: datetime, root, cfg) -> dict:
 
 
 def _experience_item(now: datetime, root, cfg) -> dict:
-    """每天 07:30 之后跑一次经验抽象；有新失败才真正调 LLM。"""
+    """每天 07:30 之后跑一次经验抽象；有新失败才真正调 LLM。
+
+    抽象完顺带体检一次经验库：发现垃圾/低质规则就入队提醒，避免库长期膨胀。
+    """
     if root and Path(root).resolve() != VAULT_DIR.resolve():
         return {"skipped": "custom_root"}
     if now.hour < 7 or (now.hour == 7 and now.minute < 30):
         return {"skipped": "not_morning"}
     try:
         import cortexia_experience as experience
-        return experience.review(root=root, now=now)
+        result = experience.review(root=root, now=now)
+        try:
+            au = experience.audit(root=root, now=now)
+            result = {**result, "audit_verdict": au.get("verdict"),
+                      "audit_findings": len(au.get("findings") or [])}
+            # 只在「脏」（有空话规则/无效规则/误报缺口/日志超限）时主动提醒，
+            # 一次性噪声占比这类 attention 不打扰用户，只在 health-check 里展示。
+            if au.get("verdict") == "dirty":
+                lines = [f"- [{f['level']}] {f['kind']} x{f['count']}：{f['action']}"
+                         for f in (au.get("findings") or [])[:6]]
+                body = "经验库体检：" + au.get("verdict") + "\n" + "\n".join(lines)
+                key = f"expaudit:{now.date()}"
+                outbox.enqueue("experience_audit", key, "经验库需要清理", body,
+                               priority="normal", root=root, now=now, cfg=cfg)
+        except Exception:  # noqa: BLE001 - 体检失败不影响 review 结果
+            pass
+        return result
     except Exception as exc:  # noqa: BLE001
         return {"error": f"{type(exc).__name__}: {exc}"}
 

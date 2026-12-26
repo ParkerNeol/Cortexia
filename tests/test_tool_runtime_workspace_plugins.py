@@ -286,6 +286,39 @@ def test_hardware_readback_and_lightweight_error_codes():
     print("  [OK] hardware 回读证据 + 轻量插件错误码推断")
 
 
+def test_hardware_verified_semantics():
+    """hw_command 不能把 uptime 心跳当成"已生效"，未确认时必须标 partial。"""
+    mod = _load(VAULT_DIR / "plugins" / "hardware" / "tools.py", "cx_hw_sem")
+
+    # uptime 变了但亮度没变：去掉易变字段后应判定"无实质变化"，且指令未达成
+    before = {"on": 1, "bri": 140, "pct": 55, "uptime": 1000}
+    after_heartbeat = {"on": 1, "bri": 140, "pct": 55, "uptime": 2000}
+    assert mod._strip_volatile(before) == mod._strip_volatile(after_heartbeat)
+    assert mod._expect_met("dim", 10, before, after_heartbeat) is False
+
+    # 真正 dim 下来才算生效
+    after_dim = {"on": 1, "bri": 102, "pct": 40, "uptime": 2000}
+    assert mod._expect_met("dim", 10, before, after_dim) is True
+    # 绝对亮度按目标值判定，已在目标值也算成功
+    assert mod._expect_met("brightness", 55, before, before) is True
+    assert mod._expect_met("brightness", 30, before, before) is False
+
+    # verified=False + 在线 -> partial / VERIFY_FAILED
+    r = mod._with_meta("hw_command", {
+        "ok": True, "device": "desk_lamp", "changed": False, "verified": False,
+        "online": "online", "state_before": before,
+        "state_after": before, "note": "回读未确认生效"})
+    assert r[_META]["status"] == "partial", r
+    assert r.get("error_code") == "VERIFY_FAILED", r
+    assert r[_META]["evidence"][0]["ok"] is False, r
+
+    # 中文别名"台灯"能按 label 匹配到 desk_lamp
+    cfg = mod.load_config()
+    assert mod._find_device(cfg, "台灯") is not None
+    assert mod._find_device(cfg, "台灯")["name"] == "desk_lamp"
+    print("  [OK] hardware 生效判定（忽略 uptime / 预期匹配 / 中文别名）")
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

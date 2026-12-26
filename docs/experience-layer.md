@@ -191,6 +191,93 @@ successes / relapses 的比例是否站得住。
 1. 跑 `experience stats` 和 `experience rules`，看规则质量和 hits/successes/relapses
 2. 规则全是空话或 trigger 太泛 → 收紧 `SYSTEM_REVIEW` 或提高证据门槛，不要直接删规则库
 3. 规则命中多但 relapses 高 → 缩短退役阈值或加入 verify 强制检查
-4. 如果改签名规则或事件格式，`experience clear --yes` 重来，旧数据和规则无法对齐
+4. 如果改签名规则或事件格式，跑 `experience migrate` 把历史事件签名重算并同步规则，不要直接 clear 重来
 5. 每日归纳失败会在 review_state 里留 last_attempt，一小时内不重试；排查看守护进程日志
+
+## 升级 v2（断层修复，2026-12-26）
+
+上一版机制只停在「记录失败 → 提示规则」，有三个断层：经验回不到代码层、签名太粗把
+不同根因并成一个坑、来源靠猜名字。v2 把这几处补齐，并让经验层吸收非报错的低效信号。
+
+### 1. 经验 → 代码闭环
+`experience repair` 不再只导出给人看的清单。复发到阈值的规则会生成「修复候选」：
+- 按 `_TOOL_IMPL_MAP` 把工具定位到实现文件（read_file/grep_search → cortexia_workspace_tools.py，
+  eda_invoke/pcb_* → plugins/eda/tools.py，pcb_route → cortexia_pcb_router.py 等）
+- 在同目录 `待处理/stubs/` 生成回归测试桩（`<tool>-<sig>_test.py`），桩里带上触发特征和期望行为
+- 清单里给出「先补桩 → 改实现让桩通过 → 跑测试」的落地步骤
+系统仍不自动改源码，只把经验的终点从「提醒」延伸到「改这一处 + 有测试兜底」。
+
+### 2. 签名细分（error_code + 路径族）
+`failure_signature` 从「工具 + 归一化错误 + 参数键」扩成再加 `error_code` 和 `error_feature`
+（路径族，如 pcb_query-<hash>.txt 的 `pcb_query`）。同一工具的不同错误类别、不同临时文件族
+不再并成一个签名，同签名才同根因。
+新增 `experience migrate`：把历史事件签名用新算法重算，建 旧→新 映射并同步规则里的
+signatures，老规则不断链。
+
+### 3. 来源字段 + 更可靠的归类
+每条 ok/fail 事件落 `source`（real/probe/test/eval/subagent/external/unknown），由
+`classify_source` 按会话类型判定（连字符、下划线都认，external:/subagent 单列）。
+归纳、统计、相似附回、回放统一用 `_event_is_real` 过滤，不再逐处猜前缀。
+旧事件没有 source 字段时按会话名回推，向后兼容。
+
+### 4. 能力缺口按工具归一、可自动恢复
+`record_missing_capability` 从描述里抽具体工具名存进 `gap.tools`；工具集有交集就并到同一条，
+换措辞不再重复登记；`_resolve_gaps_for_tool` 对 `tool_missing` 也按 tools 匹配，该工具后来
+出现即自动 resolved。以前 tool_missing 用自由文本当标识，永远挂在那里只能人工清。
+
+### 5. 吸收低效信号（非报错负反馈）
+`record_low_efficiency(category, detail, session_id, tool)` 把「没报错但低效」的事件也落进
+事件流（kind=signal）：工具循环的停摆看门狗（stall）和质量指标看门狗（quality_stall）在
+强制中止本轮时调用它。空会话 / 探测会话不记。`summary` 统计 signals 与分类，
+`review` 把 low_efficiency 一并交给 LLM 归纳成「换策略/别同参重试」的规则。
+只用真实会话；看门狗测试（无 session）不会写进真实库。
+
+### 新增命令
+```
+python cortexia-ai.py experience migrate        # 重算历史签名并同步规则
+python cortexia-ai.py experience signals [--limit N]  # 列出低效信号
+```
+`experience stats` 增加「低效信号（近 7 天）」一行。
+
+### 迁移记录
+2026-12-26 首次迁移：338 条历史失败签名重算、58 条规则同步、188 个旧签名建立映射。
+迁移前备份在 `.cortexia/experience/*.bak-migrate-*`。
+
+## 监察机制（经验库体检，2026-12-26）
+
+经验层会自己长东西：一次性噪声签名、空话规则、误报缺口、低效信号扎堆。光靠每日
+归纳不会清掉这些，久了库被垃圾撑大、规则也失真。所以加了一层确定性体检。
+
+### audit(root, days=7)
+不调 LLM，纯规则判定，产出规模 + 分级问题 + 处理建议：
+
+| 维度 | 判据 | 等级 |
+|------|------|------|
+| one_shot_noise | 一次性失败签名占比 ≥ 0.5 | warn |
+| empty_rule_text | trigger/action 短于 6 字或只有「注意/谨慎」这类空话 | bad |
+| ineffective_rule | 命中 ≥ 5 且成功率 < 0.3（教了没用） | bad |
+| stale_candidate_rule | 候选规则 30 天无任何验证会话 | warn |
+| false_positive_gap | 缺口对应的工具其实成功过（误报） | warn |
+| signal_flood | 单会话低效信号 ≥ 5 条扎堆 | warn |
+| non_real_residue | 库里有非真实来源事件 | warn |
+| log_size | 事件文件 ≥ 1.5MB 接近轮转上限 | bad |
+
+verdict：有 bad → dirty，有 warn → attention，否则 healthy。
+
+### prune(root, gap_days=7)
+只清明确安全的垃圾，清理前自动备份：
+- 非真实来源事件（eval/probe/test/subagent/external 残留）
+- 已 resolved 且过了 gap_days 的缺口
+其余（空话规则、无效规则、噪声签名）只报告，不自动删——删规则属于判断，交给人或 repair。
+
+### 挂载点
+- CLI：`experience audit [--json] [--prune]`
+- `health-check` 末尾输出 `[经验库]` 摘要（`cortexia_health.format_experience_audit`）
+- 守护进程每天 07:30 review 之后顺带 audit；verdict 非 healthy 就入队一条
+  「经验库需要清理」提醒（key 按天去重），不让垃圾无声累积
+
+### 判据调整
+阈值都在 `cortexia_experience.py` 顶部的 `AUDIT_*` 常量。一次性签名占比高也可能是
+正常的长尾失败，warn 只提示「不必逐条追」，不是要清。真正危险的是空话规则、无效规则
+（bad）和误报缺口，这几类优先处理。
 

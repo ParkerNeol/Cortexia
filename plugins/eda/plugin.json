@@ -669,7 +669,7 @@
     },
     {
       "name": "pcb_route",
-      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），只有两层布不通（或显式 layers=4）才升四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认不自动挪器件（布局是 AI 的职责）：需要执行器兜底小幅挪位时才显式传 auto_adjust_layout=true（可用 layout_fixed 锁定器件、layout_rounds 定轮数）。布线策略由 AI 下发给执行器照做：net_order 指定先布哪些网络、net_widths 按网络给线宽、power_net 指定电源平面网、allow_vias=false 禁止换层（纯单层）。布不通时 AI 应调整策略（改顺序/线宽/层数）或对关键网用 pcb_add_tracks / pcb_add_vias 手工给出几何再重跑，而不是让工具自己瞎挪器件。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）所有网络焊盘（含 GND/VCC 等电源地脚）加网络名丝印、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
+      "description": "用 Cortexia 自研布线器给当前 PCB 布线：默认两层优先（地网靠表层 GND 铺铜+缝合过孔连通；3V3/VDD 等电源网在顶层用 20~40mil 宽线直接直连，不无故打过孔绕底层/内层，避免破坏地平面），默认只走两层、不再「布不通就自动升四层」；确需四层必须显式传 layers=4，且升级会改内层平面、影响整板，必须先用 AskUser/向用户请示并得到同意后才能传，未询问用户时禁止自行升层（四层走内层 GND 平面 + 主电源平面、电源/地 SMD 焊盘自动打短线+过孔接平面）；栅格 A* 布线、45 度拐角（切角会校验不切进异网焊盘）、表层 GND 铺铜（外沿严格贴板框线）并加缝合过孔；无网络/机械焊盘也作为障碍避让，过孔与宽线按实际铜半径留足异网间距；板内挖槽/安装孔下方自动避让。布不通时默认不自动挪器件（布局是 AI 的职责）：需要执行器兜底小幅挪位时才显式传 auto_adjust_layout=true（可用 layout_fixed 锁定器件、layout_rounds 定轮数）。布线策略由 AI 下发给执行器照做：net_order 指定先布哪些网络、net_widths 按网络给线宽、power_net 指定电源平面网、allow_vias=false 禁止换层（纯单层）。布不通时 AI 应调整策略（改顺序/线宽/层数）或对关键网用 pcb_add_tracks / pcb_add_vias 手工给出几何再重跑，而不是让工具自己瞎挪器件。收尾统一文字方向到 0°/90°、给连接器（J/CN/P 等）所有网络焊盘（含 GND/VCC 等电源地脚）加网络名丝印、把位号字挪到所属器件旁（放不下时自动缩小字号）。不用编辑器自带自动布线（用户明确不要，效果差）。改已有板子/接手半成品时用增量模式：传 nets（只布这些网络）或 ripup_nets（只拆这些网络的旧走线/过孔），其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升 4 层、不重铺铜/缝合过孔/统一文字/摆位号，只给新布局或未连上的电源地焊盘补短线过孔。典型流程：pcb_move 挪器件 → pcb_diff 拿 affected_nets → pcb_route(nets=affected, ripup_nets=affected)。要求 PCB 已在目标会话中打开。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -699,7 +699,7 @@
           },
           "layers": {
             "type": "integer",
-            "description": "铜层数策略：2=强制两层不升层；4=直接用四层；不传=两层优先，布不通才升四层"
+            "description": "铜层数策略：不传/2=只走两层（默认，不自动升四层）；4=四层。四层会改内层平面、影响整板，必须先用 AskUser 向用户请示并得到同意后才能传 4，禁止未询问就升层"
           },
           "clear_existing": {
             "type": "boolean",
@@ -3852,13 +3852,13 @@
     },
     {
       "name": "pcb_pour",
-      "description": "管理 PCB 铺铜边框（PCB_PrimitivePour）：action=list/create/modify/delete/rebuild；创建项 {net, layer, rect|polygon|outline|points, fillMethod:solid|45grid|90grid, pourName?, pourPriority?, preserveSilos?}；rebuild 可传 layer。",
+      "description": "管理 PCB 铺铜（PCB_PrimitivePour）。action：list/get、status/verify（诊断每块铺铜的实铜：填充数/包围盒/是否落在板框外，区分「有边框没铜」和「有铜没连通」）、create、modify/delete、rebuild（重建后可传 check_drc=true 顺带回断连统计）、connect_check（先跑 DRC→重建→再跑 DRC，返回断连数变化和按网络分布，用于验证铺铜连通是否修好）。创建项 {net, layer, rect|polygon|outline|points 或 fit:'board'(按板框整板铺，自动用板框包围盒，最省心), fillMethod, pourName?, pourPriority?, preserveSilos?}；create 会自动重建并校验实铜，没铜或出板框的会被删除并报明确原因。",
       "input_schema": {
         "type": "object",
         "properties": {
           "action": {
             "type": "string",
-            "description": "list/create/modify/delete/rebuild"
+            "description": "list/get/status/verify/create/modify/delete/rebuild/connect_check"
           },
           "items": {
             "type": "array",
@@ -3877,6 +3877,10 @@
           },
           "layer": {
             "type": "string"
+          },
+          "check_drc": {
+            "type": "boolean",
+            "description": "rebuild 时顺带跑一次 DRC 统计断连"
           },
           "limit": {
             "type": "integer"
@@ -4092,7 +4096,7 @@
     },
     {
       "name": "pcb_drc_config",
-      "description": "读取/保存 PCB 设计规则配置、网络规则、网络对规则、区域规则（PCB_Drc）。action=get/list_configs/get_config/save_config/overwrite_current/set_net_rules/set_region_rules/rename_config/delete_config/set_default。",
+      "description": "读取/保存 PCB 设计规则配置、网络规则、网络对规则、区域规则（PCB_Drc）。action=get/list_configs/get_config/save_config/overwrite_current/set_net_rules/set_region_rules/rename_config/delete_config/set_default/pour_connect_get/set_pour_connect。铺铜/平面与焊盘、走线的连接方式在规则配置的 Plane 段（不是逐块铺铜的属性面板）：pour_connect_get 只回 Plane 段里所有 connectMode/trackConnectMode/线宽/间隙的实际值和路径；set_pour_connect 一次性改好（mode=direct|thermal|none；枚举值官方未公开，若 mode 不对可直接传 connect_mode 数字试），写回后会重新读配置回报 persisted（false 说明没真写入），改完用 pcb_pour action=rebuild 重建、action=connect_check 验证断连是否下降。不需要让用户去界面手点。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -4132,6 +4136,22 @@
           },
           "allow_overwrite": {
             "type": "boolean"
+          },
+          "mode": {
+            "type": "string",
+            "description": "set_pour_connect 用：direct（直连）/thermal（发散热焊）/none（不连接）"
+          },
+          "connect_mode": {
+            "type": "integer",
+            "description": "set_pour_connect 用：直接给 connectMode 数字（枚举值官方未公开，mode 映射不对时用它试探）"
+          },
+          "line_width": {
+            "type": "number",
+            "description": "set_pour_connect 用：热焊辐条宽度 mm（thermal 时生效）"
+          },
+          "line_clearance": {
+            "type": "number",
+            "description": "set_pour_connect 用：热焊间隙 mm（thermal 时生效）"
           },
           "session_id": {
             "type": "string",

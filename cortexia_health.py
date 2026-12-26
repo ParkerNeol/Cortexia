@@ -563,6 +563,23 @@ def format_tool_check(report: dict) -> str:
     return "\n".join(lines)
 
 
+def format_experience_audit(report: dict) -> str:
+    """把经验库体检结果格式化成 health-check 里的一段摘要。"""
+    verdict = report.get("verdict", "?")
+    scale = report.get("scale", {})
+    findings = report.get("findings") or []
+    head = (f"[经验库] {verdict}  失败 {scale.get('failures', 0)} / "
+            f"签名 {scale.get('signatures', 0)} / 一次性 {scale.get('one_shot', 0)} / "
+            f"问题 {len(findings)}")
+    if not findings:
+        return head + " ok"
+    lines = [head]
+    for item in findings[:10]:
+        lines.append(f"  - [{item.get('level')}] {item.get('kind')} "
+                     f"x{item.get('count')}: {item.get('action')}")
+    return "\n".join(lines)
+
+
 def cmd_health_check(
     args,
     vault_dir: Path,
@@ -611,6 +628,14 @@ def cmd_health_check(
         print(format_tool_check(check_tool_runtime(strict=False)))
     except Exception as exc:
         print(f"\n[工具校验] 跳过: {exc}")
+
+    # 经验库体检：垃圾签名 / 低质规则 / 误报缺口 / 信号扎堆
+    try:
+        from cortexia_experience import audit as _experience_audit
+        print()
+        print(format_experience_audit(_experience_audit(vault_dir)))
+    except Exception as exc:
+        print(f"\n[经验库] 跳过: {exc}")
 
     # 写入 changelog
     try:

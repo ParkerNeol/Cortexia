@@ -92,6 +92,61 @@ def test_progress_signal_rules():
     print("  [OK] 有效进展判定")
 
 
+def test_partial_write_counts_as_progress():
+    """partial 但真改了板子（带 undo）算进展；死结交质量看门狗，不算硬失败。"""
+    partial_route = {
+        "ok": True,
+        "_meta": {"status": "partial", "undo": {"token": "s1"},
+                  "failed_nets": ["N1"], "evidence": [{"kind": "route", "ok": False}]}}
+    assert cx._tool_progress_signal("pcb_route", {}, partial_route), "partial+undo 应算进展"
+    # 同样 partial 但没有任何副作用（无 undo）不算进展
+    partial_noside = {"ok": True, "_meta": {"status": "partial",
+                                            "evidence": [{"kind": "route", "ok": False}]}}
+    assert not cx._tool_progress_signal("pcb_route", {}, partial_noside)
+    # 连续失败计数：partial+undo 不算硬失败，避免把工具锁死
+    assert not cx._result_hard_failed(partial_route)
+    assert cx._result_hard_failed(partial_noside)
+    assert cx._result_hard_failed({"ok": False, "error": "boom"})
+    print("  [OK] partial 写操作算进展且不进连续失败计数")
+
+
+def test_partial_route_loop_not_aborted():
+    """一串 partial（每次带 undo）不该被判打转，循环继续不中止。"""
+    steps = [
+        ("pcb_route", {"pass_no": i},
+         {"ok": True, "_meta": {"status": "partial", "undo": {"token": f"s{i}"},
+                                "failed_nets": ["N1"],
+                                "evidence": [{"kind": "route", "ok": False}]}})
+        for i in range(1, 12)
+    ]
+    cfg = {"tool_loop": {"stall_nudge_at": 2, "stall_warn_at": 3,
+                         "stall_stop_at": 4, "max_tool_calls": 50}}
+    text, trace, executed, seen_user = _run("继续改板子，直到能用为止", steps, cfg=cfg)
+    assert len(executed) == len(steps), executed
+    assert "已中止本轮" not in text, text
+    assert not any("没有产生可验证的进展" in m for m in seen_user), seen_user
+    print("  [OK] 连续 partial 布通一部分不会触发中止")
+
+
+def test_quality_improvement_resets_stall():
+    """关键指标（DRC 计数）在改善的那一步要清零停摆计数，哪怕只读分析不算进展。"""
+    def probe(i):
+        return ("execute_command", {"command": f"python -c \"print({i})\""}, {"ok": True})
+    def drc(count):
+        return ("pcb_check_drc", {"n": count},
+                {"ok": True, "count": count,
+                 "_meta": {"status": "success",
+                           "evidence": [{"kind": "drc", "ok": False}]}})
+    steps = [probe(1), probe(2), probe(3), drc(100),
+             probe(4), probe(5), probe(6), drc(80)]
+    cfg = {"tool_loop": {"stall_nudge_at": 2, "stall_warn_at": 3,
+                         "stall_stop_at": 4, "max_tool_calls": 50}}
+    text, trace, executed, seen_user = _run("继续改板子", steps, cfg=cfg)
+    assert len(executed) == len(steps), executed
+    assert "已中止本轮" not in text, text
+    print("  [OK] DRC 指标改善会清零停摆计数")
+
+
 def test_stall_aborts_probe_loop():
     steps = [
         ("execute_command", {"command": f"PYTHONPATH=. python tmp/pour_probe{i}.py"},
@@ -154,6 +209,58 @@ def test_readonly_question_not_limited():
     assert "已中止本轮" not in text, text
     assert not any("没有产生可验证的进展" in m for m in seen_user), seen_user
     print("  [OK] 普通问答不触发停摆中止")
+
+
+def test_diag_signal_rules():
+    assert cx._tool_diag_signal("pcb_drc_config", {"action": "get"}, {"ok": True})
+    assert cx._tool_diag_signal("pcb_drc_config", {"action": "get_config"}, {"ok": True})
+    # 同一工具的写动作不算诊断读
+    assert not cx._tool_diag_signal("pcb_drc_config", {"action": "set_pour_connect"}, {"ok": True})
+    assert cx._tool_diag_signal("pcb_drc_config", {"action": "pour_connect_get"}, {"ok": True})
+    # 铺铜诊断读（status/verify）算进展，避免排障时被误判原地打转
+    assert cx._tool_diag_signal("pcb_pour", {"action": "status"}, {"ok": True})
+    assert cx._tool_diag_signal("pcb_pour", {"action": "verify"}, {"ok": True})
+    assert not cx._tool_diag_signal("pcb_pour", {"action": "rebuild"}, {"ok": True})
+    assert cx._tool_diag_signal("pcb_query", {"net": "GND"}, {"ok": True})
+    assert cx._tool_diag_signal(
+        "pcb_check_drc", {},
+        {"ok": True, "count": 5, "_meta": {"status": "success",
+                                           "evidence": [{"kind": "drc", "ok": False}]}})
+    # 失败/非 EDA 工具不算
+    assert not cx._tool_diag_signal("pcb_query", {}, {"ok": False, "error": "x"})
+    assert not cx._tool_diag_signal("write_file", {"file_path": "a"}, {"ok": True})
+    print("  [OK] 只读 EDA 诊断信号判定")
+
+
+def test_diag_reads_within_budget_not_aborted():
+    """连续只读诊断读在额度内不该被判原地打转中止（先诊断再动手）。"""
+    def diag(i):
+        return ("pcb_drc_config", {"action": "get", "i": i},
+                {"ok": True, "_meta": {"status": "success"}})
+    steps = [diag(i) for i in range(1, 7)]
+    cfg = {"tool_loop": {"stall_nudge_at": 2, "stall_warn_at": 3,
+                         "stall_stop_at": 4, "stall_diag_budget": 10,
+                         "max_tool_calls": 50}}
+    text, trace, executed, seen_user = _run("继续改板子", steps, cfg=cfg)
+    assert len(executed) == len(steps), executed
+    assert "已中止本轮" not in text, text
+    print("  [OK] 诊断读在额度内不清零但也不中止（先诊断再动手）")
+
+
+def test_diag_budget_exhausted_aborts():
+    """诊断额度用完后仍只读空转，应当恢复正常中止，避免无限空读。"""
+    def diag(i):
+        return ("pcb_drc_config", {"action": "get", "i": i},
+                {"ok": True, "_meta": {"status": "success"}})
+    steps = [diag(i) for i in range(1, 30)]
+    cfg = {"tool_loop": {"stall_nudge_at": 0, "stall_warn_at": 0,
+                         "stall_stop_at": 3, "stall_diag_budget": 2,
+                         "max_tool_calls": 50}}
+    text, trace, executed, seen_user = _run("继续改板子", steps, cfg=cfg)
+    # 2 步诊断额度 + 3 步无进展后中止
+    assert len(executed) == 5, executed
+    assert "已中止本轮" in text, text
+    print("  [OK] 诊断额度用完后正常中止")
 
 
 def main() -> int:

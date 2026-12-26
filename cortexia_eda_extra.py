@@ -844,21 +844,157 @@ return { created: rb ? [] : written, failed, rolledBack: rb };
 
 PCB_POUR = r"""
 const action = String(a.action || 'list');
-if (action === 'list' || action === 'get') {
-  const arr = (await eda.pcb_PrimitivePour.getAll()) || [];
-  const items = arr.map(o => Object.assign(dump(o), { id: ID(o), net: P(o, 'Net', 'net'), layer: P(o, 'Layer', 'layer') }));
-  return { count: items.length, items: items.slice(0, Number(a.limit) || 200) };
-}
-if (action === 'rebuild') {
-  const layer = a.layer !== undefined ? L(a.layer) : null;
+// —— 铺铜实铜诊断公共工具：区分「有边框没铜」和「有铜没连通」，不再靠猜 ——
+const parseCP = (cp) => {
+  const pts = []; if (!cp) return pts; let i = 0;
+  while (i < cp.length) {
+    if (cp[i] === 'ARC') { i += 2; continue; }
+    if (typeof cp[i] === 'string') { i += 1; continue; }
+    pts.push([Number(cp[i]), Number(cp[i + 1])]); i += 2;
+  }
+  return pts;
+};
+const polyBBox = (pts) => {
+  if (!pts.length) return null;
+  let mnx = 1e18, mny = 1e18, mxx = -1e18, mxy = -1e18;
+  for (const p of pts) { mnx = Math.min(mnx, p[0]); mny = Math.min(mny, p[1]); mxx = Math.max(mxx, p[0]); mxy = Math.max(mxy, p[1]); }
+  return { minX: +mnx.toFixed(2), minY: +mny.toFixed(2), maxX: +mxx.toFixed(2), maxY: +mxy.toFixed(2) };
+};
+const polyArea = (pts) => { let s = 0; for (let k = 0; k < pts.length; k++) { const p = pts[k], q = pts[(k + 1) % pts.length]; s += p[0] * q[1] - q[0] * p[1]; } return Math.abs(s) / 2; };
+const fillGeom = (f) => {
+  let pts = [];
+  try {
+    if (f && f.path && f.path.complexPolygon) pts = parseCP(f.path.complexPolygon);
+    else if (f && typeof f.getState_Polygon === 'function') pts = parseCP(f.getState_Polygon());
+    else if (f && f.complexPolygon) pts = parseCP(f.complexPolygon);
+    else if (Array.isArray(f)) pts = parseCP(f);
+  } catch (e) {}
+  return { bbox: polyBBox(pts), area: pts.length ? +polyArea(pts).toFixed(1) : 0 };
+};
+const pourFills = async (p) => {
+  let fills = [];
+  try {
+    const cr = (p && typeof p.getCopperRegion === 'function') ? await p.getCopperRegion() : null;
+    if (cr && typeof cr.getState_PourFills === 'function') fills = cr.getState_PourFills() || [];
+  } catch (e) { return { count: null, error: String((e && e.message) || e).slice(0, 90), bbox: null, area: 0 }; }
+  let bb = null, area = 0;
+  for (const f of fills) {
+    const g = fillGeom(f);
+    if (g.bbox) {
+      if (!bb) bb = { minX: 1e18, minY: 1e18, maxX: -1e18, maxY: -1e18 };
+      bb.minX = Math.min(bb.minX, g.bbox.minX); bb.minY = Math.min(bb.minY, g.bbox.minY);
+      bb.maxX = Math.max(bb.maxX, g.bbox.maxX); bb.maxY = Math.max(bb.maxY, g.bbox.maxY);
+    }
+    area += g.area;
+  }
+  if (bb) { bb.minX = +bb.minX.toFixed(2); bb.minY = +bb.minY.toFixed(2); bb.maxX = +bb.maxX.toFixed(2); bb.maxY = +bb.maxY.toFixed(2); }
+  return { count: fills.length, bbox: bb, area: +area.toFixed(1) };
+};
+const boardBoxJS = async () => {
+  try {
+    const pls = (await eda.pcb_PrimitivePolyline.getAll() || []).filter(p => p.getState_Layer() === 11);
+    let bb = null, bestA = -1, hw = 0;
+    for (const p of pls) {
+      let b = null; try { b = await eda.pcb_Primitive.getPrimitivesBBox([p.getState_PrimitiveId()]); } catch (e) {}
+      if (!b) continue;
+      const ar = (b.maxX - b.minX) * (b.maxY - b.minY);
+      if (ar > bestA) { bestA = ar; bb = b; try { const lw = p.getState_LineWidth ? Number(p.getState_LineWidth()) : 0; if (lw > 0) hw = lw / 2; } catch (e) {} }
+    }
+    if (!bb) return null;
+    return { minX: +(bb.minX + hw).toFixed(2), minY: +(bb.minY + hw).toFixed(2), maxX: +(bb.maxX - hw).toFixed(2), maxY: +(bb.maxY - hw).toFixed(2) };
+  } catch (e) { return null; }
+};
+const insideBox = (bb, box, tol) => {
+  if (!bb || !box) return null;
+  tol = tol == null ? 2 : tol;
+  return bb.minX >= box.minX - tol && bb.minY >= box.minY - tol && bb.maxX <= box.maxX + tol && bb.maxY <= box.maxY + tol;
+};
+const pourRow = async (p, box) => {
+  const f = await pourFills(p);
+  return { id: ID(p), name: P(p, 'PourName', 'name') || '', net: P(p, 'Net', 'net') || '', layer: P(p, 'Layer', 'layer'),
+           fill_count: f.count, fill_bbox: f.bbox, fill_area: f.area, inside_board: insideBox(f.bbox, box, 2), fill_error: f.error };
+};
+const drcDisconnects = async () => {
+  let res;
+  try { res = await eda.pcb_Drc.check(true, false, true); } catch (e) { return { error: String((e && e.message) || e) }; }
+  const items = [];
+  const getNet = (n) => { try { const ed = n.explanation && n.explanation.errData; return (ed && ed.net) || n.net || ''; } catch (e) { return ''; } };
+  const walk = (nodes) => {
+    for (const n of (nodes || [])) {
+      if (Array.isArray(n.list) && n.list.length) { walk(n.list); continue; }
+      const rule = String(n.ruleName || n.errorType || n.name || '');
+      const exp = n.explanation;
+      const msg = typeof exp === 'string' ? exp : ((exp && (exp.str || exp.message)) || '');
+      items.push({ rule, net: getNet(n), txt: (rule + ' ' + msg).toLowerCase() });
+    }
+  };
+  walk(Array.isArray(res) ? res : []);
+  const isConn = (t) => /unconnect|not connect|未连接|断连|routing|connect/.test(t);
+  const conn = items.filter(x => isConn(x.txt));
+  const byNet = {}; for (const x of conn) { const k = x.net || '(no net)'; byNet[k] = (byNet[k] || 0) + 1; }
+  return { total: items.length, unconnected: conn.length, by_net: byNet, sample: conn.slice(0, 6).map(x => ({ rule: x.rule, net: x.net })) };
+};
+const rebuildLayers = async (layer) => {
   let result;
   if (layer != null && typeof eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer === 'function') {
-    result = await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer(layer);
+    result = await eda.pcb_PrimitivePour.rebuildCopperRegionsByLayer([layer]);
   } else {
     result = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
   }
   await savePcb();
-  return { rebuilt: true, layer, result: Array.isArray(result) ? result.length : result };
+  return Array.isArray(result) ? result.length : result;
+};
+const allPourRows = async () => {
+  const box = await boardBoxJS();
+  const all = (await eda.pcb_PrimitivePour.getAll()) || [];
+  const rows = []; for (const p of all) rows.push(await pourRow(p, box));
+  return { box, rows };
+};
+
+if (action === 'list' || action === 'get') {
+  const arr = (await eda.pcb_PrimitivePour.getAll()) || [];
+  const lim = Number(a.limit) || 200;
+  const { box, rows } = await allPourRows();
+  return { count: arr.length, board: box, items: rows.slice(0, lim),
+           pours_without_fill: rows.filter(r => r.fill_count === 0).length,
+           pours_unknown: rows.filter(r => r.fill_count == null).length,
+           pours_out_of_board: rows.filter(r => r.inside_board === false).length };
+}
+if (action === 'status' || action === 'verify') {
+  const { box, rows } = await allPourRows();
+  const nofill = rows.filter(r => r.fill_count === 0);
+  const unknown = rows.filter(r => r.fill_count == null);
+  const outboard = rows.filter(r => r.inside_board === false);
+  const out = { board: box, count: rows.length, items: rows,
+    pours_without_fill: nofill.length, pours_unknown: unknown.length, pours_out_of_board: outboard.length,
+    summary: (rows.length === 0 ? '没有铺铜' :
+      (nofill.length ? '有铺铜但无实铜（rebuild 可能没生效或坐标/净空问题）'
+                     : (outboard.length ? '有实铜但落在板框外（坐标方向可疑）'
+                                        : (unknown.length ? '部分铺铜读不到实铜（getCopperRegion 不可用，需换方式确认）'
+                                                          : '铺铜有实铜且在板框内')))) };
+  if (a.check_drc || a.verify) out.drc = await drcDisconnects();
+  return out;
+}
+if (action === 'rebuild') {
+  const layer = a.layer !== undefined ? L(a.layer) : null;
+  const region_count = await rebuildLayers(layer);
+  const { box, rows } = await allPourRows();
+  const out = { rebuilt: true, layer, region_count,
+    fills_total: rows.reduce((s, r) => s + (r.fill_count || 0), 0),
+    pours: rows, pours_without_fill: rows.filter(r => r.fill_count === 0).map(r => ({ id: r.id, net: r.net, layer: r.layer })) };
+  if (a.check_drc || a.verify) out.drc = await drcDisconnects();
+  return out;
+}
+if (action === 'connect_check' || action === 'verify_connect') {
+  const before = await drcDisconnects();
+  const layer = a.layer !== undefined ? L(a.layer) : null;
+  await rebuildLayers(layer);
+  const after = await drcDisconnects();
+  const { box, rows } = await allPourRows();
+  return { rebuilt: true, layer, before, after,
+    unconnected_delta: (after.unconnected || 0) - (before.unconnected || 0),
+    pours: rows, pours_without_fill: rows.filter(r => r.fill_count === 0).length,
+    note: 'rebuilt 后仍断连 → 连接方式/热焊问题，用 pcb_drc_config set_pour_connect；无实铜 → 坐标或净空问题' };
 }
 if (action === 'delete' || action === 'remove') {
   let ids = Array.isArray(a.ids) ? a.ids.slice() : (a.ids ? [a.ids] : []);
@@ -900,23 +1036,50 @@ if (action === 'modify' || action === 'edit') {
   return { updated: written.length, written, failed };
 }
 const items = Array.isArray(a.items) ? a.items : [];
+if (!items.length) throw new Error('缺少 items');
+const nz = (v, d) => (v == null || v === '' || isNaN(Number(v))) ? d : Number(v);
+const wantsBoard = items.some(it => String(it.fit || it.fit_to || '').toLowerCase() === 'board');
+const boardFit = wantsBoard ? await boardBoxJS() : null;
 const written = [], failed = [];
-const gid = await groupBegin('cortexia-pour-create');
 for (const it of items) {
   try {
-    const poly = polyFrom(it);
-    if (!poly) throw new Error('需要 rect / polygon / outline / points');
+    const net = String(it.net || '');
+    const layer = L(it.layer !== undefined ? it.layer : 'top');
+    const fit = String(it.fit || it.fit_to || '').toLowerCase();
+    let poly;
+    if (fit === 'board') {
+      if (!boardFit) throw new Error('没有板框，无法 fit=board');
+      const inset = nz(it.inset, 0);
+      poly = eda.pcb_MathPolygon.createPolygon(['R', boardFit.minX + inset, boardFit.minY + inset,
+        (boardFit.maxX - boardFit.minX) - 2 * inset, (boardFit.maxY - boardFit.minY) - 2 * inset, 0, 0]);
+    } else { poly = polyFrom(it); }
+    if (!poly) throw new Error('需要 rect / polygon / outline / points，或 fit=board');
     const method = it.pourFillMethod || it.fillMethod || it.fill_mode || 'solid';
-    const o = await eda.pcb_PrimitivePour.create(String(it.net || ''), L(it.layer !== undefined ? it.layer : 'top'), poly,
-      method, it.preserveSilos !== false, it.pourName || it.name || '', it.pourPriority != null ? Number(it.pourPriority) : 5,
+    const o = await eda.pcb_PrimitivePour.create(net, layer, poly, method, it.preserveSilos !== false,
+      it.pourName || it.name || '', it.pourPriority != null ? Number(it.pourPriority) : 5,
       it.lineWidth != null ? Number(it.lineWidth) : 10, !!it.primitiveLock);
-    written.push({ id: ID(o), net: it.net || '', layer: it.layer, fillMethod: method });
-  } catch (e) { failed.push({ item: it, error: String(e && e.message || e) }); }
+    const id = ID(o);
+    // 立刻重建并读实铜，避免「边框建出来了但没铜」当成成功
+    try { await rebuildLayers(layer); } catch (e) {}
+    const box = await boardBoxJS();
+    const fresh = ((await eda.pcb_PrimitivePour.getAll()) || []).find(p => String(ID(p)) === String(id));
+    const f = fresh ? await pourFills(fresh) : { count: null, bbox: null, area: 0 };
+    const unknown = (f.count == null);
+    const bad = (f.count === 0) || (insideBox(f.bbox, box, 2) === false);
+    if (bad) {
+      try { await eda.pcb_PrimitivePour.delete([id]); } catch (e) {}
+      failed.push({ item: it, id, error: '创建后没有实铜或落在板框外，已删除避免污染', fill_count: f.count,
+        fill_bbox: f.bbox, board: box,
+        hint: 'rect 的 y 轴方向极易写反；优先用 fit=board 让工具按板框生成，或确认 rect 坐标落在板框内（0..板高）' });
+    } else if (unknown) {
+      written.push({ id, net, layer, fillMethod: method, fill_count: null, fill_error: f.error, verified: false });
+    } else {
+      written.push({ id, net, layer, fillMethod: method, fill_count: f.count, fill_bbox: f.bbox, inside_board: insideBox(f.bbox, box, 2), verified: true });
+    }
+  } catch (e) { failed.push({ item: it, error: String((e && e.message) || e) }); }
 }
-const rb = failed.length > 0;
-await groupEnd(gid, rb);
-if (!rb) await savePcb();
-return { created: rb ? [] : written, failed, rolledBack: rb };
+if (written.length) await savePcb();
+return { created: written, failed, rolledBack: false, partial: failed.length > 0 && written.length > 0 };
 """
 
 PCB_MODIFY_VIAS = """
@@ -1147,6 +1310,78 @@ if (action === 'set_net_by_net_rules') {
 if (action === 'set_region_rules') {
   if (!Array.isArray(a.region_rules)) throw new Error('缺少 region_rules 数组');
   return { overwritten: await drc.overwriteRegionRules(a.region_rules) };
+}
+if (action === 'pour_connect_get') {
+  // 只回连接相关的字段，方便核对 Plane 段的实际结构和当前值（整份配置太吵）
+  const conf = await drc.getCurrentRuleConfiguration();
+  const plane = conf && conf.config && conf.config.Plane;
+  if (!plane) throw new Error('规则配置里没有 Plane 段');
+  const fields = [];
+  const walk = (o, path) => {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return;
+    for (const k of ['connectMode', 'trackConnectMode', 'lineWidth', 'lineClearance']) {
+      if (Object.prototype.hasOwnProperty.call(o, k) && typeof o[k] !== 'object') fields.push({ path: path + '.' + k, key: k, value: o[k] });
+    }
+    for (const k in o) { if (o[k] && typeof o[k] === 'object') walk(o[k], path + '.' + k); }
+  };
+  walk(plane, 'Plane');
+  return { plane_keys: Object.keys(plane), connect_fields: fields };
+}
+if (action === 'set_pour_connect') {
+  // 铺铜/平面与焊盘、走线的连接方式是规则配置 Plane 段里的 connectMode，
+  // 不是逐块铺铜的属性面板——所以不用让用户去界面点，直接读规则、改、写回。
+  // 枚举值官方没公开：direct/thermal/none 只是默认猜测，可用 connect_mode 直接给数字。
+  const nameMap = { direct: 'direct', direct_connected: 'direct', '直连': 'direct',
+                    thermal: 'thermal', divergent: 'thermal', '发散': 'thermal', '热焊': 'thermal',
+                    none: 'none', non_connected: 'none', '无连接': 'none' };
+  let modeKey = a.mode != null ? String(a.mode).trim().toLowerCase() : 'direct';
+  modeKey = nameMap[modeKey] || modeKey;
+  const explicit = (a.connect_mode != null) ? Number(a.connect_mode) : null;
+  const m = explicit != null ? explicit : (modeKey === 'direct' ? 1 : modeKey === 'thermal' ? 0 : modeKey === 'none' ? 2 : null);
+  if (m == null) throw new Error('未知 mode: ' + a.mode + '（direct/thermal/none，或传 connect_mode 数字）');
+  const lw = a.line_width != null ? Number(a.line_width) : null;
+  const lc = a.line_clearance != null ? Number(a.line_clearance) : null;
+  const conf = await drc.getCurrentRuleConfiguration();
+  const plane = conf && conf.config && conf.config.Plane;
+  if (!plane) throw new Error('规则配置里没有 Plane 段，无法设置铺铜连接方式');
+  const before = [], changes = [];
+  const setConn = (o, path) => {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return;
+    const hasConn = Object.prototype.hasOwnProperty.call(o, 'connectMode') || Object.prototype.hasOwnProperty.call(o, 'trackConnectMode');
+    if (hasConn) {
+      for (const k of ['connectMode', 'trackConnectMode']) {
+        if (Object.prototype.hasOwnProperty.call(o, k)) {
+          const old = o[k];
+          before.push({ path: path + '.' + k, value: old });
+          o[k] = m;
+          if (old !== m) changes.push({ path: path + '.' + k, from: old, to: m });
+        }
+      }
+      if (lw != null && Number.isFinite(lw)) { const old = o.lineWidth; o.lineWidth = lw; if (old !== lw) changes.push({ path: path + '.lineWidth', from: old, to: lw }); }
+      if (lc != null && Number.isFinite(lc)) { const old = o.lineClearance; o.lineClearance = lc; if (old !== lc) changes.push({ path: path + '.lineClearance', from: old, to: lc }); }
+    }
+    for (const k in o) { if (o[k] && typeof o[k] === 'object') setConn(o[k], path + '.' + k); }
+  };
+  setConn(plane, 'Plane');
+  if (!before.length) throw new Error('Plane 段里没找到 connectMode / trackConnectMode；先用 pour_connect_get 看结构');
+  const ok = await drc.overwriteCurrentRuleConfiguration(conf);
+  // 写回后再读一次，确认真的持久化（之前出现过 overwrite 返回成功但值没变）
+  let after = [];
+  try {
+    const conf2 = await drc.getCurrentRuleConfiguration();
+    const p2 = conf2 && conf2.config && conf2.config.Plane;
+    const walk2 = (o, path) => {
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return;
+      for (const k of ['connectMode', 'trackConnectMode']) if (Object.prototype.hasOwnProperty.call(o, k)) after.push({ path: path + '.' + k, value: o[k] });
+      for (const k in o) { if (o[k] && typeof o[k] === 'object') walk2(o[k], path + '.' + k); }
+    };
+    walk2(p2, 'Plane');
+  } catch (e) {}
+  const persisted = JSON.stringify(before.map(b => b.value)) === JSON.stringify(after.map(x => x.value));
+  return { overwritten: ok, mode: modeKey, connect_mode: m, line_width: lw, line_clearance: lc,
+           changes, before: before.slice(0, 30), after: after.slice(0, 30), persisted,
+           hint: persisted ? '改完用 pcb_pour action=rebuild 重建填充、action=connect_check 看断连是否下降'
+                           : '写入未持久化（overwrite 返回成功但值没变），可能规则结构不同或需要重新 open；先用 pour_connect_get 核对' };
 }
 if (action === 'rename_config') return { renamed: await drc.renameRuleConfiguration(String(a.old_name || ''), String(a.new_name || '')) };
 if (action === 'delete_config') return { deleted: await drc.deleteRuleConfiguration(String(a.name || '')) };
@@ -2204,8 +2439,8 @@ SPECS: dict[str, tuple[str, str, list[str] | None, bool]] = {
 # Actions that are read-only even though tool tagged write; skip PCB activation when pure read action
 READ_ACTIONS = {
     "pcb_add_keepout": {"list", "get"},
-    "pcb_pour": {"list", "get"},
-    "pcb_drc_config": {"get", "list_configs", "get_config"},
+    "pcb_pour": {"list", "get", "status", "verify"},
+    "pcb_drc_config": {"get", "list_configs", "get_config", "pour_connect_get"},
     "pcb_netclass": {"list"},
     "pcb_diff_pair": {"list"},
     "pcb_equal_length": {"list"},

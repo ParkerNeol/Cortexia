@@ -717,6 +717,59 @@ def test_prefer_visible_no_project_gives_actionable_hint():
     print("  [OK] _prefer_visible 无工程路径时提示 eda_open 而非让用户手动开")
 
 
+def test_pcb_drc_config_set_pour_connect_wiring():
+    """set_pour_connect 走 PCB_DRC_CONFIG，透传 mode/线宽/间隙，不用用户去界面手点。"""
+    calls = []
+    orig_p, orig_a, orig_i = ed._prefer_visible, ed._ensure_pcb_active, ed._invoke_code
+    ed._prefer_visible = lambda root, a: ("SID", None)
+    ed._ensure_pcb_active = lambda root, sid: {"ok": True, "value": True}
+    ed._invoke_code = lambda root, sid, code, invoke_args=None, timeout_ms=60000: (
+        calls.append((sid, code, invoke_args))
+        or {"ok": True, "value": {"overwritten": True, "mode": "direct"}})
+    try:
+        r = ed.execute("pcb_drc_config",
+                       {"action": "set_pour_connect", "mode": "direct",
+                        "line_width": 0.3, "line_clearance": 0.25}, CTX)
+    finally:
+        ed._prefer_visible, ed._ensure_pcb_active, ed._invoke_code = orig_p, orig_a, orig_i
+    assert r.get("ok"), r
+    assert calls, "set_pour_connect 应调用 invoke"
+    _sid, code, payload = calls[-1]
+    assert "set_pour_connect" in code, code[:300]
+    assert "overwriteCurrentRuleConfiguration" in code, code[:300]
+    assert payload.get("mode") == "direct", payload
+    assert abs(payload.get("line_width") - 0.3) < 1e-9, payload
+    assert abs(payload.get("line_clearance") - 0.25) < 1e-9, payload
+    print("  [OK] pcb_drc_config set_pour_connect 接线")
+
+
+def test_pcb_pour_diagnostics_and_fill_guard():
+    """铺铜实铜诊断 / 断连闭环 / 连接方式写回校验都要在代码里。"""
+    import importlib.util as _il
+    spec = _il.spec_from_file_location("eda_extra_pour", str(VAULT_DIR / "cortexia_eda_extra.py"))
+    extra = _il.module_from_spec(spec)
+    spec.loader.exec_module(extra)
+    pour = extra.PCB_POUR
+    for api in ("getState_PourFills", "rebuildCopperRegionsByLayer",
+                "pcb_PrimitivePolyline", "getPrimitivesBBox",
+                "connect_check", "drcDisconnects", "pours_without_fill", "fit"):
+        assert api in pour, api
+    # status 只读、connect_check 是写，两条都要能分发到 invoke
+    for args in ({"action": "status"}, {"action": "connect_check"}):
+        r, calls = _run_extra("pcb_pour", args)
+        assert r.get("ok") and calls, (args, r)
+    # create 必须校验实铜（含删除坏铺铜的路径）
+    r, calls = _run_extra("pcb_pour", {"action": "create",
+                                       "items": [{"net": "GND", "layer": "top", "fit": "board"}]})
+    assert r.get("ok") and calls, r
+    code = calls[-1][1]
+    assert "getState_PourFills" in code and "boardBoxJS" in code, code[:200]
+    drc = extra.PCB_DRC_CONFIG
+    for api in ("pour_connect_get", "persisted", "connect_mode", "overwriteCurrentRuleConfiguration"):
+        assert api in drc, api
+    print("  [OK] 铺铜实铜诊断 / 断连闭环 / 连接方式写回校验")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0

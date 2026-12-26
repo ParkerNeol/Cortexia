@@ -211,6 +211,41 @@ def _map_cli_error(message: str, raw: str = "") -> str:
     return "EXTERNAL_ERROR"
 
 
+# eda_invoke 让模型自己写 JS，常见几类固定报错反复出现。光靠文本提示拦不住，
+# 就把「下一步该怎么改」直接附在报错后面，让它当场修正而不是原样重试。
+_JS_CODE_HINTS = (
+    (("reading 'map'", "reading 'length'", "reading 'slice'", "reading 'filter'",
+      "reading 'forEach'", "reading 'find'", "is not iterable"),
+     "返回值是 null 或非数组：先用 eda_documents 取图页 uuid，"
+     "在 eda_invoke 里 openDocument + waitForDocumentReady 激活目标文档后再取数据；"
+     "对 getAll 之类的返回值先判空（if (!r || !Array.isArray(r)) {…}）再遍历，"
+     "不要直接 .map / for...of"),
+    (("is not a function",),
+     "调用的 eda 方法在当前命名空间不存在：用 eda_doc_api 查实际方法名和所在类"
+     "（大小写要对，如 DMT_Project 不是 dmt_Project），不要对原名字反复重试"),
+    (("当前没有打开的工程", "没有打开的编辑器会话"),
+     "先 eda_open 打开工程拿到有效 session_id，再用新 id 调 eda_invoke"),
+    (("log is not defined",),
+     "代码里用了未定义的 log：删掉，或用 const log = console.log 定义后再跑"),
+    (("缺少必传参数",),
+     "报错指出缺参数：把 missing 的参数补全；确实不支持该操作就换其他工具"),
+)
+
+
+def _add_code_hint(result: dict, code: str = "") -> None:
+    """给 eda_invoke 失败结果补一条「下一步怎么改」的提示。"""
+    if not isinstance(result, dict) or result.get("ok") is not False:
+        return
+    err = str(result.get("error") or "")
+    text = f"{err} {result.get('cause') or ''}"
+    if not text.strip() or "（提示：" in err:
+        return
+    for needles, hint in _JS_CODE_HINTS:
+        if any(n in text for n in needles):
+            result["error"] = f"{err}\n（提示：{hint}）"
+            return
+
+
 def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
          stdin_text: str | None = None) -> dict:
     exe = _exe(root)
@@ -847,16 +882,33 @@ def _pcb_route_finish(ctx, pcb, sid: str, args: dict, result: dict, backup) -> d
         status = "partial"
         err_code = "PARTIAL"
         parts = []
+        kinds: dict[str, int] = {}
+        for f in failures:
+            dg = f.get("diagnosis") or {}
+            kind = dg.get("kind") or (f.get("reason") or "unroutable")
+            kinds[kind] = kinds.get(kind, 0) + 1
         for f in failures[:8]:
-            parts.append(f"{f.get('net')}({f.get('reason') or 'unroutable'}, "
-                         f"扩展 {f.get('expanded', 0)}, 剩 {f.get('edges_remaining', 0)} 边)")
+            dg = f.get("diagnosis") or {}
+            kind = dg.get("kind") or (f.get("reason") or "unroutable")
+            parts.append(f"{f.get('net')}({kind}, 扩展 {f.get('expanded', 0)}, "
+                         f"剩 {f.get('edges_remaining', 0)} 边)")
+        dropped = result.get("dropped_nets") or []
         error_msg = (f"布线未完成：{len(failed_nets)} 个网络未布通："
                      + "；".join(parts or [str(n) for n in failed_nets[:8]]))
-        next_actions = [
-            "按 failures 的 reason 调整策略：unroutable 调 net_order / net_widths / allow_vias；"
-            "budget 或 deadline 调大 node_budget / net_budget 或分批增量布线",
-            "对关键未布通网络可用 pcb_add_tracks / pcb_add_vias 手工补几何后 pcb_check_drc 验证",
-        ]
+        if dropped:
+            error_msg += "；被 clear_existing 清掉却没重布：" + ",".join(dropped)
+        next_actions = []
+        if dropped:
+            next_actions.append("把被清掉的网络加入 nets 一起重布：" + ",".join(dropped))
+        if kinds.get("local_blocked"):
+            next_actions.append("局部堵死(local_blocked)：腾开焊盘旁的器件/走线，或在焊盘处打过孔换层、临时缩线宽；加 node_budget 无效")
+        if kinds.get("congestion"):
+            next_actions.append("整板拥堵(congestion)：把这些网挪内层（需用户同意升 4 层）、放宽间距或改布局")
+        if kinds.get("budget"):
+            next_actions.append("budget：单独布该网或提高 node_budget；提高后仍不通说明确实被堵，别再堆预算")
+        if kinds.get("deadline"):
+            next_actions.append("deadline：分批布或提高超时")
+        next_actions.append("每类都先单独布该网，别整板重布；同参数重跑不会变")
     if verify_failed:
         if status == "success":
             status = "partial"
@@ -1031,7 +1083,9 @@ def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
                 stdin_text = str(code)
             if args.get("args") is not None:
                 cmd += ["--args", json.dumps(args["args"], ensure_ascii=False)]
-            return _run(root, cmd, timeout_ms=timeout_ms, stdin_text=stdin_text)
+            res = _run(root, cmd, timeout_ms=timeout_ms, stdin_text=stdin_text)
+            _add_code_hint(res, stdin_text or "")
+            return res
 
         if tool_name == "eda_doc_api":
             cmd = ["doc", "api"]
