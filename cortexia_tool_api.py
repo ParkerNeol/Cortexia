@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -205,6 +208,62 @@ def _api_post(path: str, payload: dict,
         raise ToolError("API_BAD_RESPONSE", f"API 返回的不是 JSON: {exc}")
 
 
+def _api_port(url: str) -> int:
+    try:
+        return int(url.rsplit(":", 1)[-1].split("/")[0])
+    except (ValueError, IndexError):
+        return 8765
+
+
+def _api_healthy(url: str, timeout: float = 1.5) -> bool:
+    try:
+        with urllib.request.urlopen(url + "/health", timeout=timeout) as resp:
+            return getattr(resp, "status", 200) == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _start_api(url: str, vault_dir: Path) -> bool:
+    """API 没起时尝试后台拉起 cortexia_api.py，等它就绪。成功返回 True。"""
+    if _api_healthy(url):
+        return True
+    script = Path(vault_dir) / "cortexia_api.py"
+    if not script.is_file():
+        return False
+    port = _api_port(url)
+    log_path = Path(vault_dir) / ".cortexia" / "tool_api_server.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log = open(log_path, "a", encoding="utf-8")
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+        subprocess.Popen(
+            [sys.executable, "-u", str(script), "--port", str(port)],
+            cwd=str(script.parent), stdout=log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        log.close()
+    except Exception:  # noqa: BLE001
+        return False
+    for _ in range(40):  # 最多等约 20 秒
+        if _api_healthy(url):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _api_post_or_start(path: str, payload: dict, vault_dir: Path,
+                       timeout: float = API_TIMEOUT) -> dict:
+    try:
+        return _api_post(path, payload, timeout=timeout)
+    except ToolError as exc:
+        if exc.code != "API_REQUIRED":
+            raise
+        url = _api_url()
+        if _start_api(url, vault_dir) or _api_healthy(url):
+            return _api_post(path, payload, timeout=timeout)
+        raise
+
+
 def _memory_open(args: dict, session_id: str, vault_dir: Path) -> dict:
     ref = _require_str(args, "ref", "记忆句柄，如 m3")
     if not session_id:
@@ -226,11 +285,11 @@ def _memory_open(args: dict, session_id: str, vault_dir: Path) -> dict:
         return open_detail(ref, session_id,
                            _int_arg(args, "max_chars", 6000, 500, 20000))
 
-    result = _api_post("/memory/open", {
+    result = _api_post_or_start("/memory/open", {
         "session_id": session_id,
         "ref": ref,
         "max_chars": _int_arg(args, "max_chars", 6000, 500, 20000),
-    })
+    }, vault_dir)
     if not isinstance(result, dict):
         raise ToolError("API_BAD_RESPONSE", "API 返回格式不对")
     if result.get("ok") is False:

@@ -638,6 +638,81 @@ def test_extra_eda_tools_validation_and_confirm():
     print("  [OK] 新增工具参数校验、删除确认和清单一致性")
 
 
+def test_prefer_visible_skips_blank_shell():
+    import tempfile
+    fd, proj = tempfile.mkstemp(suffix=".eprj3")
+    import os
+    os.close(fd)
+    orig_sessions, orig_run = ed._sessions, ed._run
+    sessions = [
+        {"sessionId": "user-shell", "status": "alive", "headless": False, "path": None, "origin": "user"},
+        {"sessionId": "vis-proj", "status": "alive", "headless": False, "path": proj, "origin": "user"},
+        {"sessionId": "head-less", "status": "alive", "headless": True, "path": proj, "origin": "cli"},
+    ]
+    ed._sessions = lambda root: list(sessions)
+
+    def run(*a, **k):
+        raise AssertionError("有可用可见会话时不该再开新窗口")
+
+    ed._run = run
+    try:
+        sid, err = ed._prefer_visible(Path("."), {})
+        assert err is None and sid == "vis-proj", (sid, err)
+    finally:
+        ed._sessions, ed._run = orig_sessions, orig_run
+        os.unlink(proj)
+    print("  [OK] _prefer_visible 跳过空壳、选带工程的可见会话")
+
+
+def test_prefer_visible_auto_opens_when_only_shell():
+    import tempfile
+    import os
+    fd, proj = tempfile.mkstemp(suffix=".eprj3")
+    os.close(fd)
+    orig_sessions, orig_run = ed._sessions, ed._run
+    state = {"opened": False}
+    base = [
+        {"sessionId": "user-shell", "status": "alive", "headless": False, "path": None, "origin": "user"},
+        {"sessionId": "head-less", "status": "alive", "headless": True, "path": proj, "origin": "cli"},
+    ]
+
+    def sessions(root):
+        out = list(base)
+        if state["opened"]:
+            out.append({"sessionId": "NEWVIS", "status": "alive",
+                        "headless": False, "path": proj, "origin": "cli"})
+        return out
+
+    def run(root, args, **k):
+        assert args[:1] == ["open"] and "--headless" in args and "false" in args, args
+        state["opened"] = True
+        return {"ok": True, "value": {"sessionId": "NEWVIS"}}
+
+    ed._sessions = sessions
+    ed._run = run
+    try:
+        sid, err = ed._prefer_visible(Path("."), {"session_id": "head-less"})
+        assert err is None and sid == "NEWVIS", (sid, err)
+        assert state["opened"], "应自动 headless=false 开可见会话"
+    finally:
+        ed._sessions, ed._run = orig_sessions, orig_run
+        os.unlink(proj)
+    print("  [OK] _prefer_visible 无可见工程会话时按工程路径自动 headless=false 开")
+
+
+def test_prefer_visible_no_project_gives_actionable_hint():
+    orig_sessions = ed._sessions
+    ed._sessions = lambda root: [
+        {"sessionId": "user-shell", "status": "alive", "headless": False, "path": None, "origin": "user"},
+    ]
+    try:
+        sid, err = ed._prefer_visible(Path("."), {})
+        assert sid == "" and err and "eda_open" in err and "手动" in err, (sid, err)
+    finally:
+        ed._sessions = orig_sessions
+    print("  [OK] _prefer_visible 无工程路径时提示 eda_open 而非让用户手动开")
+
+
 def main() -> int:
     tests = [fn for name, fn in sorted(globals().items()) if name.startswith("test_")]
     failed = 0

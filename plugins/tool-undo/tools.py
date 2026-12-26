@@ -70,24 +70,9 @@ def _resolve_restore_tool(entry: dict, token: str) -> str:
 
 
 def _pick_session(ctx, root: Path, args: dict) -> tuple[str, str]:
-    sid = str(args.get("session_id") or "").strip()
-    if sid:
-        return sid, ""
-    from cortexia_plugins import execute_plugin_tool
-    res = execute_plugin_tool("eda_sessions", {}, ctx)
-    sessions = res.get("sessions") if isinstance(res, dict) else None
-    if not isinstance(sessions, list) or not sessions:
-        return "", "没有打开的编辑器会话，先调 eda_open 或手动打开 EDA 工程再撤销"
-    alive = [s for s in sessions if isinstance(s, dict) and s.get("status") == "alive"]
-    pool = alive or [s for s in sessions if isinstance(s, dict)]
-    visible = [s for s in pool if not s.get("headless")]
-    if len(visible) == 1:
-        return str(visible[0].get("sessionId") or ""), ""
-    if len(pool) == 1:
-        return str(pool[0].get("sessionId") or ""), ""
-    if visible:
-        return str(visible[0].get("sessionId") or ""), ""
-    return str(pool[0].get("sessionId") or ""), ""
+    """只透传显式给的 session_id；没给就留空，交给 pcb_rollback 的 _prefer_visible
+    解析（它会跳过空壳窗、按工程路径自动开可见会话）。撤销链路不自己瞎挑会话。"""
+    return str(args.get("session_id") or "").strip(), ""
 
 
 def execute(tool_name: str, args: dict, ctx) -> dict:

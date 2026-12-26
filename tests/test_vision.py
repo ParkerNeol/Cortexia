@@ -94,6 +94,29 @@ def test_to_dict_fields():
             assert key in d, f"缺少字段 {key}"
 
 
+def test_ground_ocr_fallback():
+    import cortexia_perception as p
+    img = Image.new("RGB", (200, 100), (255, 255, 255))
+    win = type("W", (), {"x": 100, "y": 50})()
+    orig = (p._capture, p._ocr_elements, p._save_shot, p.vision_available)
+    p._capture = lambda window=None: (img, win, "")
+    p._ocr_elements = lambda image, language="": [
+        {"text": "提交", "x": 10, "y": 20, "width": 40, "height": 20,
+         "center_x": 30, "center_y": 30, "confidence": 0.9},
+    ]
+    p._save_shot = lambda image, tag="": "shot.png"
+    p.vision_available = lambda: False
+    try:
+        r = p.ground("提交")
+        assert r["found"] is True and r.get("source") == "ocr", r
+        assert r["x"] == 130 and r["y"] == 80, r  # center + 窗口偏移(100,50)
+        miss = p.ground("确认")
+        assert miss["found"] is False, miss
+    finally:
+        p._capture, p._ocr_elements, p._save_shot, p.vision_available = orig
+    print("  [OK] ground 无视觉模型时退回 OCR 文字定位")
+
+
 def main() -> int:
     tests = [v_ for k, v_ in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

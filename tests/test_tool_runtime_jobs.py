@@ -264,8 +264,9 @@ def test_tool_undo_from_ledger_and_alias():
             r = undo.execute("tool_undo", {"run_id": "tr_new"}, ctx)
             assert r["ok"] is True and r["_meta"]["status"] == "success", r
             assert r["token"] == "snap_new" and r["restore_tool"] == "pcb_rollback", r
-            assert calls[-1] == ("pcb_rollback", {"session_id": "SID", "to": "snap_new"}), calls
-            assert any(c[0] == "eda_sessions" for c in calls), calls
+            # 不给 session_id 时不再自己挑会话，透传空串让 pcb_rollback 的 _prefer_visible 解析
+            assert calls[-1] == ("pcb_rollback", {"session_id": "", "to": "snap_new"}), calls
+            assert not any(c[0] == "eda_sessions" for c in calls), calls
 
             dry = undo.execute("tool_undo", {"token": "snap_new", "dry_run": True}, ctx)
             assert dry["ok"] is True and dry["would_call"]["args"]["to"] == "snap_new", dry

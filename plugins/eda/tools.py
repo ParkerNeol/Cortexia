@@ -337,32 +337,79 @@ def _sessions(root: Path) -> list[dict]:
     return value if isinstance(value, list) else []
 
 
+def _proj_path(s: dict) -> str:
+    return str(s.get("path") or "").strip()
+
+
+def _open_visible_for(root: Path, proj: str) -> tuple[str, str | None]:
+    """按已加载工程的路径开一个可见会话，返回其 sessionId。
+    工程已经被人手动开着就别重复开，直接复用它。"""
+    p = Path(proj)
+    if not p.is_file():
+        return "", f"工程文件不存在: {proj}"
+    before = {str(s.get("sessionId")) for s in _sessions(root)}
+    res = _run(root, ["open", "--path", str(p), "--headless", "false"], timeout_ms=120000)
+    if not res.get("ok"):
+        return "", str(res.get("error") or "打开可见会话失败")
+    val = res.get("value")
+    sid = ""
+    if isinstance(val, dict):
+        for k in ("sessionId", "session_id", "id"):
+            if val.get(k):
+                sid = str(val[k]).strip()
+                break
+        if not sid:
+            inner = val.get("session")
+            if isinstance(inner, dict) and inner.get("sessionId"):
+                sid = str(inner["sessionId"]).strip()
+    elif isinstance(val, str):
+        sid = val.strip()
+    # 回读会话表：优先新出现的、同工程的可见会话（不依赖 open 的返回结构）
+    after = [s for s in _sessions(root)
+             if s.get("status") == "alive" and not s.get("headless") and _proj_path(s) == str(p)]
+    if after:
+        fresh = [s for s in after if str(s.get("sessionId")) not in before]
+        pick = (fresh or after)[0]
+        return str(pick.get("sessionId")), None
+    if sid:
+        return sid, None
+    return "", "打开可见会话后没拿到 session_id"
+
+
 def _prefer_visible(root: Path, args: dict) -> tuple[str, str | None]:
-    """文档层（画布读/排版/DRC）需要可见窗口：headless 会话 openDocument 后
-    ready 永远是 false。优先返回可见会话；显式指到 headless 时，若有标题相同的
-    可见会话就自动改用它。"""
+    """文档层（画布读/排版/DRC/布线）和扩展接口只有在可见会话里可用：headless 会话
+    openDocument 后 ready 恒为 false、扩展也不注册。选会话时只认“可见且已加载工程”
+    的会话，跳过 path 为空的空壳窗；一个可用的都没有时，按已知工程路径自动开一个
+    可见窗口（不叫用户手动打开）。"""
     sid = str(args.get("session_id") or "").strip()
     alive = [s for s in _sessions(root) if s.get("status") == "alive"]
-    visible = [s for s in alive if not s.get("headless")]
-    if sid:
-        info = next((s for s in alive if s.get("sessionId") == sid), None)
-        if info and not info.get("headless"):
-            return sid, None
-        if info:
-            same = [s for s in visible if s.get("title") == info.get("title")]
-            if len(same) == 1:
-                return str(same[0]["sessionId"]), None
-        if len(visible) == 1:
-            return str(visible[0]["sessionId"]), None
-    pool = visible or alive
-    if not pool:
-        return "", "没有打开的编辑器会话，先调 eda_open 打开一个（文档层操作要用非 headless 会话）"
-    if len(pool) > 1:
-        names = ", ".join(
-            f"{s.get('sessionId')}({'visible' if not s.get('headless') else 'headless'})"
-            for s in pool)
-        return "", f"有多个可见会话，请显式传 session_id：{names}"
-    return str(pool[0].get("sessionId")), None
+    usable = [s for s in alive if not s.get("headless") and _proj_path(s)]
+    info = next((s for s in alive if s.get("sessionId") == sid), None) if sid else None
+    # 显式给的就是可用的可见工程会话，直接用
+    if info is not None and not info.get("headless") and _proj_path(info):
+        return sid, None
+    # 显式给的是 headless 或空壳：找同工程的可见会话
+    if info is not None:
+        p = _proj_path(info)
+        same = [s for s in usable if _proj_path(s) == p] if p else []
+        if len(same) == 1:
+            return str(same[0].get("sessionId")), None
+    if len(usable) == 1:
+        return str(usable[0].get("sessionId")), None
+    if len(usable) > 1:
+        names = ", ".join(f"{s.get('sessionId')}({Path(_proj_path(s)).name})" for s in usable)
+        return "", f"有多个可见工程会话，请显式传 session_id：{names}"
+    # 没有可用的可见工程会话：用已知工程路径自动开一个可见窗口
+    proj = _proj_path(info) if info is not None else ""
+    if not proj:
+        proj = next((_proj_path(s) for s in alive if _proj_path(s)), "")
+    if proj:
+        opened, err = _open_visible_for(root, proj)
+        if not err:
+            return opened, None
+        return "", f"自动开可见会话失败（{err}）。请 eda_open(headless=false, path={proj}) 后重试。"
+    return "", ("没有加载了工程的可见会话，也没有已知工程路径。文档/画布类操作需要可见会话："
+                "先 eda_open(headless=false, path=<工程.eprj3>)，不要叫用户手动打开。")
 
 
 def _any_session(root: Path, args: dict) -> tuple[str, str | None]:
@@ -1510,9 +1557,11 @@ def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
             return _ok(key=_pcb_key(act, sid), **res)
 
         if tool_name == "pcb_rollback":
-            sid = str(args.get("session_id") or "").strip()
-            if not sid:
-                return _fail("缺少 session_id")
+            # 缺 session_id 时用 _prefer_visible 解析（含自动开可见窗口），
+            # 这样撤销链路也能自愈，不用上层自己瞎挑会话。
+            sid, err = _prefer_visible(root, args)
+            if err:
+                return _fail(err)
             act = _ensure_pcb_active(root, sid)
             if not act.get("ok"):
                 return _fail("PCB 未就绪或工程里没有 PCB："

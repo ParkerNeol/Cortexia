@@ -127,6 +127,39 @@ def test_cli_contract():
     print("  [OK] CLI stdout/stderr 契约\n")
 
 
+def test_api_autostart_on_required():
+    orig = (tool_api._api_post, tool_api._start_api, tool_api._api_healthy)
+    calls = {"post": 0, "start": 0}
+
+    def fake_post(path, payload, timeout=1.0):
+        calls["post"] += 1
+        if calls["post"] == 1:
+            raise tool_api.ToolError("API_REQUIRED", "API 未起")
+        return {"ok": True, "path": path}
+
+    tool_api._api_post = fake_post
+    tool_api._start_api = lambda url, vault: (calls.__setitem__("start", calls["start"] + 1) or True)
+    tool_api._api_healthy = lambda url, timeout=1.5: False
+    try:
+        r = tool_api._api_post_or_start("/memory/open", {"ref": "m1"}, VAULT_DIR)
+        assert r["ok"] is True and calls["start"] == 1 and calls["post"] == 2, (r, calls)
+
+        # 拉起失败时保留原始 API_REQUIRED
+        def fail_post(path, payload, timeout=1.0):
+            raise tool_api.ToolError("API_REQUIRED", "API 未起")
+        tool_api._api_post = fail_post
+        tool_api._start_api = lambda url, vault: False
+        try:
+            tool_api._api_post_or_start("/memory/open", {"ref": "m1"}, VAULT_DIR)
+        except tool_api.ToolError as exc:
+            assert exc.code == "API_REQUIRED"
+        else:
+            raise AssertionError("拉起失败应抛 API_REQUIRED")
+    finally:
+        tool_api._api_post, tool_api._start_api, tool_api._api_healthy = orig
+    print("  [OK] memory_open 依赖 API 时自动拉起并重试\n")
+
+
 if __name__ == "__main__":
     print("=" * 50)
     print("  机器可读工具接口 — 单元测试")
@@ -136,6 +169,7 @@ if __name__ == "__main__":
     test_chain_tools()
     test_memory_search_and_errors()
     test_plugin_and_session_list()
+    test_api_autostart_on_required()
     test_cli_contract()
     print("=" * 50)
     print("  全部测试通过 [OK]")

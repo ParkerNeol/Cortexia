@@ -184,7 +184,7 @@ enables:
 
 ## 关键陷阱
 
-- 一个工程可能同时有两个 alive 会话（一个 `path:null` 的空壳）。只对 path 指向工程目录的那个动手；`eda_sessions` 只列 alive，别把空壳当环境异常。
+- 一个工程可能同时有两个 alive 会话（一个 `path:null` 的空壳）。只对 path 指向工程目录的那个动手；`eda_sessions` 只列 alive，别把空壳当环境异常。插件选会话已跳过 path:null 的空壳，一个可见工程会话都没有时会按已知工程路径自动 `eda_open` headless=false 开一个，不用你去手动开窗。
 - 别每轮重新确认环境。工具定义用一次 `tool_search` 的 `select:` 批量取（列出要用的 eda_/sch_/pcb_ 名），不要一个工具搜一次；API 签名本文和模板已给，别反复 `eda_doc_api`（一次设计 3~5 次以内，签名不确定才查）。建工程、放置、打标、DRC 各一个 invoke，脚本内部循环；`eda_invoke` 只用于本文没封装的一次性操作，别拿它逐个试 API。
 - 旧会话放的器件可能缺 device/footprint 绑定，DRC 报 `MISSDEVICE` / `MISSFOOTPRINT`；用 `sch_SourcePrimitiveComponent.replace` 传 `primitiveId + 工程三件套 + libraryUuid + name` 重绑，位号和 Unique ID 保留。
 - `createBoard(schUuid, pcbUuid)` 返回的名字可能与工程树不一致；用 `schematic.uuid === schUuid` 去 `info.data` 找 board。写 Source 后 `waitForPersistReady({projectId, timeoutMs:60000})` 再 `save()`；DRC/网表前 `waitForAllDocsConsistent()`。删掉板子里的 PCB 重新画（或板子没有 PCB 要补一块）用 `pcb_recreate`，不要手试参数：EDA 没有「给已有 Board 直接挂新 PCB」的 API（`createPcb({boardName})` 无效）；实测序列是删旧 PCB → `createPcb()` 建游离 PCB → `createBoard(原理图实体 UUID, PCB UUID)`（返回名带后缀）→ `modifyBoardName` 改回原板名，每步后 `waitForReady()` 回读；重建后是空板，接着 `pcb_sync_schematic` 导入器件再布局布线。
@@ -199,7 +199,7 @@ enables:
 - PCB 查询与编辑：`pcb_query`（`action=net/query/point/region/id/type`，按网络/坐标/区域/图元 ID 查）、`pcb_net_info`（net/all/info/primitives/length/highlight）、`pcb_modify_tracks`、`pcb_remove_components`、`pcb_modify_vias`、`pcb_update_pads`、`pcb_update_components`、`pcb_add_keepout`、`pcb_pour`、`pcb_fanout`、`pcb_add_shapes`、`pcb_add_fill`、`pcb_add_image`、`pcb_add_dimensions`。写操作走命令组，失败自动回滚；删器件等破坏性动作要 `confirm=true`。只读 action（list/get/stackup 等）不会激活 PCB 文档，可在原理图会话直接查。
 - PCB 规则/层/渲染：`pcb_drc_config`（get/list_configs/save/overwrite 等，直接读写当前 DRC 规则配置）、`pcb_netclass`、`pcb_diff_pair`、`pcb_equal_length`、`pcb_pad_pair_group`（list/create/delete/rename/add_*/remove_*）、`pcb_layers`（list/stackup/show/hide/lock/unlock/select/color/transparency/add_custom/remove/modify/set_type）、`pcb_render_3d`（camera_get/camera_set/image）、`pcb_dfm`（availability/rules/check；非私有化构建会返回不可用，属正常）。
 - 库/工程/文档：`eda_lib_search`（device/symbol/footprint/cbb/model3d/panel，支持 `list_libraries`、`lcsc_ids`、`properties`、`batch`）、`eda_lib_get`（详情/几何/渲染图）、`eda_lib_manage`（create/modify/copy/delete）、`eda_lib_wizard`、`eda_lib_import`（altium/disa 转 EDA 库）、`eda_project_manage`（list/current/info/tree/open/create/copy/delete/rename/describe/move/folders/create_folder/rename_folder/delete_folder）、`eda_boards`（list/info/current/create/copy/rename/delete/rename_board/delete_board）、`eda_panel`（list/info/create/copy/rename/delete/save）、`eda_schematic_pages`（list/create_page/rename_page/copy_page/delete_page/reorder_pages/delete_schematic/rename_schematic/title_block）、`eda_document_control`（save/activate/open/close/ready_state/wait_ready/current/info）、`eda_design_compare`（netlist/schematic/pcb 对比）。
-- 视图/交互：`eda_render_view`（当前可见画布截图到 `path`，可传 `region`/`tab_id`/`wait_ms`）、`eda_markers`（在画布标出问题点，`action=add/markers/remove/clear`）、`eda_select`、`eda_zoom`（board/all/selected/point/region）、`eda_dialog`（操作编辑器确认/警告弹窗：`action=list` 看当前弹窗和按钮，`confirm` 点「应用修改/确定/确认」等，`cancel` 点取消，`click` 按 `button` 文字点任意按钮；可用 `title`/`match`/`dialog_id`/`index` 限定，默认置顶弹窗，先 list 再动手）。这些工具在 headless 会话会重定向到同工程可见会话，没有可见会话时先 `eda_open(headless=false)`。`eda_render_view` 已实测可出 PNG。
+- 视图/交互：`eda_render_view`（当前可见画布截图到 `path`，可传 `region`/`tab_id`/`wait_ms`）、`eda_markers`（在画布标出问题点，`action=add/markers/remove/clear`）、`eda_select`、`eda_zoom`（board/all/selected/point/region）、`eda_dialog`（操作编辑器确认/警告弹窗：`action=list` 看当前弹窗和按钮，`confirm` 点「应用修改/确定/确认」等，`cancel` 点取消，`click` 按 `button` 文字点任意按钮；可用 `title`/`match`/`dialog_id`/`index` 限定，默认置顶弹窗，先 list 再动手）。这些工具在 headless 会话会跳到同工程可见会话；一个可见工程会话都没有时插件会按已知工程路径自动 `eda_open(headless=false)` 开一个。`eda_render_view` 已实测可出 PNG。
 
 ## 原理图模板
 
@@ -216,7 +216,7 @@ await eda.sch_SourceDocument.waitForPersistReady({ projectId: ctx.projectId, tim
 ## 卡住与常见失败
 
 - 工具报错，或提示「同一调用已连续 N 次，结果不会变」时，不要原样重试：换参数、换工具，或改用本文已有调用。签名见「接口事实」，`eda_doc_api` 只查本文没覆盖的少数接口，别一个接口查一次。
-- 读 canvas（`sch_read`/`sch_layout`/`sch_audit`）前用 `eda_open_document`（内部 `openDocument` + `waitForDocumentReady`）打开目标图页，uuid 用 `eda_documents` 拿；别用 `activateDocument`/`getDocumentReadyState`/`getCurrentDocumentInfo`（后者不是函数）。headless 会话读不了文档，插件会自动重定向到同工程可见会话；没有可见会话就 `eda_open` headless=false，不要叫用户手动打开。Source 放器件可不打开文档。
+- 读 canvas（`sch_read`/`sch_layout`/`sch_audit`）前用 `eda_open_document`（内部 `openDocument` + `waitForDocumentReady`）打开目标图页，uuid 用 `eda_documents` 拿；别用 `activateDocument`/`getDocumentReadyState`/`getCurrentDocumentInfo`（后者不是函数）。headless 会话读不了文档，插件会自动跳到同工程的可见会话；一个可见工程会话都没有时，插件会按已知工程路径自动 `eda_open` headless=false 开一个，所以别停手去叫用户手动打开。实在连工程路径都没有时，自己 `eda_open(headless=false, path=<工程.eprj3>)`，仍然不是让用户去开。
 - `sch_read` 已返回每个引脚坐标（`components[].pins[].x/y`）和 `net_flags`，接线/贴标签的坐标一次拿全，别再用 `eda_invoke` 调 `getAllPinsByPrimitiveId` 重复读；拿到坐标后在一次 invoke 里循环把全部 `addNetLabel` 贴完，再 `sch_read`/`sch_audit` 验收一次。半离线 `get` 可能回旧快照，连通性交给 `sch_audit`/网表/DRC 判定。
 - 参考设计里的无源件（BOOT/SS/COMP、软启动、补偿、去耦）按 datasheet 典型应用电路直接补，缺料按参数平替，不要因为参考电路没列全就停下来问用户；多次尝试仍不通时，把当前状态和阻塞点写进方案.md，先把能做的（布局、其余网络、导出）做完，再统一说明并给解决建议，不要空停在验证上。
 - 同一处 DRC/audit 失败连续 2~3 次修不掉时换思路（不是停手）：先看是不是摆放问题（`pcb_review` / `pcb_audit`），再换参数/换工具；常规工具确实覆盖不到时，可以读 `eda_doc_api` / 读图元回读数据写 `eda_invoke` 小脚本试（改前先 `pcb_baseline`/保留原状态，改后回读并重跑审计），或提出新工具能力并汇报「可固化方法」。不要反复用同一参数死磕同一调用；审计还有未通过项时不要收尾交付，直到修完全过或证明确实是硬约束做不到（并列出已尝试办法）。
@@ -226,4 +226,4 @@ await eda.sch_SourceDocument.waitForPersistReady({ projectId: ctx.projectId, tim
 
 - lceda-pro CLI 不支持 SPICE 仿真、电磁/热仿真、3D 光追导出；需要这些要明说。AI 生成的原理图必须用网表/DRC 验证，不能只看 `ok:true`；`sch_Drc.check(false,false,true)` 取详细条目，写脚本前用 `eda_doc_api` 确认签名。jlc 脚本的 44 条 PCB 审计规则不纳入验收，只做计算与 ERC。
 
-最后校验: 2026-12-23
+最后校验: 2026-12-26

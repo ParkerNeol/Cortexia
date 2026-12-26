@@ -264,12 +264,11 @@ def _execute(tool_name: str, args: dict, ctx) -> dict:
     if tool_name == "claw_ground":
         import cortexia_perception as perception
 
-        if not perception.vision_available():
-            return _fail("没有可用的视觉模型，先在设置页配置图片识别")
         goal = str(args.get("goal") or "").strip()
         if not goal:
             return _fail("goal 不能为空")
         window = str(args.get("window") or "").strip()
+        # 没有视觉模型时 perception.ground 内部会退回本地 OCR 文字定位
         result = perception.ground(goal, window or None)
         if result.get("error"):
             return _fail(result["error"])

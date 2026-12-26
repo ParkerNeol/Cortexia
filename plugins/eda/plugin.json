@@ -51,7 +51,7 @@
           },
           "headless": {
             "type": "boolean",
-            "description": "无窗口运行，默认 true；只有用户要求看到窗口时才设 false"
+            "description": "无窗口运行，默认 true。读图页、pcb_*、sch_* 等画布/文档类操作需要可见会话，应设 false；插件在缺可见会话时也会按工程路径自动开，无需让用户手动打开"
           }
         },
         "required": []
