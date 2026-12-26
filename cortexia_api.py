@@ -781,7 +781,7 @@ EAGER_PLUGIN_TOOLS = {
     "ch_status", "ch_search", "ch_low_stock",
     "task_create", "task_plan", "task_status", "task_checkpoint", "task_resume",
     "task_complete", "task_verify", "task_block", "task_cancel", "task_note",
-    "task_evidence", "task_milestone", "task_list",
+    "task_evidence", "task_milestone", "task_report", "task_list",
 }
 
 
@@ -2305,11 +2305,89 @@ def _process_chat_inner(message: str, history: list | None = None,
                             cur["id"], summary=reason, root=VAULT_DIR)
                     return None
 
+                def _stage_report_text(raw: str, reports: list) -> str:
+                    goal = ""
+                    try:
+                        goal = str((_current_task() or {}).get("goal") or "")[:400]
+                    except Exception:
+                        pass
+                    try:
+                        import cortexia_llm_ops as _rops
+                        txt = _rops.call_operation(
+                            "task.report",
+                            "你是长程任务的进度播报员。用一句口语化中文告诉用户刚完成的阶段成果、"
+                            "现在做到哪、接下来做什么。不超过 60 字，不要客套，不要用星号，不要问要不要继续。",
+                            f"阶段信息：{raw}\n任务目标：{goal}",
+                        ).strip()
+                        if txt:
+                            return txt
+                    except Exception:
+                        pass
+                    return raw
+
+                def _task_report(reports):
+                    cur = _current_task()
+                    tid = ((reports[0].get("task_id") if reports else "")
+                           or (cur or {}).get("id"))
+                    if not tid:
+                        return
+                    lines = []
+                    for r in reports:
+                        title = str(r.get("title") or "").strip()
+                        note = str(r.get("note") or "").strip()
+                        text = str(r.get("text") or "").strip()
+                        done, total = r.get("done"), r.get("total")
+                        head = (f"阶段 {done}/{total} 完成：{title}"
+                                if total else f"阶段完成：{title or '进展'}")
+                        base = text or note
+                        lines.append(head + (f"（{base}）" if base and base != title else ""))
+                    raw = "；".join(lines)
+                    summary = _stage_report_text(raw, reports)
+                    last = reports[-1] if reports else {}
+                    payload = {
+                        "type": "task_report",
+                        "text": summary,
+                        "task_id": tid,
+                        "done": last.get("done"),
+                        "total": last.get("total"),
+                        "reports": [
+                            {"id": r.get("id"), "title": r.get("title"),
+                             "note": r.get("note")}
+                            for r in reports
+                        ],
+                    }
+                    if emit is not None:
+                        try:
+                            emit(payload)
+                        except Exception:
+                            pass
+                    try:
+                        import cortexia_outbox as _outbox
+                        _outbox.enqueue(
+                            "task_report",
+                            dedupe_key="task_report:%s:%s" % (
+                                tid, ",".join(str(r.get("id")) for r in reports)),
+                            title="任务阶段汇报",
+                            body=summary,
+                            priority="normal",
+                            channels=["desktop", "wecom"],
+                            root=VAULT_DIR,
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        task_rt.mark_reports_sent(
+                            tid, [r.get("id") for r in reports],
+                            channel="desktop+wecom", root=VAULT_DIR)
+                    except Exception:
+                        pass
+
                 task_kwargs = {
                     "task_brief_fn": _task_brief,
                     "task_observe_fn": _task_observe,
                     "task_gate_fn": _task_gate,
                     "task_checkpoint_fn": _task_checkpoint,
+                    "task_report_fn": _task_report,
                 }
                 if active_task is not None:
                     budget = task_rt.budget_for_loop(active_task)

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-25T20:13:37+08:00",
+  "generated_at": "2026-12-26T18:06:48+08:00",
   "aggregates": {
     "case_pass_rate": 1.0,
     "completion_rate": 0.4286,
@@ -71,5 +71,21 @@
       "name": "budget_checkpoint",
       "ok": true
     }
-  ]
+  ],
+  "baseline": {
+    "generated_at": "2026-12-26T16:50:33+08:00",
+    "delta": {
+      "case_pass_rate": 0.0,
+      "completion_rate": 0.0,
+      "constraint_retention_rate": 0.0,
+      "recovery_rate": 0.0,
+      "resume_rate": 0.0,
+      "watchdog_detection_rate": 0.0,
+      "premature_completion_blocked_rate": 0.0,
+      "replan_rate": 0.0,
+      "acceptance_verified_rate": 0.0,
+      "interventions": 0,
+      "simulated_steps": 0
+    }
+  }
 }

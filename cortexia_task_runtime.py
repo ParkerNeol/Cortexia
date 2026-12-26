@@ -51,6 +51,8 @@ DEFAULT_CONFIG = {
     "max_recent_tools": 40,
     "max_failures": 30,
     "active_ttl_days": 14,
+    "stage_reports": True,
+    "max_stage_reports": 50,
 }
 
 FAILURE_PLAYBOOK = {
@@ -174,7 +176,7 @@ def _normalize_loaded(task: dict) -> dict:
     for key, val in DEFAULT_BUDGET.items():
         task["budget"].setdefault(key, val)
     for key in ("checkpoints", "artifacts", "decisions", "facts", "failures",
-                "blockers", "recent_tools"):
+                "blockers", "recent_tools", "reports"):
         task.setdefault(key, [])
     task.setdefault("no_progress_steps", 0)
     task.setdefault("last_progress_at", task.get("updated_at") or _now_iso())
@@ -471,6 +473,7 @@ def update_milestone(task_id: str, milestone_id: str, status: str,
     status = str(status or "").strip()
     if status not in ("pending", "active", "done", "blocked"):
         raise TaskError("里程碑状态必须是 pending/active/done/blocked", "INVALID_ARG")
+    prev_status = str(milestone.get("status") or "")
     milestone["status"] = status
     milestone["note"] = str(note or milestone.get("note") or "")[:1000]
     if evidence:
@@ -481,6 +484,91 @@ def update_milestone(task_id: str, milestone_id: str, status: str,
         milestone["finished_at"] = milestone.get("finished_at") or _now_iso()
         task["last_progress_at"] = _now_iso()
         task["no_progress_steps"] = 0
+        # 阶段成果：从非 done 变成 done 时排一条中间汇报（不中断任务）
+        if prev_status != "done":
+            _queue_stage_report(task, milestone, source="milestone", root=root)
+    return save_task(task, root)
+
+
+def _new_report_id() -> str:
+    return "rep_" + secrets.token_hex(4)
+
+
+def _queue_stage_report(task: dict, milestone: dict | None, source: str = "milestone",
+                        text: str = "", root: str | Path | None = None) -> dict | None:
+    """往任务里排一条待投递的阶段汇报。不直接推送，由工具循环/API 层负责发出去。"""
+    cfg = _config(root)
+    if not cfg.get("stage_reports", True):
+        return None
+    mid = str((milestone or {}).get("id") or "")
+    reports = task.setdefault("reports", [])
+    if source == "milestone":
+        if not mid:
+            return None
+        # 同一里程碑只报一次（pending 或已投递都跳过）
+        if any(r.get("milestone_id") == mid and r.get("source") == "milestone"
+               for r in reports):
+            return None
+    else:
+        text = str(text or "").strip()
+        if not text:
+            return None
+        if any(r.get("source") == "model" and r.get("text") == text
+               and r.get("status") == "pending" for r in reports):
+            return None
+    milestones = task.get("milestones") or []
+    done = sum(1 for m in milestones if m.get("status") == "done")
+    note = str((milestone or {}).get("note") or "")
+    if not note and milestone:
+        ev = milestone.get("evidence") or []
+        if ev:
+            last = ev[-1]
+            note = str(last.get("summary") or last.get("path") or last) if isinstance(last, dict) else str(last)
+    report = {
+        "id": _new_report_id(),
+        "task_id": task["id"],
+        "source": source,
+        "milestone_id": mid,
+        "title": str((milestone or {}).get("title") or task.get("title") or ""),
+        "text": str(text or "")[:1200],
+        "note": note[:500],
+        "done": done,
+        "total": len(milestones),
+        "status": "pending",
+        "created_at": _now_iso(),
+    }
+    reports.append(report)
+    reports[:] = reports[-int(cfg.get("max_stage_reports") or 50):]
+    return report
+
+
+def add_report(task_id: str, text: str, title: str = "",
+               root: str | Path | None = None) -> dict:
+    """模型主动补报一条阶段成果（不依赖里程碑）。"""
+    task = get_task(task_id, root)
+    text = str(text or "").strip()
+    if not text:
+        raise TaskError("汇报内容不能为空", "INVALID_ARG")
+    fake = {"id": "", "title": title or task.get("title") or "", "note": ""}
+    _queue_stage_report(task, fake, source="model", text=text, root=root)
+    return save_task(task, root)
+
+
+def pending_reports(task: dict) -> list[dict]:
+    return [r for r in (task.get("reports") or []) if r.get("status") == "pending"]
+
+
+def mark_reports_sent(task_id: str, report_ids, channel: str = "",
+                      root: str | Path | None = None) -> dict:
+    task = get_task(task_id, root)
+    idset = {str(x) for x in _as_list(report_ids)}
+    now = _now_iso()
+    for r in task.get("reports") or []:
+        if str(r.get("id")) in idset and r.get("status") == "pending":
+            r["status"] = "delivered"
+            r["delivered_at"] = now
+            if channel:
+                r["channel"] = channel
     return save_task(task, root)
 
 
@@ -919,7 +1007,7 @@ def observe_tool_result(task_id: str, tool: str, result: dict,
         save_task(task, root)
     except Exception:
         pass
-    return {
+    directive = {
         "progress": meaningful,
         "no_progress_steps": no_progress_steps(task),
         "message": message,
@@ -927,6 +1015,10 @@ def observe_tool_result(task_id: str, tool: str, result: dict,
         "should_replan": no_prog >= esc_at,
         "should_block": no_prog >= esc_at * 2,
     }
+    stage_reports = pending_reports(task)
+    if stage_reports:
+        directive["reports"] = stage_reports
+    return directive
 
 
 def no_progress_steps(task: dict) -> int:
@@ -1039,6 +1131,7 @@ def public_task(task: dict) -> dict:
     out["facts"] = out.get("facts", [])[-20:]
     out["decisions"] = out.get("decisions", [])[-20:]
     out["artifacts"] = out.get("artifacts", [])[-30:]
+    out["reports"] = out.get("reports", [])[-10:]
     out["gate"] = completion_report(out, run_commands=False)
     return out
 

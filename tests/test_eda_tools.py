@@ -122,7 +122,7 @@ def test_pcb_tools_wiring():
         ("pcb_add_tracks", {"tracks": [{"points": [[0, 0], [100, 0]], "layer": "top"}]}, "pcbAddTracks"),
         ("pcb_add_vias", {"vias": [{"x": 50, "y": 50}]}, "pcbAddVias"),
         ("pcb_set_outline", {"rect": {"x": 0, "y": 0, "w": 1000, "h": 700}}, "pcbSetBoardOutline"),
-        ("pcb_set_copper_layers", {"count": 4}, "pcbSetCopperLayers"),
+        ("pcb_set_copper_layers", {"count": 4, "confirm": True}, "pcbSetCopperLayers"),
         ("pcb_sync_schematic", {}, "pcbSyncSchematic"),
     ]
     for tool, args, api in cases:
@@ -131,6 +131,8 @@ def test_pcb_tools_wiring():
         sid, code, payload, timeout = calls[0]
         assert f"external.cortexia.{api}" in code, (tool, code)
         for k, v in args.items():
+            if k == "confirm":  # confirm 只是守卫开关，不转发给扩展
+                continue
             assert payload[k] == v, (tool, k, payload)
         assert "session_id" not in payload and "timeout_ms" not in payload, (tool, payload)
     # pcb_check_drc 不走扩展，走 router._drc_summary
@@ -154,12 +156,14 @@ def test_pcb_tools_required_args():
         ("pcb_add_tracks", {}),
         ("pcb_add_vias", {"vias": []}),
         ("pcb_set_outline", {}),
-        ("pcb_set_copper_layers", {}),
         ("pcb_export", {}),
     ):
         r, calls = _run(tool, args)
         assert not r["ok"] and "缺少" in r["error"], (tool, r)
         assert not calls, (tool, calls)
+    # 改铜层数需要显式 confirm=true（会触发盲埋孔规则检查）
+    r, calls = _run("pcb_set_copper_layers", {})
+    assert not r["ok"] and "confirm" in r["error"] and not calls, r
     print("  [OK] PCB 必填参数校验")
 
 

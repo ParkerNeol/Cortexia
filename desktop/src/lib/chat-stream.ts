@@ -39,6 +39,11 @@ export interface LiveEvent {
     no_progress_steps?: number;
     gate?: { summary?: string; remaining?: string[] };
   };
+  // 阶段成果汇报事件
+  task_id?: string;
+  text?: string;
+  done?: number;
+  reports?: { id?: string; title?: string; note?: string }[];
 }
 
 export interface TaskSnapshot {

@@ -2470,7 +2470,7 @@
     },
     {
       "name": "pcb_add_vias",
-      "description": "批量打过孔（走扩展）：vias=[{x, y, hole?, diameter?, net?, viaType?}]，单位 mil，默认孔 12 / 外径 24，默认事务。",
+      "description": "批量打过孔（走扩展）：vias=[{x, y, hole?, diameter?, net?, viaType?}]，单位 mil，默认孔 12 / 外径 24，默认事务。只支持通孔（1-N）；viaType=blind/buried 或 designRuleBlindViaName 会被拒绝，因为内层对象和盲埋孔规则会让 EDA 弹窗并阻断画布。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -2579,13 +2579,17 @@
     },
     {
       "name": "pcb_set_copper_layers",
-      "description": "设置铜层数（走扩展）：2/4/6/8/.../32，改完保存。",
+      "description": "设置铜层数（走扩展）：2/4/6/8/.../32，改完保存。改层数会重建叠层并触发 EDA 盲埋孔规则检查，内层已有图元时会被拒绝，必须显式传 confirm=true；一般直接用 pcb_route 自动按需升层即可。",
       "input_schema": {
         "type": "object",
         "properties": {
           "count": {
             "type": "integer",
             "description": "铜层数"
+          },
+          "confirm": {
+            "type": "boolean",
+            "description": "改层数必须显式传 true，确认已知会触发叠层/盲埋孔规则检查"
           },
           "pcbName": {
             "type": "string",

@@ -515,6 +515,13 @@ class WeComBot:
                         elif etype == "tool_result":
                             ok = "✓" if event.get("ok") else "✗"
                             progress.append(f"- {ok} {event.get('tool')}")
+                        elif etype == "task_report":
+                            # 阶段成果：单独推一条普通消息，不覆盖主 stream、不打断任务
+                            txt = str(event.get("text") or "").strip()
+                            if txt:
+                                await self._send_msg(userid, f"【阶段汇报】{txt}")
+                                progress.append(f"- 阶段：{txt}")
+                            continue
                         elif etype == "response":
                             final_text = event.get("response", "")
                         elif etype == "error":

@@ -653,6 +653,51 @@ def _attach_backup(result: dict, backup):
     return result
 
 
+def _dialog_guard(root: Path, sid: str, auto_confirm: bool = True):
+    """检查 EDA 当前是否有模态弹窗；纯告警（只有一个确认类按钮）自动点掉。
+
+    返回 (texts, clicked)：texts 是各弹窗的原文，供工具结果附 warning。
+    这样 EDA 的"内层/盲埋孔"这类警告不会再把画布操作卡住等人点。
+    """
+    try:
+        extra = _fresh_module("cortexia_eda_extra", root)
+        code = getattr(extra, "COMMON", "") + getattr(extra, "EDA_DIALOG", "")
+        if not code.strip():
+            return [], False
+        listed = _invoke_code(root, sid, code, {"action": "list"}, 15000)
+        if not isinstance(listed, dict) or listed.get("ok") is False:
+            return [], False
+        val = listed.get("value") if isinstance(listed.get("value"), dict) else listed
+        dialogs = val.get("dialogs") if isinstance(val, dict) else None
+        if not isinstance(dialogs, list) or not dialogs:
+            return [], False
+        texts: list[str] = []
+        clicked = False
+        cancel_like = {"取消", "关闭", "否", "不保存", "放弃", "cancel", "close",
+                       "no", "dismiss", "discard"}
+        for d in dialogs:
+            if not isinstance(d, dict):
+                continue
+            txt = str(d.get("text") or "").strip()
+            if txt:
+                texts.append(txt[:800])
+            btns = [b for b in (d.get("buttons") or []) if isinstance(b, dict)]
+            enabled = [b for b in btns if not b.get("disabled")]
+            confirm_only = (len(enabled) == 1
+                            and str(enabled[0].get("text") or "").strip().lower()
+                            not in cancel_like)
+            if auto_confirm and confirm_only:
+                try:
+                    res = _invoke_code(root, sid, code, {"action": "confirm"}, 10000)
+                    if isinstance(res, dict) and res.get("ok") is not False:
+                        clicked = True
+                except Exception:  # noqa: BLE001 - 关弹窗失败不阻断主线
+                    pass
+        return texts, clicked
+    except Exception:  # noqa: BLE001
+        return [], False
+
+
 def _pcb_route_fail(code: str, message: str, hint: str = "", data: dict | None = None) -> dict:
     """pcb_route 前置/执行失败的 v2 封套。"""
     try:
@@ -691,6 +736,18 @@ def _pcb_route_finish(ctx, pcb, sid: str, args: dict, result: dict, backup) -> d
     warnings: list[str] = []
     evidence: list[dict] = []
     next_actions: list[str] = []
+
+    # 布线过程中 EDA 可能弹「内层/盲埋孔」警告；先清掉再跑审计，否则审计画布调用会被挡住
+    try:
+        dlg_texts, _dlg_clicked = _dialog_guard(_root(ctx), sid)
+        if dlg_texts:
+            warnings.extend("EDA 弹窗：" + t for t in dlg_texts[:3])
+    except Exception:  # noqa: BLE001
+        pass
+    ub = result.get("upgrade_blocked")
+    if ub:
+        warnings.append("升四层被 EDA 拒绝，已退回两层方案：" + str(ub)[:300])
+        next_actions.append("内层对象/盲埋孔规则需人工清理；或保持两层：先保连通、铺铜贴板框、再收间距")
 
     undo = None
     if isinstance(backup, dict) and backup.get("id"):
@@ -1743,6 +1800,28 @@ return { uuid: target, tabId: tabId, ready: !!ready };
                 "pcb_sync_schematic": ("pcbSyncSchematic", None),
             }[tool_name]
             api_name, required = spec
+            # C：源头拦截会触发 EDA 盲埋孔弹窗的操作
+            if tool_name == "pcb_add_vias":
+                via_items = args.get("vias") if isinstance(args.get("vias"), list) else []
+                bad = set()
+                for v in via_items:
+                    if not isinstance(v, dict):
+                        continue
+                    vt = str(v.get("viaType") or v.get("via_type") or "").strip().lower()
+                    if vt in ("blind", "buried", "blind_buried", "blindburied") \
+                            or v.get("designRuleBlindViaName"):
+                        bad.add(vt or "blind/buried")
+                if bad:
+                    return _fail(
+                        "不支持盲孔/埋孔（viaType=" + ",".join(sorted(bad)) + "）："
+                        "内层对象和盲埋孔规则会让 EDA 弹窗并阻断画布操作。过孔只用通孔（1-N）；"
+                        "确需盲埋孔请人工在 EDA 里改叠层并处理内层。",
+                        error_code="INVALID_ARG")
+            if tool_name == "pcb_set_copper_layers" and not args.get("confirm"):
+                return _fail(
+                    "改铜层数会重建叠层、触发 EDA 盲埋孔规则检查，内层已有图元时会被拒绝。"
+                    "必须显式传 confirm=true；一般直接用 pcb_route 自动按需升层即可。",
+                    error_code="INVALID_ARG")
             if required:
                 keys = required if isinstance(required, tuple) else (required,)
                 if not any(args.get(k) for k in keys):
@@ -1755,10 +1834,16 @@ return { uuid: target, tabId: tabId, ready: !!ready };
             if err:
                 return _fail(err)
             payload = {k: v for k, v in args.items()
-                       if k not in ("session_id", "timeout_ms")}
+                       if k not in ("session_id", "timeout_ms", "confirm")}
             timeout_ms = max(1000, min(int(args.get("timeout_ms") or 180000), MAX_TIMEOUT_MS))
             code = f"return await external.cortexia.{api_name}(__CLI__.args);"
             result = _invoke_code(root, sid, code, payload, timeout_ms)
+            try:
+                dlg_texts, _dlg_clicked = _dialog_guard(root, sid)
+                if dlg_texts and isinstance(result, dict):
+                    result.setdefault("_dialog_warnings", dlg_texts[:3])
+            except Exception:  # noqa: BLE001
+                pass
             if isinstance(result, dict) and result.get("ok") is False:
                 if "未注册" in str(result.get("error") or ""):
                     result["hint"] = (
@@ -1870,6 +1955,9 @@ def _finalize_result(tool_name: str, args: dict, result: dict, ctx, meta_spec: d
     raw_warn = result.get("warnings")
     if isinstance(raw_warn, list):
         warnings.extend(str(w) for w in raw_warn if w)
+    dlg_warn = result.get("_dialog_warnings")
+    if isinstance(dlg_warn, list):
+        warnings.extend("EDA 弹窗：" + str(t) for t in dlg_warn if t)
     evidence: list[dict] = []
     artifacts: list[dict] = []
     next_actions: list[str] = []

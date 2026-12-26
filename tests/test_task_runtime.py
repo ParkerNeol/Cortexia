@@ -286,6 +286,85 @@ def test_run_tool_loop_task_hooks():
         print("  [OK] 工具循环任务钩子：简报/看门狗顺序/闸门/检查点")
 
 
+def test_stage_reports():
+    """阶段汇报：里程碑置 done 排一条 pending，去重、投递标记、模型补报、观察回传。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        task = tr.create_task(
+            "分阶段交付", milestones=[{"id": "m1", "title": "阶段一"},
+                                       {"id": "m2", "title": "阶段二"}],
+            session_id="rep", root=root)
+        # 里程碑置 done 自动排一条 pending
+        tr.update_milestone(task["id"], "m1", "done", note="接口跑通", root=root)
+        loaded = tr.get_task(task["id"], root=root)
+        pend = tr.pending_reports(loaded)
+        assert len(pend) == 1 and pend[0]["milestone_id"] == "m1", pend
+        assert pend[0]["done"] == 1 and pend[0]["total"] == 2, pend
+        # 重复置 done 不再新增
+        tr.update_milestone(task["id"], "m1", "done", root=root)
+        assert len(tr.pending_reports(tr.get_task(task["id"], root=root))) == 1
+        # 观察回传里带上待投递汇报
+        directive = tr.observe_tool_result(
+            task["id"], "task_milestone", {"ok": True}, root=root)
+        assert directive.get("reports"), directive
+        # 标记投递后不再 pending
+        rid = pend[0]["id"]
+        tr.mark_reports_sent(task["id"], [rid], channel="desktop+wecom", root=root)
+        assert tr.pending_reports(tr.get_task(task["id"], root=root)) == []
+        delivered = [r for r in tr.get_task(task["id"], root=root)["reports"]
+                     if r["id"] == rid][0]
+        assert delivered["status"] == "delivered"
+        # 模型主动补报
+        tr.add_report(task["id"], "顺手把文档也补了", root=root)
+        assert len(tr.pending_reports(tr.get_task(task["id"], root=root))) == 1
+        # 插件工具：task_report 走同一路径
+        ctx = _ctx(root)
+        res = ctx.execute_one("task_report", {
+            "task_id": task["id"], "text": "插件补报一条"})
+        assert res.get("ok") is True, res
+        print("  [OK] 阶段汇报：自动排队/去重/投递标记/补报/观察回传")
+
+
+def test_run_tool_loop_stage_report_hook():
+    """工具循环：observe 带回阶段汇报时调 task_report_fn，循环继续不中断。"""
+    spec = importlib.util.spec_from_file_location(
+        "cx_report_loop_test", str(VAULT_DIR / "cortexia-ai.py"))
+    cx = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cx)
+    responses = [
+        ("做一步", [{"id": "c1", "name": "read_file", "input": {"path": "a"}}], ""),
+        ("收尾", [], ""),
+    ]
+    queue = list(responses)
+
+    def fake_llm(cfg_, system_prompt, messages, tools, **kwargs):
+        return queue.pop(0) if queue else ("没有更多脚本", [], "")
+
+    def fake_execute(name, tool_input):
+        return {"ok": True, "tool": name}
+
+    sent = []
+
+    def observe_fn(name, result):
+        return {"reports": [{"id": "r1", "title": "阶段一", "note": "跑通"}]}
+
+    def report_fn(reports):
+        sent.extend(reports)
+
+    original = cx.call_llm_with_tools
+    cx.call_llm_with_tools = fake_llm
+    try:
+        text, trace = cx.run_tool_loop(
+            {}, "system", "做一个东西", [{"name": "dummy"}], fake_execute,
+            max_steps=4, task_observe_fn=observe_fn, task_report_fn=report_fn)
+    finally:
+        cx.call_llm_with_tools = original
+    assert len(trace) == 1, trace
+    assert [r["id"] for r in sent] == ["r1"], sent
+    assert "收尾" in text, text
+    print("  [OK] 工具循环阶段汇报钩子：触发汇报且不中断")
+
+
 if __name__ == "__main__":
     tests = [
         test_create_brief_and_persistence,
@@ -296,6 +375,8 @@ if __name__ == "__main__":
         test_command_acceptance_and_auto_attach,
         test_unplanned_verify_keeps_planning,
         test_plugin_tools_roundtrip,
+        test_stage_reports,
+        test_run_tool_loop_stage_report_hook,
         test_run_tool_loop_task_hooks,
     ]
     failed = 0

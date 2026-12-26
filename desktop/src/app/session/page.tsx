@@ -204,6 +204,15 @@ function ProcessList({ events }: { events: LiveEvent[] }) {
                 : ''}
             </span>
           )}
+          {event.type === 'task_report' && (
+            <span className="text-[#00ff88]">
+              ★ 阶段汇报
+              {typeof event.done === 'number' && typeof event.total === 'number' && event.total > 0
+                ? ` ${event.done}/${event.total}`
+                : ''}
+              {event.text ? `：${event.text}` : ''}
+            </span>
+          )}
         </li>
       ))}
     </ul>

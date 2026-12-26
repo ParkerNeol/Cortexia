@@ -1341,6 +1341,8 @@ _STRATEGY_NUDGE = (
 STALL_NUDGE_AT = 6
 STALL_WARN_AT = 10
 STALL_STOP_AT = 14
+QUALITY_STALL_NUDGE_AT = 3
+QUALITY_STALL_STOP_AT = 6
 # 同一族命令（数字归一后的骨架相同，例如 tmp/pour_probe15.py 和 pour_probe16.py）
 # 在近期窗口里重复到这些次数时提醒：这是在排查，不是在修复。
 PROBE_FAMILY_NUDGE_AT = 3
@@ -1416,6 +1418,50 @@ def _tool_progress_signal(name: str, tool_input: dict, result) -> bool:
     return False
 
 
+_QUALITY_TOOL_HINTS = ("drc", "audit", "pcb_route", "pcb_review")
+
+
+def _quality_signal(name: str, result):
+    """从硬件/EDA 结果里抽一个「越低越好」的质量指标，用于死结看门狗。
+
+    返回 (family, value)：family 相同的指标互相比，value 越小越好。取不到返回 None。
+    """
+    if not isinstance(result, dict):
+        return None
+    n = str(name or "")
+    if not any(k in n for k in _QUALITY_TOOL_HINTS):
+        return None
+    meta = result.get("_meta") if isinstance(result.get("_meta"), dict) else {}
+    evidence = meta.get("evidence")
+    if isinstance(evidence, list):
+        for e in evidence:
+            if not isinstance(e, dict):
+                continue
+            data = e.get("data") if isinstance(e.get("data"), dict) else {}
+            c = data.get("count")
+            if isinstance(c, (int, float)):
+                return ("pcb_drc", float(c))
+    for key in ("count", "drc_count", "violations"):
+        v = result.get(key)
+        if isinstance(v, (int, float)):
+            return ("pcb_drc", float(v))
+    val = result.get("value")
+    if isinstance(val, dict) and isinstance(val.get("count"), (int, float)):
+        return ("pcb_drc", float(val["count"]))
+    fn = result.get("failed_nets")
+    if isinstance(fn, list):
+        return ("pcb_failed_nets", float(len(fn)))
+    failed = result.get("failed")
+    if isinstance(failed, list):
+        return ("pcb_audit_failed", float(len(failed)))
+    s = result.get("summary")
+    if isinstance(s, str):
+        m = re.search(r"count=(\d+)", s)
+        if m:
+            return ("pcb_drc", float(m.group(1)))
+    return None
+
+
 def _call_family(tool_name: str, tool_input: dict) -> str:
     """execute_command 的「命令骨架」：数字抹平成 #，用来识别换汤不换药的探测脚本。"""
     if tool_name != "execute_command":
@@ -1447,6 +1493,16 @@ _STALL_ABORT_NOTE = (
 _STALL_FOOTER = (
     "\n\n[已中止本轮：连续 {steps} 步无有效进展，用时 {minutes} 分钟、调用 {calls} 次。"
     "以上为中止时的阶段汇报。]"
+)
+_QUALITY_STALL_NUDGE = (
+    "质量指标没有改善（{detail}）。工具虽然每次都“成功”，但结果在原地打转。"
+    "禁止再用原来的路径重试：换一个根因假设，比如从“重布走线”改成“先调设计规则/线宽/层策略”，"
+    "或改“先保连通、铺铜贴框、再收间距”的分步顺序。"
+)
+_QUALITY_STALL_ABORT = (
+    "本轮强制中止：关键指标连续 {rounds} 次没有改善（{detail}）。"
+    "不要继续调用工具，直接回答：已经试过哪些策略、各自的指标变化、当前卡在哪个硬约束、"
+    "以及建议换哪条路线（含需要我手动确认的高风险操作）。"
 )
 _PROBE_FAMILY_NUDGE = (
     "你已经用同一类命令重复探测 {count} 次（{family}），每次都要付出工具耗时和上下文。"
@@ -1929,6 +1985,7 @@ def run_tool_loop(
     task_observe_fn=None,
     task_gate_fn=None,
     task_checkpoint_fn=None,
+    task_report_fn=None,
     task_budget: dict | None = None,
 ) -> tuple[str, list]:
     """模型自主调用工具的多轮循环。
@@ -2016,6 +2073,11 @@ def run_tool_loop(
     stall_stop_at = int(loop_cfg.get("stall_stop_at", STALL_STOP_AT) or 0)
     stall_steps = 0
     stall_aborted = False
+    # 质量指标看门狗（DRC 违规数 / 未连通网络数等连续不改善就算死结）
+    quality_stall_nudge_at = int(loop_cfg.get("quality_stall_nudge_at", QUALITY_STALL_NUDGE_AT) or 0)
+    quality_stall_stop_at = int(loop_cfg.get("quality_stall_stop_at", QUALITY_STALL_STOP_AT) or 0)
+    qm_best: dict[str, float] = {}
+    qm_stall: dict[str, int] = {}
     probe_window: list[str] = []
     probe_nudge_level: dict[str, int] = {}
 
@@ -2171,6 +2233,8 @@ def run_tool_loop(
         task_hints: list[str] = []
         step_hints: list[str] = []
         step_progress = False
+        step_quality_seen = False
+        step_quality_improved = False
         for call in calls:
             if total_calls >= max_calls:
                 budget_hit = True
@@ -2214,6 +2278,17 @@ def run_tool_loop(
             if executed and _tool_progress_signal(name, tool_input, result):
                 step_progress = True
             if executed:
+                q = _quality_signal(name, result)
+                if q:
+                    step_quality_seen = True
+                    qfam, qval = q
+                    prev_q = qm_best.get(qfam)
+                    if prev_q is None or qval < prev_q:
+                        qm_best[qfam] = qval
+                        qm_stall[qfam] = 0
+                        step_quality_improved = True
+                    else:
+                        qm_stall[qfam] = qm_stall.get(qfam, 0) + 1
                 family = _call_family(name, tool_input)
                 if family:
                     probe_window.append(family)
@@ -2229,6 +2304,7 @@ def run_tool_loop(
                         probe_nudge_level[family] = 1
                         step_hints.append(_PROBE_FAMILY_NUDGE.format(
                             count=fam_count, family=family[:120]))
+            stage_reports: list = []
             if task_observe_fn is not None and isinstance(result, dict):
                 try:
                     directive = task_observe_fn(name, result) or {}
@@ -2237,6 +2313,8 @@ def run_tool_loop(
                 hint = str(directive.get("message") or "").strip()
                 if hint:
                     task_hints.append("[任务看门狗] " + hint)
+                if isinstance(directive.get("reports"), list):
+                    stage_reports = directive["reports"]
             if hardware_flow:
                 scope, detail = _audit_failure_from_tool(name, result)
                 if scope and detail is not None:
@@ -2257,6 +2335,12 @@ def run_tool_loop(
                 "preview": _event_preview(result),
                 **_result_event_fields(result),
             })
+            if stage_reports and task_report_fn is not None:
+                # 阶段成果汇报：只发事件/推送，不中断循环、不等用户
+                try:
+                    task_report_fn(stage_reports)
+                except Exception:
+                    pass
             if result.get("aborted"):
                 return cortexia_abort.abort_message(task_id or None), trace
             messages.append({
@@ -2337,6 +2421,33 @@ def run_tool_loop(
             messages.append({"role": "user", "content": hint})
         for hint in step_hints:
             messages.append({"role": "user", "content": hint})
+
+        # 质量指标看门狗：DRC 违规数 / 未连通网络数这些「越低越好」的指标连续不变，
+        # 就算每次工具都成功、也说明在原地打转（死结），必须换策略或中止。
+        if (qm_stall and (requires_delivery or hardware_flow or write_done)
+                and not budget_hit):
+            q_max = max(qm_stall.values())
+            if quality_stall_stop_at and q_max >= quality_stall_stop_at:
+                bad = ", ".join(
+                    f"{fam}={qm_best.get(fam):g} 停留 {qm_stall[fam]} 次"
+                    for fam in qm_stall if qm_stall[fam] >= quality_stall_stop_at)
+                stall_steps = max(stall_steps, q_max)
+                stall_aborted = True
+                messages.append({
+                    "role": "user",
+                    "content": _QUALITY_STALL_ABORT.format(rounds=q_max, detail=bad),
+                })
+                break
+            if (quality_stall_nudge_at and q_max >= quality_stall_nudge_at
+                    and step_quality_seen and not step_quality_improved):
+                step_progress = False
+                bad = ", ".join(
+                    f"{fam}={qm_best.get(fam):g} 停留 {qm_stall[fam]} 次"
+                    for fam in qm_stall if qm_stall[fam] >= quality_stall_nudge_at)
+                messages.append({
+                    "role": "user",
+                    "content": _QUALITY_STALL_NUDGE.format(detail=bad),
+                })
 
         # 原地打转看门狗：修改类任务 / 硬件流程里连续没有有效进展就提醒，直到强制中止。
         # 「有效进展」见 _tool_progress_signal：写到 tmp/ 的探测脚本、只读命令、

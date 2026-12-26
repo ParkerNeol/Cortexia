@@ -180,7 +180,7 @@
     },
     {
       "name": "task_milestone",
-      "description": "更新里程碑状态 pending/active/done/blocked，并可附证据和备注。完成里程碑后记得 task_checkpoint。",
+      "description": "更新里程碑状态 pending/active/done/blocked，并可附证据和备注。里程碑置 done 会自动向用户发一条阶段汇报（不中断任务）。完成里程碑后记得 task_checkpoint。",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -195,6 +195,27 @@
       "risk": "normal",
       "effect": "write",
       "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": {"kind": "self", "require": ["task"]},
+      "resource": "tasks:store"
+    },
+    {
+      "name": "task_report",
+      "description": "主动向用户发一条阶段成果汇报（不依赖里程碑、不中断任务）。当做出一个值得说一声的小成果、且没走里程碑时用它。里程碑置 done 已自动汇报，不要重复。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "task_id": {"type": "string"},
+          "text": {"type": "string", "description": "一句话说清刚完成的阶段成果和下一步"},
+          "title": {"type": "string", "description": "可选，汇报标题，默认用任务标题"}
+        },
+        "required": ["text"]
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
       "timeout_ms": 30000,
       "cancelable": true,
       "cost_hint": "fast",

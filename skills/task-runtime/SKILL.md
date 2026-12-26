@@ -21,9 +21,15 @@ description: 当任务预计超过 5 个工具步骤、跨多轮，或用户要�
 1. `task_create`：goal 写清交付物；constraints 放硬约束；acceptance 放可执行验收。
 2. `task_plan`：拆里程碑，给每个阶段定验收。
 3. 做一段 → `task_checkpoint`（summary + next_actions + artifacts）。
-4. 完成一个里程碑 → `task_milestone` 标 done，再 checkpoint。
+4. 完成一个里程碑 → `task_milestone` 标 done，会自动向用户发一条阶段汇报，再 checkpoint。
 5. 全部做完 → `task_verify` 看缺口，补完后 `task_complete`。
 6. 确实被外部阻塞 → `task_block` 写清原因和需要什么，不要静默停住。
+
+## 阶段汇报
+
+- 里程碑置 `done` 会自动播报（桌面工作台 + 企微 + 主动推送），任务不停、不等确认。
+- 没走里程碑但做出了值得说一声的小成果，用 `task_report(text=...)` 主动补报一句。
+- 同一里程碑只报一次，不要重复刷；汇报文案由 fast 模型一句话生成，失败退回模板。
 
 ## 验收类型
 
@@ -54,4 +60,4 @@ description: 当任务预计超过 5 个工具步骤、跨多轮，或用户要�
 - 同一命令反复失败：先 task_note 记失败，再换路径；必要时 task_block。
 - manual 验收没证据：先 `task_evidence` 补 detail/evidence，再 task_complete。
 
-最后校验: 2026-12-25
+最后校验: 2026-12-26

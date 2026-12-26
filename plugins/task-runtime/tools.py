@@ -209,6 +209,15 @@ def execute(tool_name: str, args: dict, ctx) -> dict:
             return _payload(task)
         return _locked(ctx, run)
 
+    if tool_name == "task_report":
+        def run():
+            task = _resolve(args.get("task_id"), ctx)
+            task = tr.add_report(
+                task["id"], str(args.get("text") or ""),
+                title=str(args.get("title") or ""), root=_root(ctx))
+            return _payload(task)
+        return _locked(ctx, run)
+
     if tool_name == "task_verify":
         try:
             task = _resolve(args.get("task_id"), ctx)

@@ -103,7 +103,18 @@ OPERATIONS: list[dict[str, Any]] = [
         "hedge_seconds": 8,
         "deadline_seconds": 40,
     },
-    # ---- 会话整理 ----
+    {
+        "key": "task.report",
+        "label": "任务阶段汇报",
+        "group": "主流程",
+        "description": "长程任务完成一个小阶段时，把成果和下一步生成一句口语化汇报。建议用 basic/fast，失败退回模板。",
+        "recommend": "basic",
+        "recommend_text": "一句话播报，基础模型足够；即时性比质量重要，可慢可快。",
+        "modality": "chat",
+        "latency_sensitive": True,
+        "hedge_seconds": 5,
+        "deadline_seconds": 20,
+    },
     {
         "key": "session.extract",
         "label": "三层提取",

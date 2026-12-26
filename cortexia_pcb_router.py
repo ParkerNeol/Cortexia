@@ -2203,16 +2203,37 @@ def _pick_power_plane_net(data) -> str | None:
     return max(cands, key=lambda n: (counts[n], n))
 
 
+class CopperLayerBlocked(RuntimeError):
+    """EDA 拒绝改铜层数（内层已有图元或盲埋孔规则），不能强行升四层。"""
+
+
+def _copper_layer_ids(session_id: str) -> list:
+    return _invoke(
+        session_id,
+        "return (await eda.pcb_Layer.getAllLayers())"
+        ".filter(l=>l.type==='SIGNAL'&&l.layerStatus!==0).map(l=>l.id);") or []
+
+
 def ensure_copper_layers(session_id: str, count: int) -> bool:
-    """按需设置铜层数（2 或 4）；已经是目标层数就不动。返回是否真的改了。"""
+    """按需设置铜层数（2 或 4）；已经是目标层数就不动。返回是否真的改了。
+
+    升四层前会校验是否真的变成四层；EDA 因内层已有图元/盲埋孔规则拒绝时抛
+    CopperLayerBlocked，让调用方退回两层方案，而不是继续在内层画平面（那样只会触发
+    同一个警告弹窗并卡住）。
+    """
     count = int(count)
-    layers = _invoke(session_id, "return (await eda.pcb_Layer.getAllLayers()).filter(l=>l.type==='SIGNAL'&&l.layerStatus!==0).map(l=>l.id);") or []
+    layers = _copper_layer_ids(session_id)
     has_4 = 15 in layers and 16 in layers
     if count >= 4 and has_4:
         return False
     if count <= 2 and not has_4:
         return False
     _invoke(session_id, f"await eda.pcb_Layer.setTheNumberOfCopperLayers({count}); await eda.pcb_Document.save(); return true;")
+    if count >= 4 and not (15 in _copper_layer_ids(session_id)
+                           and 16 in _copper_layer_ids(session_id)):
+        raise CopperLayerBlocked(
+            "EDA 拒绝升四层：内层1/内层2 已有图元或盲埋孔设计规则。"
+            "先清理内层对象/规则，或改用两层方案（保持连通、铺铜贴框、靠走线收间距）。")
     return True
 
 
@@ -3427,12 +3448,22 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     use_4 = want_layers == 4
     power_plane = None
     upgraded = False
+    upgrade_blocked = None
     power_net_opt = str(opts.get("power_net") or "").strip()
 
     def _configure(use_four: bool):
-        nonlocal power_plane
+        nonlocal power_plane, upgrade_blocked
         if use_four:
-            ensure_copper_layers(session_id, 4)
+            try:
+                ensure_copper_layers(session_id, 4)
+            except CopperLayerBlocked as exc:
+                # 内层已占用，EDA 不允许升四层：退回两层，继续按连通优先布线
+                upgrade_blocked = str(exc)
+                power_plane = None
+                plane_nets = gnd_nets
+                opts["plane_nets"] = plane_nets
+                opts["skip_nets"] = plane_nets
+                return plane_nets
             power_plane = power_net_opt or _pick_power_plane_net(data)
             ensure_planes(session_id, board, power_net=power_plane)
             plane_nets = tuple(sorted(set(gnd_nets) | ({power_plane} if power_plane else set())))
@@ -3451,6 +3482,8 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         return plane_nets
 
     _configure(use_4)
+    if use_4 and upgrade_blocked:
+        use_4 = False
     segs, vias, stats, pads, box = _build_router(data, opts)
     failed_nets = [n for n, s in stats.items() if not s["ok"]]
     failures = _failures_from_stats(stats)
@@ -3507,18 +3540,21 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
         if not _try_layout_adjust(rounds_done):
             break
     # 两层优先：只有两层布不通（且没有显式要求 layers=2）才升四层走内层平面；增量模式不自动升层
-    if failed_nets and not use_4 and want_layers != 2 and not incremental:
-        use_4 = True
-        upgraded = True
+    if (failed_nets and not use_4 and want_layers != 2 and not incremental
+            and not upgrade_blocked):
         _abort_check()
         _configure(True)
-        segs, vias, stats, pads, box = _build_router(data, opts)
-        failed_nets = [n for n, s in stats.items() if not s["ok"]]
-        failures = _failures_from_stats(stats)
-        while failed_nets and rounds_done < max_layout_rounds:
-            rounds_done += 1
-            if not _try_layout_adjust(rounds_done):
-                break
+        if not upgrade_blocked:
+            # 只有真的变成四层、内层平面建成功才按四层重跑
+            use_4 = True
+            upgraded = True
+            segs, vias, stats, pads, box = _build_router(data, opts)
+            failed_nets = [n for n, s in stats.items() if not s["ok"]]
+            failures = _failures_from_stats(stats)
+            while failed_nets and rounds_done < max_layout_rounds:
+                rounds_done += 1
+                if not _try_layout_adjust(rounds_done):
+                    break
 
     if incremental:
         # 增量只给新布局/未连上同网铜皮的电源地焊盘补 stub，已接好的一律不动
@@ -3572,6 +3608,7 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
             "segments": len(segs), "vias": len(vias) + len(stitches),
             "failed_nets": failed_nets, "failures": failures, "emitted": emitted,
             "layers": 4 if use_4 else 2, "upgraded_to_4": upgraded,
+            "upgrade_blocked": upgrade_blocked,
             "plane_nets": list(opts["plane_nets"]), "power_stubs": len(stubs),
             "power_plane": power_plane,
             "surface_pours": pours, "stitching_vias": stitch_res.get("created", 0), "box": box,
