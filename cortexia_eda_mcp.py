@@ -7,10 +7,15 @@
 """
 import json
 import os
+import socket
+import subprocess
+import time
 from pathlib import Path
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 _DEFAULT = "http://127.0.0.1:3030"
+_SERVER_TRIED = False
 
 
 class McpDown(Exception):
@@ -19,6 +24,58 @@ class McpDown(Exception):
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent
+
+
+def _find_exe():
+    env = os.environ.get("CORTEXIA_EDA_EXE")
+    if env and Path(env).is_file():
+        return env
+    try:
+        p = _repo_root() / ".cortexia" / "eda.json"
+        if p.is_file():
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            if cfg.get("exe") and Path(cfg["exe"]).is_file():
+                return cfg["exe"]
+    except Exception:  # noqa: BLE001
+        pass
+    d = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
+    return d if Path(d).is_file() else None
+
+
+def _port_open(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_server(url: str) -> bool:
+    """端口没起就 detached 拉起 `lceda-pro --mcp http`，最多等 15s。每进程只试一次。"""
+    global _SERVER_TRIED
+    u = urlparse(url)
+    host = u.hostname or "127.0.0.1"
+    port = u.port or 3030
+    if _port_open(host, port):
+        return True
+    if _SERVER_TRIED:
+        return False
+    _SERVER_TRIED = True
+    exe = _find_exe()
+    if not exe:
+        return False
+    flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0
+    try:
+        subprocess.Popen([exe, "--mcp", "http", "--host", host, "--port", str(port)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags, close_fds=True)
+    except Exception:  # noqa: BLE001
+        return False
+    for _ in range(30):
+        if _port_open(host, port):
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def mcp_url():
@@ -76,13 +133,22 @@ def call(path: str, inp: dict, timeout_s: float):
     url = mcp_url()
     if not url:
         raise McpDown()
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "lceda-pro.call",
+                          "arguments": {"path": path, "input": inp}}}
     try:
-        obj = _rpc(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                         "params": {"name": "lceda-pro.call",
-                                    "arguments": {"path": path, "input": inp}}}, timeout_s)
+        obj = _rpc(url, payload, timeout_s)
         inner = _inner(obj)
     except Exception as exc:  # noqa: BLE001
-        raise McpDown(str(exc)) from exc
+        # 常驻服务没起 -> 自启一次再试
+        if ensure_server(url):
+            try:
+                obj = _rpc(url, payload, timeout_s)
+                inner = _inner(obj)
+            except Exception as exc2:  # noqa: BLE001
+                raise McpDown(str(exc2)) from exc2
+        else:
+            raise McpDown(str(exc)) from exc
     if inner is None:
         raise McpDown("empty/error MCP result")
     return inner
