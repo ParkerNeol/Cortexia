@@ -186,6 +186,9 @@ enables:
 5. **何时认定是布局密度问题**：整板连通失败成片、关键芯片在密脚区、内层被走线占位、布线器报「no solution」→ 不是再跑一次能解决的，回到布局：挪去耦电容、换扇出、重排器件。层数（2→4）变更必须先征得用户同意；`layers=4` 若内层已被占用会弹盲埋孔模态框并被 `upgrade_blocked` 拦回两层，别硬升。
 6. **大动作前自己留底**：`pcb_baseline(action="save")`（并发写已加锁不会丢快照）；回滚到某条历史会丢掉它之后的分支（设计如此）。不确定的尝试可先导出 lines/vias/comps 几何到文件，失败整板恢复。
 7. **硬规则**：`pcb_audit` 的 `routing_complete` / `pad_short` / `component_overlap` 是硬项；丝印类先修再布线。别手删 Teardrop/Region 图元。
+8. **铺铜别删重来**：板上已有铺铜（`pcb_pour action=list` 能看到）就保留，动过走线/过孔后只 `pcb_pour action=rebuild`（或 `connect_check`）；不要 `action=delete` 清掉再 create——Cortexia 实测把 4 块铺铜删掉后 create 连续失败，板子直接断连。GND/3V3 这类平面网靠铺铜连通，**不要**把它们当信号网塞进 `pcb_route nets=[...]` 硬布。真需要新建用 `pcb_pour action=create items=[{layer:"inner_1"|"top",net:"GND",fit:"board",preserveSilos:false}]`（fit=board 的 Y 方向已修；不传 preserveSilos:false 会留孤岛，DRC 报一堆 free copper region）。
+9. **别盲手画长线**：`pcb_add_tracks` 穿过已有布线会一次造出上百条 0mil 间距 DRC（实测 190 条）。难网优先 `pcb_route(nets=[该网], ripup_nets=[该网])` 或局部 ripup 后重试；手画只给短引导几何（焊盘出口 stub 那几段）。
+10. **工具结果落盘路径**：大输出落在 `workspace/.spill/<session>/`，`read_file`/`list_dir`/`grep_search` 用 `workspace/.spill/...` 开头；直接传 `.spill/...` 会被 PATH_ESCAPE 拒掉。
 
 ## 接口事实（v4.1.128 半离线实测）
 
@@ -244,4 +247,4 @@ await eda.sch_SourceDocument.waitForPersistReady({ projectId: ctx.projectId, tim
 
 - lceda-pro CLI 不支持 SPICE 仿真、电磁/热仿真、3D 光追导出；需要这些要明说。AI 生成的原理图必须用网表/DRC 验证，不能只看 `ok:true`；`sch_Drc.check(false,false,true)` 取详细条目，写脚本前用 `eda_doc_api` 确认签名。jlc 脚本的 44 条 PCB 审计规则不纳入验收，只做计算与 ERC。
 
-最后校验: 2026-12-27
+最后校验: 2026-12-28
