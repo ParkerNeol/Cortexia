@@ -878,13 +878,24 @@ const polyBBox = (pts) => {
 };
 const polyArea = (pts) => { let s = 0; for (let k = 0; k < pts.length; k++) { const p = pts[k], q = pts[(k + 1) % pts.length]; s += p[0] * q[1] - q[0] * p[1]; } return Math.abs(s) / 2; };
 const fillGeom = (f) => {
+  let raw = null;
+  try {
+    if (f && f.path && f.path.complexPolygon) raw = f.path.complexPolygon;
+    else if (f && typeof f.getState_Polygon === 'function') raw = f.getState_Polygon();
+    else if (f && f.complexPolygon) raw = f.complexPolygon;
+    else if (Array.isArray(f)) raw = f;
+  } catch (e) {}
   let pts = [];
   try {
-    if (f && f.path && f.path.complexPolygon) pts = parseCP(f.path.complexPolygon);
-    else if (f && typeof f.getState_Polygon === 'function') pts = parseCP(f.getState_Polygon());
-    else if (f && f.complexPolygon) pts = parseCP(f.complexPolygon);
-    else if (Array.isArray(f)) pts = parseCP(f);
+    if (Array.isArray(raw) && raw.length && Array.isArray(raw[0])) {
+      // 填充的 complexPolygon 是「多边形数组」：[外轮廓, 洞1, 洞2, ...]，每个多边形是 token 数组
+      for (const poly of raw) pts = pts.concat(parseCP(poly));
+    } else if (raw) {
+      pts = parseCP(raw);
+    }
   } catch (e) {}
+  // 填充几何坐标单位是 0.1mm，×10 换算到 mil 才能和板框/焊盘坐标比较
+  pts = pts.map(p => [p[0] * 10, p[1] * 10]);
   return { bbox: polyBBox(pts), area: pts.length ? +polyArea(pts).toFixed(1) : 0 };
 };
 const pourFills = async (p) => {
@@ -957,8 +968,17 @@ const rebuildLayers = async (layer) => {
   } else {
     result = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
   }
+  let n = Array.isArray(result) ? result.length : result;
+  // 按层重建可能返回空数组（该版本接口对单层不生效），退回全量重建，避免误判成“没实铜”
+  if (!n) {
+    try {
+      const r2 = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
+      const n2 = Array.isArray(r2) ? r2.length : r2;
+      if (n2) { n = n2; result = r2; }
+    } catch (e) {}
+  }
   await savePcb();
-  return Array.isArray(result) ? result.length : result;
+  return n;
 };
 const allPourRows = async () => {
   const box = await boardBoxJS();
@@ -1066,7 +1086,8 @@ for (const it of items) {
     if (fit === 'board') {
       if (!boardFit) throw new Error('没有板框，无法 fit=board');
       const inset = nz(it.inset, 0);
-      poly = eda.pcb_MathPolygon.createPolygon(['R', boardFit.minX + inset, boardFit.minY + inset,
+      // 'R' 的 (x, y) 是矩形左上角、板坐标 Y 向上为正，矩形范围是 y-height..y（y 写 minY 会整个落到板框外）
+      poly = eda.pcb_MathPolygon.createPolygon(['R', boardFit.minX + inset, boardFit.maxY - inset,
         (boardFit.maxX - boardFit.minX) - 2 * inset, (boardFit.maxY - boardFit.minY) - 2 * inset, 0, 0]);
     } else { poly = polyFrom(it); }
     if (!poly) throw new Error('需要 rect / polygon / outline / points，或 fit=board');

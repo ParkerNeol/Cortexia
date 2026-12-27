@@ -245,7 +245,8 @@ function polyBounds(src) {
     if (typeof a[0] === 'string') {
       if (a[0] === 'R' && typeof a[1] === 'number') {
         const x = a[1], y = a[2], w = a[3], h = a[4];
-        xs.push(x, x + w); ys.push(y, y + h); return;
+        // 'R' 的 (x, y) 是左上角、Y 向上为正，矩形范围是 y-h..y（不是 y..y+h）
+        xs.push(x, x + w); ys.push(y - h, y); return;
       }
       if (a[0] === 'CIRCLE' && typeof a[1] === 'number') {
         const cx = a[1], cy = a[2], r = a[3];
@@ -2063,7 +2064,8 @@ function _polyBounds(src) {
     if (typeof a[0] === 'string') {
       if (a[0] === 'R' && typeof a[1] === 'number') {
         const x = a[1], y = a[2], w = a[3], h = a[4];
-        xs.push(x, x + w); ys.push(y, y + h); return;
+        // 'R' 的 (x, y) 是左上角、Y 向上为正，矩形范围是 y-h..y（不是 y..y+h）
+        xs.push(x, x + w); ys.push(y - h, y); return;
       }
       if (a[0] === 'CIRCLE' && typeof a[1] === 'number') {
         const cx = a[1], cy = a[2], r = a[3];
