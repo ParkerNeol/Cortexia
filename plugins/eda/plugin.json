@@ -3996,6 +3996,35 @@
       "cost_hint": "normal"
     },
     {
+      "name": "pcb_autoroute",
+      "description": "调用嘉立创 EDA 内置自动布线器（startAutoRouting 任务模型，仅在任务 completed 时写回几何；失败/超时不改板）。existing=keep 保留既有走线只补布更稳；remove 先拆 RoutingNets 旧线再重布（REMOVE 全板重布常和既有泪滴冲突产生 TearDrop-to-Track 间距告警，慎用）。nets 为空=全部信号网络；optimization 取 ULTRA_FAST/COMPLETION/FASTER。这是内置引擎，和自研 pcb_route 是两条路线。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string", "description": "EDA 会话 ID；不填自动选择可见/有工程路径的会话"},
+          "nets": {"type": "array", "items": {"type": "string"}, "description": "要布的网络名；空/省略=全部信号网"},
+          "existing": {"type": "string", "description": "keep（默认，保留既有走线）/ remove（先拆后布）"},
+          "optimization": {"type": "string", "description": "ULTRA_FAST（默认）/ COMPLETION / FASTER"},
+          "rounds": {"type": "integer", "description": "优化轮数，默认 1"},
+          "pf_passes": {"type": "integer", "description": "寻路迭代次数，默认 4；越大越久"},
+          "layers": {"type": "array", "items": {"type": "integer"}, "description": "参与布线的层，默认 [1,2]"},
+          "timeout_s": {"type": "number", "description": "轮询任务的最长等待秒数，默认 1500"},
+          "timeout_ms": {"type": "integer", "description": "超时毫秒，默认 300000"}
+        },
+        "required": []
+      },
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": true,
+      "resource": "pcb",
+      "verify": {"kind": "tools", "tools": ["pcb_check_drc"]},
+      "cost_hint": "minutes"
+    },
+    {
       "name": "pcb_update_pads",
       "description": "通用焊盘修改（pcb_PrimitivePad.modify）：items=[{primitiveId|id, 或 designator+padNumber, padNumber?, x?, y?, rotation?, pad?, hole?, net?, layer?, solderMaskAndPasteMaskExpansion?, heatWelding?}]。",
       "input_schema": {

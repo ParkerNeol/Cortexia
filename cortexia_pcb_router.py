@@ -2755,267 +2755,60 @@ return out;
 """
 
 
-def _hole_diameter(hole) -> float:
-    """getState_Hole() 可能是数字，也可能是 ['ROUND', dia] 之类的数组。"""
-    if isinstance(hole, (int, float)):
-        return float(hole)
-    if isinstance(hole, (list, tuple)):
-        nums = [float(v) for v in hole if isinstance(v, (int, float))]
-        if nums:
-            return max(nums)
-    return 0.0
+_AUTOROUTE_START_JS = r"""
+const A = %s;
+const job = await eda.pcb_Document.startAutoRouting({
+  RoutingNets: A.nets,
+  existingPrimitiveMode: A.remove ? EPCB_AutoRoutingExistingPrimitiveMode.REMOVE : EPCB_AutoRoutingExistingPrimitiveMode.KEEP,
+  optimization: (A.opt === 'COMPLETION') ? EPCB_AutoRoutingOptimization.COMPLETION : ((A.opt === 'FASTER') ? EPCB_AutoRoutingOptimization.FASTER : EPCB_AutoRoutingOptimization.ULTRA_FAST),
+  cornerStyle: EPCB_AutoRoutingCornerStyle.DEGREE_45,
+  layers: A.layers,
+  engineConfig: { rounds: A.rounds, pfPasses: A.pf, keepExisting: !A.remove }
+});
+return job;
+"""
+_AUTOROUTE_STATUS_JS = r"return await eda.pcb_Document.getAutoJobStatus(%s);"
+_AUTOROUTE_LOG_JS = r"return await eda.pcb_Document.getAutoJobLog(%s);"
 
 
-def _via_radius(v: dict) -> float:
-    try:
-        d = float(v.get("dia") or 24.0)
-    except (TypeError, ValueError):
-        d = 24.0
-    return max(d, 1.0) / 2.0
+def autoroute(session_id: str, nets=None, existing: str = "keep", optimization: str = "ULTRA_FAST",
+              rounds: int = 1, pf_passes: int = 4, layers=(1, 2), timeout_s: float = 1500,
+              poll_s: float = 3) -> dict:
+    """封装嘉立创 EDA 内置自动布线器（startAutoRouting 任务模型，只在任务 completed 时写回几何）。
 
-
-def _via_pad_hits(v: dict, data: dict) -> list[dict]:
-    """返回过孔铜皮（圆）压到的焊盘列表（按真实圆-矩形重叠，不只看圆心）。"""
-    vr = _via_radius(v)
-    try:
-        vx, vy = float(v["x"]), float(v["y"])
-    except (KeyError, TypeError, ValueError):
-        return []
-    hits = []
-    for comp in data.get("components", []):
-        for p in comp.get("pads", []):
-            try:
-                if _point_rect_dist((vx, vy), _pad_rect(p)) <= vr + 0.01:
-                    hits.append({"designator": comp.get("designator"),
-                                 "number": p.get("number"), "net": p.get("net")})
-            except Exception:
-                continue
-    return hits
-
-
-def resize_pads(session_id: str, items: list[dict] | None = None, designator: str | None = None,
-                numbers: list | None = None, width: float | None = None,
-                height: float | None = None, scale: float | None = None,
-                delta_width: float | None = None, delta_height: float | None = None,
-                apply: bool = True, min_ring: float = 6.0, min_size: float = 6.0) -> dict:
-    """调整焊盘铜皮尺寸（保留形状/孔径/旋转），用于绕开过孔或缩小连接器焊盘。
-
-    可按焊盘 id，或按位号+焊盘号选焊盘（numbers 省略=该器件所有焊盘）。支持 width/height
-    直接指定，或 scale 等比缩放，或 delta_width/delta_height 增减；ELLIPSE 只给 width
-    时按直径同时改高。通孔焊盘会检查环宽：新尺寸不得小于 孔径 + 2*min_ring，SMD 不得
-    小于 min_size，不满足的焊盘列入 skipped 不改。apply=False 只返回计划不做修改。
+    existing='keep' 保留既有走线只补布；'remove' 先拆 RoutingNets 旧走线再重布（仅任务成功才提交，
+    失败/超时不改动板子）。optimization 取 ULTRA_FAST / COMPLETION / FASTER。注意：内置布线器会在
+    焊盘上生成泪滴（teardrop），REMOVE 全板重布常和既有泪滴产生 TearDrop-to-Track 间距告警，
+    KEEP 增量补布更稳。返回 job 状态、进度与日志。
     """
-    data = snapshot(session_id)
-    comps = {str(c.get("designator") or ""): c for c in data.get("components", [])}
-    if items is None:
-        if not designator and not numbers:
-            raise ValueError("items 为空时必须提供 designator（和可选 numbers）")
-        items = [{"designator": designator, "numbers": numbers, "width": width,
-                  "height": height, "scale": scale, "delta_width": delta_width,
-                  "delta_height": delta_height}]
-    if not items:
-        raise ValueError("items 为空")
-    planned, skipped = [], []
-    targets = []
-    for it in items:
-        if not isinstance(it, dict):
-            skipped.append({"item": it, "error": "条目格式错误"})
-            continue
-        if it.get("id"):
-            candidates = []
-            for c in data.get("components", []):
-                for p in c.get("pads", []):
-                    if p.get("id") == it.get("id"):
-                        candidates.append((c, p))
-            if not candidates:
-                skipped.append({"id": it.get("id"), "error": "找不到焊盘 id"})
-            for c, p in candidates:
-                targets.append((c, p, it))
-            continue
-        des = str(it.get("designator") or "")
-        comp = comps.get(des)
-        if not comp:
-            skipped.append({"designator": des, "error": "找不到器件"})
-            continue
-        nums = it.get("numbers")
-        if nums is None:
-            nums = []
-        if isinstance(nums, (str, int)):
-            nums = [nums]
-        wanted = {str(n) for n in nums}
-        pcs = [p for p in comp.get("pads", []) if not wanted or str(p.get("number")) in wanted]
-        if not pcs:
-            skipped.append({"designator": des, "numbers": list(wanted), "error": "找不到对应焊盘"})
-        for p in pcs:
-            targets.append((comp, p, it))
-
-    for comp, p, it in targets:
-        shape = p.get("pad")
-        ident = {"id": p.get("id"), "designator": comp.get("designator"), "number": p.get("number")}
-        if not isinstance(shape, (list, tuple)) or len(shape) < 3:
-            skipped.append({**ident, "error": "焊盘形状为空或格式不支持"})
-            continue
-        kind = str(shape[0]).upper()
-        try:
-            ow, oh = float(shape[1]), float(shape[2])
-        except (TypeError, ValueError):
-            skipped.append({**ident, "error": "读取焊盘尺寸失败"})
-            continue
-        w_spec = it.get("width")
-        h_spec = it.get("height")
-        sc = it.get("scale")
-        dw = it.get("delta_width") or 0.0
-        dh = it.get("delta_height") or 0.0
-        try:
-            nw = float(w_spec) if w_spec is not None else ow
-            nh = float(h_spec) if h_spec is not None else oh
-            if kind == "ELLIPSE":
-                if w_spec is not None and h_spec is None:
-                    nh = float(w_spec)
-                elif h_spec is not None and w_spec is None:
-                    nw = float(h_spec)
-            if sc is not None:
-                nw *= float(sc)
-                nh *= float(sc)
-            nw += float(dw)
-            nh += float(dh)
-        except (TypeError, ValueError):
-            skipped.append({**ident, "error": "尺寸参数不是数字"})
-            continue
-        if nw <= 0 or nh <= 0:
-            skipped.append({**ident, "error": f"目标尺寸无效 {nw}x{nh}"})
-            continue
-        hole = _hole_diameter(p.get("hole"))
-        min_need = max(float(min_size), hole + 2.0 * float(min_ring) if hole > 0 else 0.0)
-        if hole > 0 and (nw < min_need - 1e-6 or nh < min_need - 1e-6):
-            skipped.append({**ident, "old": [ow, oh], "pad": shape,
-                            "error": f"目标尺寸 {nw:.1f}x{nh:.1f} 小于通孔最小尺寸 {min_need:.1f}（孔径 {hole:.1f} + 2*环宽 {min_ring:.1f}）"})
-            continue
-        if nw < float(min_size) - 1e-6 or nh < float(min_size) - 1e-6:
-            skipped.append({**ident, "old": [ow, oh], "pad": shape,
-                            "error": f"目标尺寸 {nw:.1f}x{nh:.1f} 小于最小尺寸 {min_size:.1f}"})
-            continue
-        nw, nh = round(nw, 2), round(nh, 2)
-        rec = {**ident, "old_width": ow, "old_height": oh,
-               "width": nw, "height": nh, "pad_kind": kind, "hole": hole}
-        planned.append(rec)
-        if nw != round(ow, 2) or nh != round(oh, 2):
-            rec["_payload"] = {"id": p.get("id"), "designator": comp.get("designator"),
-                               "number": p.get("number"), "w": nw, "h": nh}
-    payload = []
-    for r in planned:
-        pld = r.pop("_payload", None)
-        if pld:
-            payload.append(pld)
-    result = {"planned": planned, "skipped": skipped, "changed": len(payload),
-              "applied": [], "failed": [], "apply": bool(apply)}
-    if payload and apply:
-        res = _invoke(session_id, _RESIZE_PADS_JS % json.dumps(payload, ensure_ascii=False), 180000) or []
-        result["applied"] = [r for r in res if isinstance(r, dict) and r.get("ok")]
-        result["failed"] = [r for r in res if isinstance(r, dict) and not r.get("ok")]
-    return result
-
-
-def remove_texts(session_id: str, ids: list | None = None, texts: list | None = None,
-                 layer: int | None = None, connector_power_labels: bool = False,
-                 apply: bool = True) -> dict:
-    """删除 PCB 丝印文字（只删 PrimitiveString，不动位号/属性字）。
-
-    可按 ids，或按文字内容 texts（可只匹配指定层 layer=3/4）；connector_power_labels=True
-    会找连接器电源/地焊盘旁误标出来的网络名字丝印（旧版 pcb_label_pins 留下的）一并删掉。
-    """
-    if not ids and not texts and not connector_power_labels:
-        raise ValueError("至少提供 ids / texts / connector_power_labels 之一")
-    data = snapshot(session_id)
-    silk = [s for s in (data.get("silk") or []) if s.get("kind") == "text"]
-    want_ids = {str(i) for i in (ids or [])}
-    want_texts = {str(t).strip().lower() for t in (texts or []) if str(t).strip()}
+    nets = [str(n) for n in (nets or [])]
+    spec = {"nets": nets, "remove": str(existing).lower() == "remove",
+            "opt": str(optimization or "ULTRA_FAST").upper(), "rounds": int(rounds),
+            "pf": int(pf_passes), "layers": list(layers)}
+    st = _invoke(session_id, _AUTOROUTE_START_JS % json.dumps(spec, ensure_ascii=False), 120000) or {}
+    job = st.get("jobId") or (st.get("job") or {}).get("jobId")
+    out = {"job_id": job, "state": None, "completed": False, "progress": None,
+           "logs": [], "start": st, "requested_nets": nets, "existing": spec["remove"] and "remove" or "keep"}
+    if not job:
+        out["error"] = "未拿到 jobId"
+        return out
+    t0 = time.time()
+    while time.time() - t0 < float(timeout_s):
+        _abort_check()
+        s = _invoke(session_id, _AUTOROUTE_STATUS_JS % json.dumps(job), 30000) or {}
+        state = str(s.get("state") or "").lower()
+        out["state"] = state
+        out["progress"] = s.get("progress")
+        if state and state not in ("running", "pending", "queued", "in_progress", "busy"):
+            break
+        time.sleep(poll_s)
     try:
-        lyr = int(layer) if layer is not None else None
-    except (TypeError, ValueError):
-        lyr = None
-    matched = []
-    seen = set()
-
-    def take(s, reason):
-        sid = s.get("id")
-        if not sid or sid in seen:
-            return
-        seen.add(sid)
-        matched.append({"id": sid, "text": s.get("text") or "", "layer": s.get("layer"),
-                        "bbox": _bbox_out(s.get("bbox")), "reason": reason})
-
-    for s in silk:
-        if lyr is not None and int(s.get("layer") or SILK_TOP) != lyr:
-            continue
-        if str(s.get("id")) in want_ids:
-            take(s, "id")
-        elif want_texts and str(s.get("text") or "").strip().lower() in want_texts:
-            take(s, "text")
-    if connector_power_labels:
-        for c in data.get("components", []):
-            des = str(c.get("designator") or "")
-            if _designator_prefix(des) not in PIN_LABEL_PREFIXES:
-                continue
-            for p in c.get("pads", []):
-                net = p.get("net")
-                if not net or not _is_power_or_ground_net(net):
-                    continue
-                try:
-                    pl = int(p.get("layer") or 1)
-                except (TypeError, ValueError):
-                    pl = 1
-                want_layer = SILK_BOTTOM if pl == 2 else SILK_TOP
-                pra = _pad_rect_util(p)
-                for s in silk:
-                    if int(s.get("layer") or SILK_TOP) != want_layer:
-                        continue
-                    if str(s.get("text") or "").strip().lower() != str(net).strip().lower():
-                        continue
-                    bb = s.get("bbox")
-                    if not bb:
-                        continue
-                    if _rect_gap(bb, pra) <= PIN_LABEL_MAX_DIST + 0.01:
-                        take(s, "connector_power_label")
-    result = {"matched": matched, "removed": [], "failed": [], "apply": bool(apply)}
-    if matched and apply:
-        res = _invoke(session_id, _DELETE_STRINGS_JS % json.dumps([m["id"] for m in matched], ensure_ascii=False), 120000) or {}
-        result["removed"] = res.get("removed", [])
-        result["failed"] = res.get("failed", [])
-    return result
-
-
-def remove_vias(session_id: str, ids: list | None = None, on_pad: bool = False,
-                apply: bool = True) -> dict:
-    """删除过孔：按 ids，或 on_pad=True 删除所有铜皮压到焊盘的过孔（用于清旧布线）。
-
-    只删过孔本身，残留的线段需要后续重新布线/清理；apply=False 只预览。
-    """
-    if not ids and not on_pad:
-        raise ValueError("至少提供 ids 或 on_pad=True")
-    data = snapshot(session_id)
-    want_ids = {str(i) for i in (ids or [])}
-    matched = []
-    for v in data.get("vias", []):
-        reason = None
-        if str(v.get("id")) in want_ids:
-            reason = "id"
-        elif on_pad:
-            hits = _via_pad_hits(v, data)
-            if hits:
-                reason = "on_pad"
-        if reason:
-            rec = {"id": v.get("id"), "net": v.get("net"), "x": _r1(v.get("x")),
-                   "y": _r1(v.get("y")), "dia": _r1(v.get("dia")), "reason": reason}
-            if reason == "on_pad":
-                rec["pads"] = _via_pad_hits(v, data)[:6]
-            matched.append(rec)
-    result = {"matched": matched, "removed": [], "failed": [], "apply": bool(apply)}
-    if matched and apply:
-        res = _invoke(session_id, _DELETE_VIAS_JS % json.dumps([m["id"] for m in matched], ensure_ascii=False), 120000) or {}
-        result["removed"] = res.get("removed", [])
-        result["failed"] = res.get("failed", [])
-    return result
+        lg = _invoke(session_id, _AUTOROUTE_LOG_JS % json.dumps(job), 60000) or {}
+        out["logs"] = [e.get("message") for e in (lg.get("logs") or [])]
+    except Exception as exc:  # noqa: BLE001 - 日志取不到不影响结果
+        out["log_error"] = str(exc)
+    out["completed"] = out.get("state") == "completed"
+    return out
 
 
 def label_connector_pins(session_id: str, data: dict | None = None, apply: bool = True) -> dict:

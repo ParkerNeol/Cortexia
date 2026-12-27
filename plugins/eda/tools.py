@@ -1744,6 +1744,23 @@ def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
             except ValueError as exc:
                 return _fail(str(exc))
 
+        if tool_name == "pcb_autoroute":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                return _fail("缺少 session_id")
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            layers = args.get("layers") or [1, 2]
+            res = pcb.autoroute(
+                sid, nets=args.get("nets"), existing=args.get("existing") or "keep",
+                optimization=args.get("optimization") or "ULTRA_FAST",
+                rounds=int(args.get("rounds") or 1), pf_passes=int(args.get("pf_passes") or 4),
+                layers=layers, timeout_s=float(args.get("timeout_s") or 1500))
+            return _ok(**res)
+
         if tool_name == "pcb_visualize":
             sid = str(args.get("session_id") or "").strip()
             if not sid:

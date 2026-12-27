@@ -30,6 +30,7 @@ enables:
   - sch_rect_list
   - sch_rect_remove
   - pcb_route
+  - pcb_autoroute
   - pcb_clear_routing
   - pcb_baseline
   - pcb_diff
@@ -158,7 +159,7 @@ enables:
 
 1. 构思大体布局：`sch_read` 看器件网络和功能分区 → `pcb_set_outline` 定板框（用 Polyline，线对象画不了板框层和丝印层；需求阶段没确认过就顺带问用户是否需要挖槽/安装孔以便固定，需要则 `pcb_add_cutout` 开槽、`pcb_add_holes` 打安装孔）→ `pcb_review(stage=before)` 看板框/器件度量。
 2. 布局（AI 决策，执行器只落位）：先用 `pcb_layout` 读每颗器件的位号、坐标、外框和每个焊盘的坐标与网络（这是 AI 做布局的依据），结合 `sch_read` 的原理图功能分区，由 AI 逐颗判断目标位置与朝向——去耦/滤波电容贴对应电源脚并就近接地、晶振及负载电容紧靠 MCU 振荡脚、复位/BOOT 电路聚在 MCU 旁、连接器贴板边且插口朝外、主控按信号流摆——并在回复里说清摆放依据。然后用 `pcb_move` 分批把器件落到 AI 定的坐标（`pcb_move` 会带着位号字平移并整理）。`pcb_review(stage=during)` 回读重叠/短路/出框/位号，没达标就由 AI 继续调坐标，循环到无器件重叠、无焊盘短路、丝印不压盘。**布局主决策是 AI 的**：`pcb_ca_place` 只是可选的确定性冷启动建议（想要初始排布时 `apply=false` 拿候选，最终由 AI 判断），`pcb_place` 只是通用兜底消解残余重叠（用 `fixed` 指定 AI 要锁的器件），都不作为默认设计大脑。
-3. 布线（AI 定策略、执行器画几何）：重布前 `pcb_clear_routing` 清旧走线。布线前由 AI 定策略并写清理由，再交给 `pcb_route` 执行——`layers` 两层/四层与是否做电源平面、`power_net` 指定内层电源平面网、`net_widths` 按网络电流/性质给每网线宽（电源/大电流加宽，信号默认细，不靠内置固定线宽）、`net_order` 安排布线顺序（时钟/USB 差分/晶振/复位等敏感难布网优先）、`clearance`/`sensitive_clearance`/`allow_vias` 定间距与是否允许换层（纯单层就 `allow_vias=false`）。执行器（自研栅格 A*，默认只走两层、地网表层铺铜+缝合过孔、45 度切角校验不切焊盘、无网焊盘也作障碍、过孔宽线按铜半径留异网间距）照策略落线并回 DRC。**布不通时别指望工具自动挪器件**（`auto_adjust_layout` 默认关）：AI 改策略再跑——换 `net_order`、加减 `net_widths`、改层数或间距，或对最难的几根网用 `pcb_add_tracks`/`pcb_add_vias` 直接给出引导几何（"AI 定引导点、执行器画"），再增量 `pcb_route(nets=...)` 补其余。**不要用编辑器自带自动布线**。走线连贯少拐弯，只落铜层（top/bottom/inner1..）。
+3. 布线（AI 定策略、执行器画几何）：重布前 `pcb_clear_routing` 清旧走线。布线前由 AI 定策略并写清理由，再交给 `pcb_route` 执行——`layers` 两层/四层与是否做电源平面、`power_net` 指定内层电源平面网、`net_widths` 按网络电流/性质给每网线宽（电源/大电流加宽，信号默认细，不靠内置固定线宽）、`net_order` 安排布线顺序（时钟/USB 差分/晶振/复位等敏感难布网优先）、`clearance`/`sensitive_clearance`/`allow_vias` 定间距与是否允许换层（纯单层就 `allow_vias=false`）。执行器（自研栅格 A*，默认只走两层、地网表层铺铜+缝合过孔、45 度切角校验不切焊盘、无网焊盘也作障碍、过孔宽线按铜半径留异网间距）照策略落线并回 DRC。**布不通时别指望工具自动挪器件**（`auto_adjust_layout` 默认关）：AI 改策略再跑——换 `net_order`、加减 `net_widths`、改层数或间距，或对最难的几根网用 `pcb_add_tracks`/`pcb_add_vias` 直接给出引导几何（"AI 定引导点、执行器画"），再增量 `pcb_route(nets=...)` 补其余。**自研布线器优先**；确需内置自动布线时只允许 `pcb_autoroute(existing="keep")` 增量补布（见「布线卡住与 DRC 死结处置」一节），禁止用 remove 模式清空重布。走线连贯少拐弯，只落铜层（top/bottom/inner1..）。
 4. 铺铜：底层整面 GND 铺铜（顶层可同铺），外沿严格贴板框线，电感/磁珠下方留禁布区。层数由 AI 定：`pcb_route(layers=2/4)` 显式控制，不传时只走两层、不再自动升四层；确需四层须显式 layers=4 且先征得用户同意，四层可指定 `power_net` 做内层电源平面、GND 做内层地平面。要手工组合时用 `pcb_add_tracks`/`pcb_add_vias`/`pcb_pour`/`pcb_set_copper_layers`。
 5. 补打过孔：补接地过孔和 SMD 电源/地焊盘短引线过孔，把顶层地连到底层铜；孔避焊盘（含同网焊盘外扩区）、避丝印，落在同网铜区内；旧板过孔压焊盘用 `pcb_remove_vias(on_pad=true)` 清理后重布；实在要让位可 `pcb_resize_pads` 适当缩小连接器焊盘（通孔自动守住环宽）。
 6. 顶层丝印：排位号、功能标注、极性标记（位置在布局阶段预留）；`pcb_normalize_text` 统一 0°/90°；丝印压焊盘/位号出框/位号离器件太远用 `pcb_place_designators` 自动摆（空间不够时自动缩小字号）或 `pcb_move_text` 手挪（`pcb_add_texts` 新建丝印文字）；连接器缺网络名丝印用 `pcb_label_pins` 给所有网络焊盘（含电源/地脚）补；看不清问题在板上哪个位置时 `pcb_visualize` 出带标注的板图（图会自动附到下一轮）。
@@ -168,6 +169,23 @@ enables:
 
 - 先 `pcb_baseline(action="save")` 存接手基线（其它 PCB 写操作前也会自动留底）→ `pcb_layout`/`pcb_audit`/`pcb_review` 看现状 → 只改涉及部分：挪件 `pcb_move`、丝印 `pcb_move_text`；重布只走受影响网络：`pcb_diff` 拿 `affected_nets`，再 `pcb_route(nets=affected, ripup_nets=affected)`（其它网络既有走线/过孔当障碍避让、同网既有铜皮可接续，不自动升层、不动铺铜/缝合过孔/文字/位号，只补新布局涉及的电源地短线）；只拆指定网络旧走线用 `pcb_clear_routing(nets=[...])`，不要为局部改动 `clear_existing=true` 整板重布；`pcb_add_components`/`pcb_sync_schematic`/`pcb_add_tracks`/`pcb_add_vias` 等扩展类写操作不会自动留底，改前先 `pcb_baseline`。
 - 改动前后审计：`pcb_diff` 对比基线/上一步（`against="last"` 或快照 id），看器件移动、各网络走线/过孔增删、铺铜/丝印变化与 `affected_nets`；不满意用 `pcb_rollback(to="last"|"baseline"|快照id)` 回滚（先 `dry_run=true` 预览）：自动恢复器件位置旋转、全部走线与过孔、丝印文字/属性字位置旋转；铺铜/禁布区/挖槽/安装孔/铜层/增删器件不自动还原，按 `remaining_changes`/`warnings` 人工收尾。
+
+## 布线卡住与 DRC 死结处置（实测打法）
+
+布线/DRC 卡住时按下面的顺序自己判断，不要反复同参重跑：
+
+1. **DRC 批量跑**：改完一批再跑一次 `pcb_check_drc`，别每改一步就跑。
+2. **先看失败分型**：`pcb_route` 返回 `failure_summary.by_kind` / `failures[].diagnosis.kind` / `next_actions`，按型处理：
+   - `budget`：单网搜爆预算 → 缩范围只布该网或提高 `net_budget` 重试一次；加了仍不通说明被堵，按下面两型处理，别再堆预算。
+   - `local_blocked`（unroutable 且扩展 <300）：焊盘出口被相邻铜/走线封死 → 挪器件 / 换扇出 / 焊盘处换层 / 缩线宽；加预算无效。
+   - `congestion`（扩展 ≥10 万）：整板拥堵 → 挪器件（`pcb_ca_place` 候选或 `pcb_move` 手工）、换 `net_order`、放宽间距、给难网引导几何（`pcb_add_tracks`/`pcb_add_vias`）。
+   - `unroutable`：中等搜索无路 → 改布局。
+   同一网同参数重跑结果不会变；连续 2~3 次同结果就换布局/换扇出。**0 欧电阻飞线是下下策**，能挪器件或换扇出就别用。
+3. **剩十几个 disconnected 时**先分是不是「内层孤岛」：`Track (3V3): eN is disconnected` + 同网 `SMD Pad disconnected` 往往是自动布线留下的漂浮短 stub，或电源平面铺铜没铺到焊盘。修法：找最近已连通的同网铜（via/track/pour 填充）拉一段同层短走线桥接；或在焊盘旁开阔处打 via 接平面。**via-in-pad 会压到异网内层走线**（报 Track-to-Via / Hole-to-Track 0mil），先腾挪那条异网线再打；过孔外径 ≥19.7mil、孔径 ≥11.8mil。
+4. **内置自动布线 `pcb_autoroute` 只准增量补布**：`existing="keep"` 能把几根难网补通（实测把 DRC 25→12）。`existing="remove"`（清空重布）不可用——引擎必留 TearDrop-to-Track 间距错，泪滴图元删不掉，结果一片清不掉的错。用前确认没有残留后台 job（未结束的 job 完成后会异步改板，冲掉当前好状态）；用后等它结束或取消。
+5. **何时认定是布局密度问题**：整板连通失败成片、关键芯片在密脚区、内层被走线占位、布线器报「no solution」→ 不是再跑一次能解决的，回到布局：挪去耦电容、换扇出、重排器件。层数（2→4）变更必须先征得用户同意；`layers=4` 若内层已被占用会弹盲埋孔模态框并被 `upgrade_blocked` 拦回两层，别硬升。
+6. **大动作前自己留底**：`pcb_baseline(action="save")`（并发写已加锁不会丢快照）；回滚到某条历史会丢掉它之后的分支（设计如此）。不确定的尝试可先导出 lines/vias/comps 几何到文件，失败整板恢复。
+7. **硬规则**：`pcb_audit` 的 `routing_complete` / `pad_short` / `component_overlap` 是硬项；丝印类先修再布线。别手删 Teardrop/Region 图元。
 
 ## 接口事实（v4.1.128 半离线实测）
 
@@ -190,7 +208,7 @@ enables:
 - `createBoard(schUuid, pcbUuid)` 返回的名字可能与工程树不一致；用 `schematic.uuid === schUuid` 去 `info.data` 找 board。写 Source 后 `waitForPersistReady({projectId, timeoutMs:60000})` 再 `save()`；DRC/网表前 `waitForAllDocsConsistent()`。删掉板子里的 PCB 重新画（或板子没有 PCB 要补一块）用 `pcb_recreate`，不要手试参数：EDA 没有「给已有 Board 直接挂新 PCB」的 API（`createPcb({boardName})` 无效）；实测序列是删旧 PCB → `createPcb()` 建游离 PCB → `createBoard(原理图实体 UUID, PCB UUID)`（返回名带后缀）→ `modifyBoardName` 改回原板名，每步后 `waitForReady()` 回读；重建后是空板，接着 `pcb_sync_schematic` 导入器件再布局布线。
 - PCB 坐标单位是 **mil**。板框必须用 `pcb_MathPolygon.createPolygon` + `pcb_PrimitivePolyline.create('', 11, polygon, 10, false)`（层 11 = BOARD_OUTLINE）；`pcb_PrimitiveLine` 不支持板框层。
 - PCB 规范：只查「PCB 绘制流程」的硬项，`pcb_audit` 逐条返回 ok/测量值，失败项直接说原因：`silkscreen_outside_board` / `silkscreen_on_pad` / `silkscreen_overlap`（丝印）、`text_orientation_uniform`（文字方向 0°/90°）、`via_on_pad`（过孔压焊盘，按铜皮半径判定）、`via_on_silkscreen`（过孔压丝印）、`inductor_keepout`（电感/磁珠下方走线/过孔/缺禁布区）、`pour_board_outline`（铺铜没贴板框线）、`via_in_pour`（同网过孔落在铺铜外）、`designator_near_component`（位号离所属器件超 60mil）、`connector_pin_labels`（连接器所有网络焊盘含电源/地缺网络名丝印）、`routing_complete`（还没布通的网，含电源/地和底层/内层铜皮）、`pad_short`（异网焊盘重叠，真短路）、`component_overlap`（器件外框重叠）。后两条和丝印类是摆放问题，直接 `pcb_place` 自动消解或 `pcb_move` 调；要手工微调才用 `pcb_layout` 拿坐标配 `pcb_move`。`pcb_ca_place` 用网络连线代价 + 整板填充/居中势能做基础目标，可传 `groups`（从原理图功能分区整理）与 `relations`（分区间 near/left_of/right_of/above/below 软关系），只提供偏好，不设固定距离；连接器始终受「贴板边+插口朝外」硬约束，不套核心居中/去耦锚点模板。默认 `apply=false` 只看方案和 score（含 `board_balance`），认可后再 `apply=true`；只有用户明确要求锁定器件才传 `fixed`（锁定件不参与可行性判定，自身越界/重叠只在 `fixed_violations` 提示；apply 被拦时看 `apply_blocked.violations` 里的位号+原因）。不要用走线去迁就，也别自己读 pad 属性（`c.pads` 是空属性，坐标全是 0）。手写 JS 时签名是 `await eda.pcb_PrimitiveComponent.modify(primitiveId, {x, y, rotation})`，改完必须 `get(primitiveId)` 回读才看得到新值；`doc api` 查文档用大写类名 `PCB_PrimitiveComponent`，运行时的类名是小写。PCB 新建丝印文字用 `pcb_add_texts`（底层 `pcb_PrimitiveString.create(layer, x, y, text, 'default', fontSize, lineWidth, alignMode, rotation, false, 0, false, false)`，层 3 顶层丝印/4 底层丝印，可给 cx/cy 按 bbox 居中）、挖槽用 `pcb_add_cutout`（板框层 11 闭合 Polyline）、安装孔用 `pcb_add_holes`（多层 12 非网络圆孔焊盘）。位号字/丝印文字手调仍用 `pcb_move_text`（底层 `pcb_PrimitiveAttribute.modify(id, {x, y, rotation})` / `pcb_PrimitiveString.modify`）：锚点 (x,y) 是文字框一角，字号 45 时 rot 0 框=[x,x+45]×[y,y+45]，rot 90 框=[x-45,x]×[y,y+45]，不知道锚点就传 cx/cy 让工具按外框中心换算；`pcb_layout` 的 `texts` 和 `pcb_audit` 失败项 `items` 里都有图元 id、锚点、rotation、bbox。
-- `pcb_route` 直接在会话里下线段和过孔，没有作业模型；铺铜严格贴板框中心线，过孔选位避让丝印与所有焊盘（含同网，按铜皮半径），结束时自动统一文字方向；整体重布先 `clear_existing=true`，否则旧走线会被当成障碍。改已有板子/局部重布用增量：`pcb_route(nets=[...], ripup_nets=[...])` 只拆/只布指定网络，已有异网走线过孔当障碍、同网已连通铜皮不重铺；`pcb_baseline`/`pcb_diff`/`pcb_rollback` 做基线/差异审计/回滚。只清走线/过孔（保留器件、板框、铺铜）用 `pcb_clear_routing`（可传 `nets` 只清指定网络），不要翻 `eda_doc_api` 手拼 `clearRouting`。默认两层：GND 焊盘打过孔接底层/表层 GND 铺铜，电源网在顶层拉 20~40mil 宽线直连；默认不再自动升四层，确需四层须显式 layers=4 且先征得用户同意（内层 GND 平面 + 主电源平面，电源/地 SMD 焊盘打短线+过孔接平面）。无网络/机械焊盘也参与障碍避让，过孔和宽线按实际铜半径留异网间距，45 度切角若会切进异网焊盘/禁布区自动退回直角折线。布不通时默认自动小幅平移牵涉失败网络的器件（连接器/电感/晶振不动，可用 `layout_fixed` 锁定、`auto_adjust_layout=false` 关闭、`layout_rounds` 控轮数）后重试；改坏会自动回退。板内挖槽/安装孔下方自动禁布。编辑器自带的自动布线效果差，不用。任务被取消时布线/插件调用会及时中止，前端显示「已中断当前操作」。空工程直接调 `pcb_ManufactureData.getBomFile` 会挂住，先导入器件再导出。官方面板工具少，以下封装好的扩展工具优先用：`pcb_resize_pads` 改焊盘铜皮（保留形状/孔径，通孔守环宽，支持 width/height/scale/delta，apply=false 预览）、`pcb_remove_texts` 删丝印文字（按 ids/texts 或 `connector_power_labels=true` 清连接器电源地误标，只删 PrimitiveString 不动位号）、`pcb_remove_vias` 删过孔（按 ids 或 `on_pad=true` 清压焊盘过孔）。
+- `pcb_route` 直接在会话里下线段和过孔，没有作业模型；铺铜严格贴板框中心线，过孔选位避让丝印与所有焊盘（含同网，按铜皮半径），结束时自动统一文字方向；整体重布先 `clear_existing=true`，否则旧走线会被当成障碍。改已有板子/局部重布用增量：`pcb_route(nets=[...], ripup_nets=[...])` 只拆/只布指定网络，已有异网走线过孔当障碍、同网已连通铜皮不重铺；`pcb_baseline`/`pcb_diff`/`pcb_rollback` 做基线/差异审计/回滚。只清走线/过孔（保留器件、板框、铺铜）用 `pcb_clear_routing`（可传 `nets` 只清指定网络），不要翻 `eda_doc_api` 手拼 `clearRouting`。默认两层：GND 焊盘打过孔接底层/表层 GND 铺铜，电源网在顶层拉 20~40mil 宽线直连；默认不再自动升四层，确需四层须显式 layers=4 且先征得用户同意（内层 GND 平面 + 主电源平面，电源/地 SMD 焊盘打短线+过孔接平面）。无网络/机械焊盘也参与障碍避让，过孔和宽线按实际铜半径留异网间距，45 度切角若会切进异网焊盘/禁布区自动退回直角折线。布不通时默认自动小幅平移牵涉失败网络的器件（连接器/电感/晶振不动，可用 `layout_fixed` 锁定、`auto_adjust_layout=false` 关闭、`layout_rounds` 控轮数）后重试；改坏会自动回退。板内挖槽/安装孔下方自动禁布。内置自动布线只允许 `pcb_autoroute(existing="keep")` 增量补布（见下节），remove 模式必留泪滴间距 DRC，不用。任务被取消时布线/插件调用会及时中止，前端显示「已中断当前操作」。空工程直接调 `pcb_ManufactureData.getBomFile` 会挂住，先导入器件再导出。官方面板工具少，以下封装好的扩展工具优先用：`pcb_resize_pads` 改焊盘铜皮（保留形状/孔径，通孔守环宽，支持 width/height/scale/delta，apply=false 预览）、`pcb_remove_texts` 删丝印文字（按 ids/texts 或 `connector_power_labels=true` 清连接器电源地误标，只删 PrimitiveString 不动位号）、`pcb_remove_vias` 删过孔（按 ids 或 `on_pad=true` 清压焊盘过孔）。
 - `pcb_check_drc` 的 `items[].message` 已填好对象类型/编号/网络（`pos_mil` 是位置），按它修：`Board Outline : eN to SMD Pad (...): Cx_y distance is 0mil` 表示器件挂出板框，`pcb_move` 挪回板内或 `pcb_set_outline` 扩板框后重布；`SMD Pad (GND): U1_1 is disconnected` / `Via (GND): eN is disconnected` 是焊盘/过孔没接到同网铜（焊盘出板框铺铜盖不到、stub 过孔不在平面铜里或平面被切开），先把器件挪回板内，再用 `pcb_route(clear_existing=true)` 整体重布并 `pcb_check_drc` 复核；别手删 Teardrop/Region 图元，删泪滴只会把一条 DRC 换成另一条。器件出板框、丝印压焊盘（`pcb_audit` 的 `silkscreen_on_pad`，如 `attr:C1×F1.2` 是 C1 位号字压到 F1 焊盘，用 `pcb_move_text` 挪 C1 位号字）要在 `pcb_review(stage=during)` 阶段就修，别带着这类失败项去布线。`saveFileToFileSystem` 不覆盖已有文件，子目录先 `createDirectoryInFileSystem`；下单 API 只返回 URL，不要自动打开，先问用户。
 
 ## 扩展工具速查（v0.9.0+，均走 `eda` 插件）
@@ -226,4 +244,4 @@ await eda.sch_SourceDocument.waitForPersistReady({ projectId: ctx.projectId, tim
 
 - lceda-pro CLI 不支持 SPICE 仿真、电磁/热仿真、3D 光追导出；需要这些要明说。AI 生成的原理图必须用网表/DRC 验证，不能只看 `ok:true`；`sch_Drc.check(false,false,true)` 取详细条目，写脚本前用 `eda_doc_api` 确认签名。jlc 脚本的 44 条 PCB 审计规则不纳入验收，只做计算与 ERC。
 
-最后校验: 2026-12-26
+最后校验: 2026-12-27

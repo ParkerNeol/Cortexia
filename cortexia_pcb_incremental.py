@@ -17,8 +17,10 @@ PCB 画布类操作（挪器件、重布、清走线、挪丝印文字等）在�
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import os
 import time
 from collections import Counter
 from pathlib import Path
@@ -102,6 +104,50 @@ def save_state(root, key: str, state: dict) -> Path:
     tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
     return path
+
+
+@contextlib.contextmanager
+def state_lock(root, key: str, timeout_s: float = 15.0):
+    """跨进程互斥锁：多个进程（API 后端、EDA 插件、直接脚本）并发读改写
+    state 文件时防止丢快照。锁文件与 state 同目录，进程崩溃后锁自动释放。"""
+    lock_path = state_file(root, key).with_suffix(".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+")
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.time() + timeout_s
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.time() >= deadline:
+                        break
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        try:
+            yield locked
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    finally:
+        fh.close()
 
 
 # ---------------------------------------------------------------- 规范化快照
@@ -496,56 +542,59 @@ def _trim_history(state: dict) -> None:
 def save_snapshot(root, key: str, pcb, session_id: str, kind: str = "manual",
                   label: str = "", note: str = "") -> dict:
     """保存当前板子为快照；kind='baseline'（或尚无基线）时设为基线。"""
-    state = load_state(root, key)
     current = capture_state(pcb, session_id)
-    state["seq"] = int(state.get("seq") or 0) + 1
-    entry = {"id": f"s{state['seq']:04d}", "saved_at": _now(), "kind": kind,
-             "label": str(label or ""), "note": str(note or ""),
-             "stats": _stats(current), "state": current}
-    if kind == "baseline" or not state.get("baseline"):
-        state["baseline"] = entry
-        state["history"] = []
-        role = "baseline"
-    else:
-        state.setdefault("history", []).append(entry)
-        _trim_history(state)
-        role = "history"
-    save_state(root, key, state)
+    with state_lock(root, key):
+        state = load_state(root, key)
+        state["seq"] = int(state.get("seq") or 0) + 1
+        entry = {"id": f"s{state['seq']:04d}", "saved_at": _now(), "kind": kind,
+                 "label": str(label or ""), "note": str(note or ""),
+                 "stats": _stats(current), "state": current}
+        if kind == "baseline" or not state.get("baseline"):
+            state["baseline"] = entry
+            state["history"] = []
+            role = "baseline"
+        else:
+            state.setdefault("history", []).append(entry)
+            _trim_history(state)
+            role = "history"
+        save_state(root, key, state)
+        baseline_id = (state.get("baseline") or {}).get("id")
     out = _public(entry)
-    out.update({"role": role, "baseline_id": (state.get("baseline") or {}).get("id")})
+    out.update({"role": role, "baseline_id": baseline_id})
     return out
 
 
 def auto_snapshot(root, key: str, pcb, session_id: str, reason: str = "") -> dict:
     """写操作前自动留底：第一次留作基线，之后逐次压入历史（内容没变则跳过）。"""
-    state = load_state(root, key)
     current = capture_state(pcb, session_id)
-    baseline = state.get("baseline")
-    hist = state.get("history") or []
-    last = hist[-1] if hist else baseline
-    if last and last.get("state") == current:
-        out = _public(last)
-        out.update({"skipped": True, "role": "baseline" if last is baseline else "history",
-                    "baseline_id": (baseline or {}).get("id")})
-        return out
-    state["seq"] = int(state.get("seq") or 0) + 1
-    is_baseline = baseline is None
-    entry = {"id": f"s{state['seq']:04d}", "saved_at": _now(),
-             "kind": "auto-baseline" if is_baseline else "auto",
-             "label": str(reason or ""), "note": "", "stats": _stats(current),
-             "state": current}
-    if is_baseline:
-        state["baseline"] = entry
-        role = "baseline"
-    else:
-        state["history"] = hist + [entry]
-        state.setdefault("history", [])
-        _trim_history(state)
-        role = "history"
-    save_state(root, key, state)
+    with state_lock(root, key):
+        state = load_state(root, key)
+        baseline = state.get("baseline")
+        hist = state.get("history") or []
+        last = hist[-1] if hist else baseline
+        if last and last.get("state") == current:
+            out = _public(last)
+            out.update({"skipped": True, "role": "baseline" if last is baseline else "history",
+                        "baseline_id": (baseline or {}).get("id")})
+            return out
+        state["seq"] = int(state.get("seq") or 0) + 1
+        is_baseline = baseline is None
+        entry = {"id": f"s{state['seq']:04d}", "saved_at": _now(),
+                 "kind": "auto-baseline" if is_baseline else "auto",
+                 "label": str(reason or ""), "note": "", "stats": _stats(current),
+                 "state": current}
+        if is_baseline:
+            state["baseline"] = entry
+            role = "baseline"
+        else:
+            state["history"] = hist + [entry]
+            state.setdefault("history", [])
+            _trim_history(state)
+            role = "history"
+        save_state(root, key, state)
+        baseline_id = (state.get("baseline") or {}).get("id")
     out = _public(entry)
-    out.update({"skipped": False, "role": role,
-                "baseline_id": (state.get("baseline") or {}).get("id")})
+    out.update({"skipped": False, "role": role, "baseline_id": baseline_id})
     return out
 
 
@@ -711,13 +760,25 @@ def revert(root, key: str, pcb, session_id: str, to: str = "last", dry_run: bool
     after = capture_state(pcb, session_id)
     remaining = diff_states(target_state, after)
 
-    # 更新历史：回滚到某条历史快照就把这条及之后的分支丢掉；回滚基线则清空历史
-    if role == "baseline":
-        state["history"] = []
-    elif hist_idx is not None:
-        state["history"] = (state.get("history") or [])[:hist_idx]
+    # 更新历史：回滚到某条历史快照就把这条及之后的分支丢掉；回滚基线则清空历史。
+    # 锁内重读 state，避免并发写入的快照被这次保存覆盖。
     try:
-        save_state(root, key, state)
+        with state_lock(root, key):
+            fresh = load_state(root, key)
+            if role == "baseline":
+                fresh["history"] = []
+            else:
+                hist_now = fresh.get("history") or []
+                cut = None
+                for idx, h in enumerate(hist_now):
+                    if str(h.get("id")) == str(entry.get("id")):
+                        cut = idx
+                        break
+                if cut is not None:
+                    fresh["history"] = hist_now[:cut]
+                elif hist_idx is not None:
+                    fresh["history"] = hist_now[:hist_idx]
+            save_state(root, key, fresh)
     except OSError:
         pass
 
