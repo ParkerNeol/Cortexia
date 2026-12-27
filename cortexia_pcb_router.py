@@ -5000,27 +5000,41 @@ def audit_board(session_id: str) -> dict:
         f"{len(bad_orient)} 处文字方向未统一（180°→0°、270°→90°）：{'，'.join(bad_orient[:6])}",
         len(bad_orient), bad_orient_items)
 
-    # 4 过孔不打在焊盘上：按过孔铜皮圆半径和焊盘矩形算真实重叠，不能只看圆心
+    # 4 过孔压在异网焊盘上才算违规（真短路）；同网焊盘内的过孔是 via-in-pad（成熟工艺），放行并统计
     via_hits = []
     via_hit_items = []
+    via_in_pad = 0
     for v in vias:
         try:
             vr = float(v.get("dia") or 24.0) / 2.0
         except (TypeError, ValueError):
             vr = 12.0
+        vnet = str(v.get("net") or "")
+        hit_diff = None
+        hit_same = False
         for p, d in pads:
             r = _pad_rect(p)
             if _point_rect_dist((float(v["x"]), float(v["y"])), r) <= vr + 0.01:
-                via_hits.append(f"{d}.{p.get('number')}@{round(v['x'], 1)},{round(v['y'], 1)}")
-                via_hit_items.append({"via": {"id": v.get("id"), "net": v.get("net"),
-                                              "x": _r1(v["x"]), "y": _r1(v["y"]),
-                                              "dia": _r1(vr * 2)},
-                                      "pad": _pad_info(p, d)})
+                pnet = str(p.get("net") or "")
+                if vnet and pnet and pnet == vnet:
+                    hit_same = True
+                    continue
+                hit_diff = (p, d)
                 break
-    add("via_on_pad", not via_hits,
-        "过孔没有压在焊盘上" if not via_hits else
-        f"{len(via_hits)} 个过孔压焊盘：{'，'.join(via_hits[:6])}", len(via_hits),
-        via_hit_items)
+        if hit_diff is not None:
+            p, d = hit_diff
+            via_hits.append(f"{d}.{p.get('number')}@{round(v['x'], 1)},{round(v['y'], 1)}")
+            via_hit_items.append({"via": {"id": v.get("id"), "net": v.get("net"),
+                                          "x": _r1(v["x"]), "y": _r1(v["y"]),
+                                          "dia": _r1(vr * 2)},
+                                  "pad": _pad_info(p, d)})
+        elif hit_same:
+            via_in_pad += 1
+    _vop_detail = ("过孔没有压在异网焊盘上" if not via_hits else
+                   f"{len(via_hits)} 个过孔压在异网焊盘上（短路风险）：{'，'.join(via_hits[:6])}")
+    if via_in_pad:
+        _vop_detail += f"；{via_in_pad} 个同网 via-in-pad（过孔在自身网络焊盘内，正常工艺，放行）"
+    add("via_on_pad", not via_hits, _vop_detail, len(via_hits), via_hit_items)
 
     # 5 过孔不打在丝印上（过孔直径覆盖到的丝印框）
     vs_hits = []
