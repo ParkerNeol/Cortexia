@@ -48,6 +48,38 @@ interface ChatMessage {
   externalRunId?: string;
 }
 
+/**
+ * 显示顺序：回复跟着它回答的问题走。
+ *
+ * 同一会话可以并发跑多个问题，回答按完成顺序追加进 messages；直接按数组渲染，
+ * 后发的问题会排在先前问题的回答前面，看起来像「答非所问」。这里把带 replyTo
+ * 的回复挂到对应问题后面；没有 replyTo 的消息保持原位置。
+ */
+function groupMessagesForDisplay(messages: ChatMessage[]): ChatMessage[] {
+  const questionIds = new Set(
+    messages
+      .filter((m) => m.role === 'user' && m.id)
+      .map((m) => m.id as string)
+  );
+  const replies = new Map<string, ChatMessage[]>();
+  for (const m of messages) {
+    if (m.role === 'assistant' && m.replyTo && questionIds.has(m.replyTo)) {
+      const list = replies.get(m.replyTo) ?? [];
+      list.push(m);
+      replies.set(m.replyTo, list);
+    }
+  }
+  const out: ChatMessage[] = [];
+  for (const m of messages) {
+    if (m.role === 'assistant' && m.replyTo && questionIds.has(m.replyTo)) continue;
+    out.push(m);
+    if (m.role === 'user' && m.id) {
+      out.push(...(replies.get(m.id) ?? []));
+    }
+  }
+  return out;
+}
+
 interface ExternalRunSummary {
   id: string;
   platform: string;
@@ -1046,6 +1078,7 @@ export default function SessionPage() {
       );
     }
   }
+  const displayMessages = groupMessagesForDisplay(messages);
 
   return (
     <div className="flex h-screen flex-col px-5 py-3">
@@ -1477,7 +1510,7 @@ export default function SessionPage() {
                   </div>
                 </div>
               )}
-              {messages.length === 0 ? (
+              {displayMessages.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center text-center">
                   <Sparkles className="w-14 h-14 text-primary/30 mb-4" />
                   <p className="text-foreground font-medium mb-2">
@@ -1499,7 +1532,7 @@ export default function SessionPage() {
                   </div>
                 </div>
               ) : (
-                messages.map((message, index) => {
+                displayMessages.map((message, index) => {
                   const isUser = message.role === 'user';
                   const questionNumber = message.replyTo
                     ? questionOrder.get(message.replyTo)

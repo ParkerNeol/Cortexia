@@ -365,6 +365,38 @@ def test_run_tool_loop_stage_report_hook():
     print("  [OK] 工具循环阶段汇报钩子：触发汇报且不中断")
 
 
+def test_task_attach_requires_continuation():
+    """活动任务只能被明确的续接消息挂上，无关闲聊不能被任务闸门拽走。"""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        task = tr.create_task(
+            "整理 STM32 最小系统板 PCB 布线，导出 Gerber",
+            session_id="s1", root=root,
+            milestones=[{"id": "m1", "title": "布线"}],
+            acceptance=[{"id": "a1", "type": "file_exists", "path": "g.zip"}])
+        got, created = tr.attach_for_chat(
+            "什么是野心家", session_id="s1", root=root)
+        assert got is None and created is False, got
+        got, created = tr.attach_for_chat("继续", session_id="s1", root=root)
+        assert got and got["id"] == task["id"] and created is False, got
+        got, _ = tr.attach_for_chat("PCB 布线弄完了吗", session_id="s1", root=root)
+        assert got and got["id"] == task["id"], got
+        assert tr.task_engaged(tr.get_task(task["id"], root=root)) is True
+        auto = tr.create_task("自动建但还没拆计划", session_id="s2", root=root,
+                              auto_created=True)
+        assert tr.task_engaged(auto) is False
+        turn_task = tr.create_task("本轮自己建的任务", session_id="s3", root=root,
+                                   chat_task_id="q_turn_1")
+        assert (tr.task_for_turn("s3", "q_turn_1", root=root) or {}).get("id") \
+            == turn_task["id"]
+        assert tr.task_for_turn("s3", "q_other", root=root) is None
+        tr.cancel_task(task["id"], "测试结束", root=root)
+        assert tr.task_engaged(tr.get_task(task["id"], root=root)) is False
+        got, created = tr.attach_for_chat("继续", session_id="s1", root=root)
+        assert got is None and created is False, got
+        print("  [OK] 活动任务只挂续接消息，闲聊不挂，终态任务不挂")
+
+
 if __name__ == "__main__":
     tests = [
         test_create_brief_and_persistence,
@@ -374,6 +406,7 @@ if __name__ == "__main__":
         test_watchdog_and_failure_strategy,
         test_command_acceptance_and_auto_attach,
         test_unplanned_verify_keeps_planning,
+        test_task_attach_requires_continuation,
         test_plugin_tools_roundtrip,
         test_stage_reports,
         test_run_tool_loop_stage_report_hook,

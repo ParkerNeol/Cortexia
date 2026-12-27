@@ -86,6 +86,62 @@ _LONG_HINTS = re.compile(
 )
 _HARDWARE_ACTIONS = re.compile(r"(设计|做|画|绘制|布线|布局|走线|打样|生成|导出|选型|搭|改|布)")
 
+# 续接判定：只有明确继续任务的消息才把活动任务挂到新一轮问题上。
+# 会话里同时跑多个问题时，无关的闲聊（例如「什么是野心家」）不能被任务闸门
+# 拽去执行任务工作，否则回答会变成别的任务的进度汇报。
+_CONTINUE_HINTS = re.compile(
+    r"(继续|接着|往下|下一步|接下来|做完|做掉|收尾|搞定|完工|完成它|完成这个|"
+    r"别停|进度|做到哪|做到哪儿|进展|还差|还剩|卡在哪|卡住|"
+    r"恢复任务|继续任务|继续做|接着做|赶紧做|快点做|"
+    r"go\s+on|continue|resume|keep\s+going|carry\s+on)", re.I)
+_TASK_ID_RE = re.compile(r"task_\d{8}_\d{6}_[0-9a-z]{6,}")
+_STOP_BIGRAMS = frozenset(
+    "我们 你们 他们 这个 那个 一个 一些 可以 需要 应该 然后 现在 已经 就是 "
+    "不是 没有 什么 怎么 因为 所以 如果 但是 而且 或者 以及 进行 完成 项目".split()
+)
+
+
+def _cjk_bigrams(text: str) -> set[str]:
+    out: set[str] = set()
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", str(text or "")):
+        for i in range(len(run) - 1):
+            pair = run[i:i + 2]
+            if pair not in _STOP_BIGRAMS:
+                out.add(pair)
+    return out
+
+
+def task_continuation(message: str, task: dict | None) -> bool:
+    """这条消息是否在继续这个任务。
+
+    明确续接词、任务 id、任务标题整段出现，或与任务标题/目标有足够的
+    词汇重叠，才算续接。宁可少挂一次，也不要把无关问题并进任务。
+    """
+    if not task:
+        return False
+    text = str(message or "").strip()
+    if not text:
+        return False
+    if _CONTINUE_HINTS.search(text):
+        return True
+    if str(task.get("id") or "") and str(task["id"]) in text:
+        return True
+    if _TASK_ID_RE.search(text):
+        return True
+    title = str(task.get("title") or "")
+    goal = str(task.get("goal") or "")
+    compact_text = re.sub(r"[\s\W_]+", "", text)
+    compact_title = re.sub(r"[\s\W_]+", "", title)
+    if len(compact_title) >= 3 and compact_title in compact_text:
+        return True
+    latin = {w.lower() for w in
+             re.findall(r"[A-Za-z][A-Za-z0-9_.-]{1,}", f"{title} {goal}")
+             if len(w) >= 3}
+    if any(word in text.lower() for word in latin):
+        return True
+    shared = _cjk_bigrams(text) & (_cjk_bigrams(title) | _cjk_bigrams(goal))
+    return len(shared) >= 2
+
 
 class TaskError(ValueError):
     """任务层的可读错误，带稳定 code。"""
@@ -267,6 +323,44 @@ def active_task(session_id: str = "", root: str | Path | None = None,
         if matched:
             return matched[0]
     return None
+
+
+def task_for_turn(session_id: str = "", chat_task_id: str = "",
+                  root: str | Path | None = None) -> dict | None:
+    """找本轮问题自己 task_create 建的任务（精确匹配 chat_task_id）。
+
+    模型可以在工具循环里自己建任务；这里只认本轮问题创建的那一个，
+    不会顺手接管同会话里别的并发问题留下的任务。
+    """
+    turn_id = str(chat_task_id or "").strip()
+    if not turn_id:
+        return None
+    try:
+        items = list_tasks(root=root, limit=100, session_id=session_id)
+    except Exception:
+        return None
+    for item in items:
+        if str(item.get("chat_task_id") or "") == turn_id:
+            return item
+    return None
+
+
+def task_engaged(task: dict | None) -> bool:
+    """任务是否已进入可执行流程（决定聊天轮次要不要注入简报/跑闸门）。
+
+    终态任务（done/cancelled/failed）一律不参与，哪怕它由并发的另一轮完成；
+    自动建但还没拆计划的任务也不算，避免普通长问题被当成任务。
+    """
+    if not task:
+        return False
+    if (task.get("status") or "") in TERMINAL_STATUSES:
+        return False
+    if (task.get("auto_created") and task.get("status") == "planning"
+            and not task.get("milestones")
+            and not task.get("acceptance")
+            and not task.get("checkpoints")):
+        return False
+    return True
 
 
 def _parse_ts(value: Any) -> float:
@@ -1164,7 +1258,11 @@ def attach_for_chat(message: str, session_id: str = "", mode: str = "auto",
     """返回 (当前活动任务, 是否本回合自动创建)。"""
     existing = active_task(session_id=session_id, root=root)
     if existing:
-        return existing, False
+        # 只有明确续接才挂。会话里已有活动任务时也不另开新任务：
+        # 两个活动任务会互相抢 active_task 的槽位，先让用户处理完当前任务。
+        if task_continuation(message, existing):
+            return existing, False
+        return None, False
     if mode == "off":
         return None, False
     cfg = _config(root)
