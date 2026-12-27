@@ -1303,6 +1303,8 @@ _TASK_CONTINUE_NUDGE = (
     "按任务简报继续做：完成一个里程碑就 task_checkpoint；"
     "如果确实被外部条件阻塞，调用 task_block 说明缺什么；"
     "只有 task_verify / task_complete 通过后才能把完成当最终答案。"
+    "验收通过后，先回答用户最初提出的问题或要求（例如「开始探索」就给出下一步），"
+    "不要只汇报任务已闭环。"
 )
 _HW_UNRESOLVED_NUDGE = (
     "审计还有未通过的项：{detail}。不要带着未解决项交付。"

@@ -225,6 +225,9 @@ _SESSION_CONCURRENCY = 3
 _SESSION_SEMS: dict[str, threading.BoundedSemaphore] = {}
 _SESSION_ACTIVE: dict[str, int] = {}
 _sessions_lock = threading.RLock()
+# 会话日志按「用户 + 助手」成对写入：同一会话并发跑多个任务时，
+# 分开写会把两轮的问答交错成「问 A 答 B」。
+_TURN_LOG_LOCK = threading.RLock()
 
 
 def _session_sem(session_id: str) -> threading.BoundedSemaphore:
@@ -1815,6 +1818,9 @@ def _process_chat_inner(message: str, history: list | None = None,
             task_rt = None
             active_task = None
             auto_created_task = False
+    # 本轮只跟随开始时挂上的那个任务：同会话并发的问题不能中途看到/接管
+    # 别的任务，也不能在它完成后继续拿旧简报跑闸门。
+    pinned_task_id = str((active_task or {}).get("id") or "")
 
     memory_stats: dict = {}
     # 分词、分面这两次 LLM 调用只依赖用户原话，先并发跑起来，语义召回同时进行
@@ -2317,23 +2323,32 @@ def _process_chat_inner(message: str, history: list | None = None,
                     loop_user_prompt = f"{loop_user_prompt}\n\n{hint}"
             task_kwargs = {}
             if task_rt is not None:
+                adopted_task_id = ""
+
                 def _current_task():
-                    try:
-                        return task_rt.active_task(session_id=session_id, root=VAULT_DIR)
-                    except Exception:
-                        return None
+                    nonlocal adopted_task_id
+                    if pinned_task_id:
+                        try:
+                            return task_rt.find_task(pinned_task_id, root=VAULT_DIR)
+                        except Exception:
+                            return None
+                    if adopted_task_id:
+                        try:
+                            return task_rt.find_task(adopted_task_id, root=VAULT_DIR)
+                        except Exception:
+                            return None
+                    # 本轮模型自己 task_create 建的任务：只按本轮问题 id 认领，
+                    # 不碰同会话其它并发问题留下的任务。
+                    cur = task_rt.task_for_turn(
+                        session_id=session_id, chat_task_id=task_id, root=VAULT_DIR)
+                    if cur:
+                        adopted_task_id = str(cur.get("id") or "")
+                    return cur
 
                 def _task_engaged(cur):
-                    # 系统自动建但还没拆计划的任务不算真正进入任务流程：
-                    # 不注入简报、不跑看门狗、不触发完成闸门，避免普通长问题被当成任务。
-                    if not cur:
-                        return False
-                    if (cur.get("auto_created") and cur.get("status") == "planning"
-                            and not cur.get("milestones")
-                            and not cur.get("acceptance")
-                            and not cur.get("checkpoints")):
-                        return False
-                    return True
+                    # 终态任务、自动建但没拆计划的任务都不注入简报/闸门
+                    # （规则和终态判定都在任务运行时里，避免两处漂移）。
+                    return task_rt.task_engaged(cur)
 
                 def _task_brief():
                     cur = _current_task()
@@ -2936,12 +2951,14 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
     _spawn_background("skill-improve", lambda: _suggest_skill_changes(session_id))
 
     if req.log_session:
-        _persist_turn(session_id, "user", logged_message)
-        _persist_turn(session_id, "assistant", response)
-        try:
-            _report_finished_external_runs(session_id)
-        except Exception:
-            pass
+        # 成对写，别让并发的另一轮问答插在中间
+        with _TURN_LOG_LOCK:
+            _persist_turn(session_id, "user", logged_message)
+            _persist_turn(session_id, "assistant", response)
+            try:
+                _report_finished_external_runs(session_id)
+            except Exception:
+                pass
 
     _capture_schedule_turn(req.message, session_id, history_snapshot)
     _spawn_background(
