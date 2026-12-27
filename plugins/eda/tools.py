@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 DEFAULT_EXE = r"D:\software\嘉立创EDA\lceda-pro\lceda-pro.exe"
-DEFAULT_TIMEOUT_MS = 60000
+DEFAULT_TIMEOUT_MS = 120000
 MAX_TIMEOUT_MS = 600000
 CLI_GRACE_S = 15.0  # 外层比 CLI 自带 timeout 多等的余量（让 CLI 自己先返回超时封套）
 
@@ -246,8 +246,183 @@ def _add_code_hint(result: dict, code: str = "") -> None:
             return
 
 
+def _eda_cfg(root: Path) -> dict:
+    try:
+        p = Path(root) / ".cortexia" / "eda.json"
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _mcp_url(root: Path):
+    """常驻 MCP HTTP 服务地址；每次 spawn CLI 要 40-90s，走常驻连接 ~0.5s。
+    在 .cortexia/eda.json 配 {"mcp_url": "..."} 覆盖，或设 false 关闭。"""
+    cfg = _eda_cfg(root)
+    if "mcp_url" in cfg:
+        v = cfg.get("mcp_url")
+        if v is False or v == "":
+            return None
+        return str(v)
+    return "http://127.0.0.1:3030"
+
+
+def _mcp_rpc(url: str, payload: dict, timeout_s: float):
+    import urllib.request
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url.rstrip("/") + "/", data=body,
+        headers={"Content-Type": "application/json",
+                 "Accept": "application/json, text/event-stream"})
+    with urllib.request.urlopen(req, timeout=timeout_s) as r:
+        data = r.read().decode("utf-8", "replace")
+    obj = None
+    for line in reversed(data.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+                break
+            except ValueError:
+                continue
+    return obj
+
+
+def _mcp_tool(url: str, tool: str, arguments: dict, timeout_s: float):
+    obj = _mcp_rpc(url, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": tool, "arguments": arguments}}, timeout_s)
+    if not obj or "result" not in obj:
+        return None
+    res = obj["result"] or {}
+    if res.get("isError"):
+        return None
+    content = res.get("content") or []
+    if not content or content[0].get("type") != "text":
+        return None
+    try:
+        return json.loads(content[0]["text"])
+    except ValueError:
+        return None
+
+
+def _mcp_envelope(inner: dict) -> dict:
+    if not inner.get("ok"):
+        error = inner.get("error") or {}
+        message = str(error.get("message") or "lceda-pro 返回失败")
+        raw_code = f"{error.get('code') or ''} {error.get('cause') or ''} {message}"
+        return _fail(message, code=error.get("code"), cause=error.get("cause"),
+                     error_code=_map_cli_error(raw_code))
+    result = _ok(value=inner.get("data"))
+    if inner.get("logs"):
+        result["logs"] = inner["logs"]
+    if inner.get("durationMs") is not None:
+        result["duration_ms"] = inner["durationMs"]
+    return result
+
+
+def _mcp_try(root: Path, args: list[str], stdin_text: str | None, timeout_ms: int):
+    """把可映射的 CLI argv 走常驻 MCP；不认识或 MCP 不可达返回 None 回退 spawn。"""
+    url = _mcp_url(root)
+    if not url:
+        return None
+    try:
+        if args[:2] == ["session", "list"]:
+            inner = _mcp_tool(url, "lceda-pro.call", {"path": "session.list", "input": {}}, 30)
+            return _mcp_envelope(inner) if inner is not None else None
+        if args and args[0] == "invoke":
+            sid = fn = ext_uuid = None
+            timeout_arg = None
+            call_args = None
+            code = stdin_text
+            i = 1
+            while i < len(args):
+                a = args[i]
+                if a == "--session" and i + 1 < len(args):
+                    sid = args[i + 1]; i += 2
+                elif a == "--timeout" and i + 1 < len(args):
+                    timeout_arg = args[i + 1]; i += 2
+                elif a == "--fn" and i + 1 < len(args):
+                    fn = args[i + 1]; i += 2
+                elif a == "--ext-uuid" and i + 1 < len(args):
+                    ext_uuid = args[i + 1]; i += 2
+                elif a == "--args" and i + 1 < len(args):
+                    try:
+                        call_args = json.loads(args[i + 1])
+                    except ValueError:
+                        call_args = args[i + 1]
+                    i += 2
+                elif a == "--code-file" and i + 1 < len(args):
+                    fp = args[i + 1]
+                    if code is None and fp not in ("-", "-"):
+                        try:
+                            code = Path(fp).read_text(encoding="utf-8")
+                        except OSError:
+                            pass
+                    i += 2
+                else:
+                    i += 1
+            inp = {"session": sid}
+            if timeout_arg:
+                try:
+                    inp["timeout"] = int(timeout_arg)
+                except ValueError:
+                    pass
+            if code is not None:
+                inp["code"] = code
+            if fn:
+                inp["fn"] = fn
+            if ext_uuid:
+                inp["extUuid"] = ext_uuid
+            if call_args is not None:
+                inp["args"] = call_args
+            http_to = max(30.0, timeout_ms / 1000.0 + 15)
+            inner = _mcp_tool(url, "lceda-pro.call", {"path": "invoke", "input": inp}, http_to)
+            return _mcp_envelope(inner) if inner is not None else None
+        if args and args[0] == "open":
+            path = None
+            headless = False
+            i = 1
+            while i < len(args):
+                if args[i] == "--path" and i + 1 < len(args):
+                    path = args[i + 1]; i += 2
+                elif args[i] == "--headless" and i + 1 < len(args):
+                    headless = str(args[i + 1]).lower() not in ("false", "0")
+                    i += 2
+                elif args[i] == "--headless":
+                    headless = True; i += 1
+                else:
+                    i += 1
+            inner = _mcp_tool(url, "lceda-pro.call",
+                              {"path": "open", "input": {"path": path, "headless": headless}}, 240)
+            return _mcp_envelope(inner) if inner is not None else None
+        if args[:2] in (["session", "abort"], ["session", "close"]):
+            cmd = args[1]
+            sid = None
+            destroy = False
+            i = 2
+            while i < len(args):
+                if args[i] == "--session" and i + 1 < len(args):
+                    sid = args[i + 1]; i += 2
+                elif args[i] == "--destroy":
+                    destroy = True; i += 1
+                else:
+                    i += 1
+            inp = {"session": sid}
+            if destroy:
+                inp["destroy"] = True
+            inner = _mcp_tool(url, "lceda-pro.call", {"path": f"session.{cmd}", "input": inp}, 90)
+            return _mcp_envelope(inner) if inner is not None else None
+    except Exception:  # noqa: BLE001 — MCP 不可达/格式异常一律回退 spawn
+        return None
+    return None
+
+
 def _run(root: Path, args: list[str], timeout_ms: int = DEFAULT_TIMEOUT_MS,
          stdin_text: str | None = None) -> dict:
+    _mcp_result = _mcp_try(root, args, stdin_text, timeout_ms)
+    if _mcp_result is not None:
+        return _mcp_result
     exe = _exe(root)
     if not Path(exe).is_file():
         return _fail(f"找不到 lceda-pro: {exe}。请在 .cortexia/eda.json 里配置 exe 路径",
