@@ -702,20 +702,36 @@ const guessType = (it) => {
 };
 const deleted = [], written = [], failed = [];
 if (action === 'delete' || action === 'remove') {
-  const ids = Array.isArray(a.ids) ? a.ids.slice() : (a.ids ? [a.ids] : []);
-  const types = a.type ? [String(a.type).toLowerCase()] : ['line','polyline','arc'];
+  const ids = (Array.isArray(a.ids) ? a.ids.slice() : (a.ids ? [a.ids] : [])).map(String);
+  if (!ids.length) throw new Error('delete 需要 ids（走线 primitiveId 列表，通常来自 pcb_add_tracks 返回的 added[].ids）');
+  // 关键：同一 id 只在它真正所属的图元类型上删一次。
+  // 旧实现把整串 id 依次丢给 line/polyline/arc，删完 line 再用这串 id 去 polyline/arc 删必然报错，
+  // 触发 groupEnd(rollback=true) 把已删的线又整批回滚——这才是“自己画的线删不掉”的根因。
+  const order = a.type ? [String(a.type).toLowerCase()] : ['line', 'polyline', 'arc'];
   const gid = await groupBegin('cortexia-modify-tracks-delete');
-  for (const t of types) {
-    const c = cls[t];
-    if (!c || !c.delete) continue;
-    try { if (ids.length) await c.delete(ids); }
-    catch (e) { failed.push({ type: t, ids, error: String(e && e.message || e) }); }
+  const skipped = [];
+  for (const id of ids) {
+    let done = false;
+    const errs = [];
+    for (const t of order) {
+      const c = cls[t];
+      if (!c || !c.delete) continue;
+      let exists = null;
+      if (c.get) { try { exists = !!(await c.get(id)); } catch (e) { exists = null; } }
+      if (exists === false) continue;        // 明确不属于这个类型，换下一个
+      try { await c.delete([id]); done = true; break; }
+      catch (e) { errs.push({ type: t, error: String(e && e.message || e) }); }
+    }
+    if (done) deleted.push(id);
+    else if (errs.length) failed.push({ id, errors: errs });
+    else skipped.push(id);                 // 三类都查不到该 id，视为已不存在
   }
-  const rb = failed.length > 0;
+  // best-effort：只要删掉任何一条就提交，不因为个别 id 找不到/类型不符把整批回滚
+  const rb = (deleted.length === 0 && failed.length > 0);
   await groupEnd(gid, rb);
-  if (!rb) deleted.push(...ids);
+  if (rb) failed.length = 0;
   await savePcb();
-  return { deleted, failed, rolledBack: rb };
+  return { deleted, skipped, failed, rolledBack: rb, total: ids.length };
 }
 const items = Array.isArray(a.items) ? a.items : [];
 const gid = await groupBegin('cortexia-modify-tracks');
