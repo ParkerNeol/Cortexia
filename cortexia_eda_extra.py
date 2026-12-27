@@ -2432,6 +2432,8 @@ SPECS: dict[str, tuple[str, str, list[str] | None, bool]] = {
     "pcb_render_3d": ("pcb", PCB_RENDER_3D, ["action", "path", "camera"], False),
     "pcb_dfm": ("pcb", PCB_DFM, ["action"], False),
     "pcb_net_info": ("pcb", PCB_NET_INFO, ["action", "net", "nets"], False),
+    # 自研几何连通预检：js 留空，在 execute() 里抓 snapshot 后交 cortexia_pcb_connect 用 Python 算
+    "pcb_connectivity": ("pcb", "", None, False),
     # library / project / docs
     "eda_lib_search": ("any", LIB_SEARCH, None, False),
     "eda_lib_get": ("any", LIB_GET, ["uuid"], False),
@@ -2515,6 +2517,15 @@ def execute(tool_name: str, args: dict, root, h) -> dict | None:
             sid, err = h.prefer_visible(args)
             if err:
                 return h.fail(err)
+        if tool_name == "pcb_connectivity":
+            # 自研：抓几何 -> Python 侧按网建连通图算断开/间距，不跑 EDA DRC
+            try:
+                import cortexia_pcb_connect as _pc
+                data = _pc.snapshot(sid)
+                report = _pc.analyze(data, args)
+                return h.ok(value=report)
+            except Exception as exc:  # noqa: BLE001
+                return h.fail(f"连通预检失败: {type(exc).__name__}: {exc}")
         payload = {k: v for k, v in args.items() if k not in ("session_id", "timeout_ms")}
         timeout_ms = max(1000, min(int(args.get("timeout_ms") or 180000), 600000))
         return h.invoke(sid, COMMON + js, payload, timeout_ms)

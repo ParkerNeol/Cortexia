@@ -1434,6 +1434,7 @@ _QUALITY_TOOL_HINTS = ("drc", "audit", "pcb_route", "pcb_review")
 _EDA_DIAG_TOOLS = {
     "pcb_drc_config", "pcb_query", "pcb_state", "pcb_net_info", "pcb_layers",
     "pcb_dfm", "pcb_diff", "pcb_check_drc", "pcb_audit", "pcb_review",
+    "pcb_connectivity",
     "sch_read", "sch_audit", "sch_drc", "sch_verify_netlist",
     "eda_documents", "eda_boards", "eda_schematic_pages",
     "eda_document_control", "eda_markers", "eda_status", "eda_sessions",

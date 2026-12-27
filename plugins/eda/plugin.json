@@ -3748,6 +3748,37 @@
       "cost_hint": "normal"
     },
     {
+      "name": "pcb_connectivity",
+      "description": "PCB 几何连通预检（自研，读画布算连通，不跑 EDA DRC）：按网络把焊盘/走线/过孔建成连通图，报告哪些网络的焊盘没全部连通、分成几块、块间最近差多少 mil、断在哪颗焊盘附近。只计焊盘/走线/过孔连通，铺铜连通未计入（看 pcb_audit/DRC）。布线前后自查用，比 DRC 事后判卷更能定位差几段。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "EDA 会话 ID；不填自动用可见会话"
+          },
+          "eps": {
+            "type": "number",
+            "description": "接触容差 mil，默认 0.6"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "超时毫秒，默认 120000"
+          }
+        },
+        "required": []
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 120000,
+      "cancelable": true,
+      "progress": false,
+      "long_running": false,
+      "resource": "pcb",
+      "cost_hint": "normal"
+    },
+    {
       "name": "pcb_remove_components",
       "description": "按位号或 primitiveId 批量删除 PCB 器件（pcb_PrimitiveComponent.delete），走命令组事务。designators=[...] 或 ids=[...]。",
       "input_schema": {

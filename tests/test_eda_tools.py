@@ -587,7 +587,10 @@ def test_extra_eda_tools_dispatch_all():
     spec = importlib.util.spec_from_file_location("eda_extra_test", str(VAULT_DIR / "cortexia_eda_extra.py"))
     extra = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(extra)
-    assert set(samples) == set(extra.SPECS), sorted(set(extra.SPECS) - set(samples))
+    # pcb_connectivity 是 Python 侧算的工具（无 JS），分发由 tests/test_pcb_connect.py 覆盖
+    specs_js = set(extra.SPECS) - {"pcb_connectivity"}
+    assert set(samples) == specs_js, sorted(specs_js - set(samples))
+    assert "pcb_connectivity" in extra.SPECS
     for tool, (args, api) in samples.items():
         r, calls = _run_extra(tool, args)
         assert r["ok"] and calls, (tool, r)
