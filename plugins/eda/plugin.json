@@ -883,6 +883,92 @@
       "cost_hint": "normal"
     },
     {
+      "name": "pcb_via_in_pad",
+      "description": "密脚 IC 电源/地扇出：确定性在焊盘上落 via-in-pad（过孔打在焊盘里，连到内层平面）。用于 LQFP/QFN/BGA 等密脚器件把 GND/电源脚接到内层铺铜。为什么不直接用编辑器自带扇出：v4.1.128 上 eda.pcb_Document.fanout(fanoutType=ViaInPad) 返回 accepted=true 但一个孔都不落，不可靠。本工具纯几何落孔：优先请求直径，冲突就沿焊盘长边错位，再不行逐级缩径到 min_diameter；相邻异网焊盘（如 GND/3V3 紧挨）会自动朝相反方向让开避免短路；也避让已有过孔和异网走线（过孔贯穿所有铜层）。默认 nets 不传时取板上平面网（GND + 电源平面网），designators 限定位号（如 [\"U1\"]）。dry_run=true 只算不落。落孔后默认重建铺铜。返回 placed（每个孔的位号/焊盘号/网络/坐标/直径/偏移）和 skipped（含原因）。写操作，改板前自动留底。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "description": "PCB 所在的会话 ID"
+          },
+          "designators": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "只处理这些器件位号，如 [\"U1\"]；不传表示全部"
+          },
+          "nets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "只处理这些网络的焊盘（宽松匹配，如 [\"GND\",\"3V3\"]）；不传取板上平面网"
+          },
+          "pads": {
+            "type": "array",
+            "description": "精确指定 [[位号,焊盘号],...]；给了就优先于 designators/nets",
+            "items": {
+              "type": "array"
+            }
+          },
+          "via_hole": {
+            "type": "number",
+            "description": "过孔孔径（mil），默认 12"
+          },
+          "via_diameter": {
+            "type": "number",
+            "description": "过孔外径（mil），默认从 24 起，冲突会逐级缩到 min_diameter"
+          },
+          "min_diameter": {
+            "type": "number",
+            "description": "最小外径（mil），默认 16"
+          },
+          "copper_clearance": {
+            "type": "number",
+            "description": "与异网铜的间距（mil），默认 4"
+          },
+          "hole_gap": {
+            "type": "number",
+            "description": "同网过孔孔壁间距（mil），默认 8"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "只计算落孔方案不实际落孔，默认 false"
+          },
+          "rebuild": {
+            "type": "boolean",
+            "description": "落孔后重建铺铜，默认 true"
+          }
+        },
+        "required": [
+          "session_id"
+        ]
+      },
+      "risk": "high",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 180000,
+      "cancelable": true,
+      "progress": true,
+      "long_running": false,
+      "resource": "pcb",
+      "verify": {
+        "kind": "tools",
+        "tools": [
+          "pcb_audit",
+          "pcb_check_drc"
+        ]
+      },
+      "undo": {
+        "kind": "snapshot",
+        "provider": "cortexia_pcb_incremental",
+        "restore_tool": "pcb_rollback"
+      },
+      "cost_hint": "normal"
+    },
+    {
       "name": "pcb_baseline",
       "description": "记录/查看 PCB 增量编辑快照（存在 .cortexia/pcb_incremental/）。接手半成品或要改已有板子时先 action=save 把当前板子存成基线（器件位置/旋转/焊盘网络、走线、过孔、铺铜、禁布区、丝印文字/属性字、挖槽、安装孔、铜层、板框）；之后用 pcb_diff 审计改动、pcb_rollback 回滚。action=list 列出基线和历史快照（不写画布）。其它 PCB 写操作（pcb_move/pcb_route/pcb_clear_routing/pcb_move_text 等）改动前会自动按 PCB 留底：首次留作基线，之后进历史。要求 PCB 已在目标会话中打开。",
       "input_schema": {

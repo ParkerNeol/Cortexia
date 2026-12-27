@@ -161,7 +161,7 @@ enables:
 2. 布局（AI 决策，执行器只落位）：先用 `pcb_layout` 读每颗器件的位号、坐标、外框和每个焊盘的坐标与网络（这是 AI 做布局的依据），结合 `sch_read` 的原理图功能分区，由 AI 逐颗判断目标位置与朝向——去耦/滤波电容贴对应电源脚并就近接地、晶振及负载电容紧靠 MCU 振荡脚、复位/BOOT 电路聚在 MCU 旁、连接器贴板边且插口朝外、主控按信号流摆——并在回复里说清摆放依据。然后用 `pcb_move` 分批把器件落到 AI 定的坐标（`pcb_move` 会带着位号字平移并整理）。`pcb_review(stage=during)` 回读重叠/短路/出框/位号，没达标就由 AI 继续调坐标，循环到无器件重叠、无焊盘短路、丝印不压盘。**布局主决策是 AI 的**：`pcb_ca_place` 只是可选的确定性冷启动建议（想要初始排布时 `apply=false` 拿候选，最终由 AI 判断），`pcb_place` 只是通用兜底消解残余重叠（用 `fixed` 指定 AI 要锁的器件），都不作为默认设计大脑。
 3. 布线（AI 定策略、执行器画几何）：重布前 `pcb_clear_routing` 清旧走线。布线前由 AI 定策略并写清理由，再交给 `pcb_route` 执行——`layers` 两层/四层与是否做电源平面、`power_net` 指定内层电源平面网、`net_widths` 按网络电流/性质给每网线宽（电源/大电流加宽，信号默认细，不靠内置固定线宽）、`net_order` 安排布线顺序（时钟/USB 差分/晶振/复位等敏感难布网优先）、`clearance`/`sensitive_clearance`/`allow_vias` 定间距与是否允许换层（纯单层就 `allow_vias=false`）。执行器（自研栅格 A*，默认只走两层、地网表层铺铜+缝合过孔、45 度切角校验不切焊盘、无网焊盘也作障碍、过孔宽线按铜半径留异网间距）照策略落线并回 DRC。**布不通时别指望工具自动挪器件**（`auto_adjust_layout` 默认关）：AI 改策略再跑——换 `net_order`、加减 `net_widths`、改层数或间距，或对最难的几根网用 `pcb_add_tracks`/`pcb_add_vias` 直接给出引导几何（"AI 定引导点、执行器画"），再增量 `pcb_route(nets=...)` 补其余。**自研布线器优先**；确需内置自动布线时只允许 `pcb_autoroute(existing="keep")` 增量补布（见「布线卡住与 DRC 死结处置」一节），禁止用 remove 模式清空重布。走线连贯少拐弯，只落铜层（top/bottom/inner1..）。
 4. 铺铜：底层整面 GND 铺铜（顶层可同铺），外沿严格贴板框线，电感/磁珠下方留禁布区。层数由 AI 定：`pcb_route(layers=2/4)` 显式控制，不传时只走两层、不再自动升四层；确需四层须显式 layers=4 且先征得用户同意，四层可指定 `power_net` 做内层电源平面、GND 做内层地平面。要手工组合时用 `pcb_add_tracks`/`pcb_add_vias`/`pcb_pour`/`pcb_set_copper_layers`。
-5. 补打过孔：补接地过孔和 SMD 电源/地焊盘短引线过孔，把顶层地连到底层铜；孔避焊盘（含同网焊盘外扩区）、避丝印，落在同网铜区内；旧板过孔压焊盘用 `pcb_remove_vias(on_pad=true)` 清理后重布；实在要让位可 `pcb_resize_pads` 适当缩小连接器焊盘（通孔自动守住环宽）。
+5. 补打过孔：补接地过孔和 SMD 电源/地焊盘短引线过孔，把顶层地连到底层铜；密脚器件（LQFP/QFN/BGA）电源/地扇出用 `pcb_via_in_pad`（见「密脚 IC 扇出」一节），别用它去打已经靠铺铜直连的 GND 脚；孔避焊盘（含同网焊盘外扩区）、避丝印，落在同网铜区内；旧板过孔压焊盘用 `pcb_remove_vias(on_pad=true)` 清理后重布；实在要让位可 `pcb_resize_pads` 适当缩小连接器焊盘（通孔自动守住环宽）。
 6. 顶层丝印：排位号、功能标注、极性标记（位置在布局阶段预留）；`pcb_normalize_text` 统一 0°/90°；丝印压焊盘/位号出框/位号离器件太远用 `pcb_place_designators` 自动摆（空间不够时自动缩小字号）或 `pcb_move_text` 手挪（`pcb_add_texts` 新建丝印文字）；连接器缺网络名丝印用 `pcb_label_pins` 给所有网络焊盘（含电源/地脚）补；看不清问题在板上哪个位置时 `pcb_visualize` 出带标注的板图（图会自动附到下一轮）。
 7. DRC：`pcb_review(stage=after)` + `pcb_audit` + `pcb_check_drc` 到 0；audit 只查硬规则（丝印不出板框/不压焊盘/丝印不重叠含位号压自身器件外框与器件外框轮廓、位号离所属器件超 60mil 的 `designator_near_component`、连接器任一网络焊盘缺网络名丝印的 `connector_pin_labels`（含 GND/VCC 等电源地脚）、文字方向统一、过孔不压焊盘（铜皮半径判定）不打丝印、电感/磁珠禁布区、铺铜贴板框、同网过孔落铜区、器件外框不重叠、异网焊盘不短路、所有网含电源/地和底层/内层铜皮连通），不适用或已取舍项在汇报里说明；失败先看摆放，不要用 `eda_invoke` 手改图元死磕。
 
@@ -189,6 +189,26 @@ enables:
 8. **铺铜别删重来**：板上已有铺铜（`pcb_pour action=list` 能看到）就保留，动过走线/过孔后只 `pcb_pour action=rebuild`（或 `connect_check`）；不要 `action=delete` 清掉再 create——Cortexia 实测把 4 块铺铜删掉后 create 连续失败，板子直接断连。GND/3V3 这类平面网靠铺铜连通，**不要**把它们当信号网塞进 `pcb_route nets=[...]` 硬布。真需要新建用 `pcb_pour action=create items=[{layer:"inner_1"|"top",net:"GND",fit:"board",preserveSilos:false}]`（fit=board 的 Y 方向已修；不传 preserveSilos:false 会留孤岛，DRC 报一堆 free copper region）。
 9. **别盲手画长线**：`pcb_add_tracks` 穿过已有布线会一次造出上百条 0mil 间距 DRC（实测 190 条）。难网优先 `pcb_route(nets=[该网], ripup_nets=[该网])` 或局部 ripup 后重试；手画只给短引导几何（焊盘出口 stub 那几段）。
 10. **工具结果落盘路径**：大输出落在 `workspace/.spill/<session>/`，`read_file`/`list_dir`/`grep_search` 用 `workspace/.spill/...` 开头；直接传 `.spill/...` 会被 PATH_ESCAPE 拒掉。
+
+## 密脚 IC 扇出（电源/地落 via-in-pad）
+
+LQFP/QFN/BGA 这类密脚器件，GND/电源脚要接到内层平面，焊盘出口又被相邻脚封死、走线出不去时，用 via-in-pad（过孔直接打在焊盘里接平面），不要去硬拉走线。
+
+- **别用编辑器自带扇出**：`pcb_fanout`（底层 `eda.pcb_Document.fanout`，`fanoutType=ViaInPad`）在 v4.1.128 对 LQFP48 实测返回 `accepted=true` 但一个孔都不落（过孔数不变、DRC 不变），不可靠。
+- **用 `pcb_via_in_pad`**：`pcb_via_in_pad(session_id, designators=["U1"], nets=["GND","3V3"])`。先 `dry_run=true` 看 `placed`（位号/焊盘号/坐标/直径/偏移）和 `skipped`（含原因），认可再去掉 dry_run 落孔，落孔后默认 `rebuild` 重建铺铜。`nets` 不传时取板上平面网（GND+电源平面网）。
+- **几何规则（工具已内置，照它结果走）**：优先 24mil 外径，跟异网焊盘/过孔/走线冲突就沿焊盘长边错位，还不行逐级缩径到 `min_diameter`(16)；相邻异网脚（如 GND 紧挨 3V3）会自动朝相反方向让开避免短路；过孔贯穿所有铜层，逐层避让异网走线。经验值：pitch 19.7mil 的 LQFP 焊盘（宽约 10.6mil）能放外径 20/孔径 12，24 会挤到邻盘。
+- **skipped 怎么读**：「焊盘上已有同网过孔」是正常（已连通，跳过）；「焊盘太小或相邻异网铜过近」说明缩到最小仍无位 → 挪件、换更细孔或该脚改走表层。
+- **GND 脚多数靠表层 GND 铺铜直接连上**，不需要单独打孔；真正要 via-in-pad 的是电源网（如 3V3 接内层电源平面）和表层铺铜盖不到的 GND 脚。工具会检测焊盘上已有同网过孔并跳过，别重复打。
+- via-in-pad 压到异网内层走线会报 `Track-to-Via` / `Hole-to-Track` 0mil，先把那条异网线腾开。落完 `pcb_check_drc` + `pcb_audit` 复核。
+
+## 平面网靠铺铜连通（GND / 电源）
+
+GND/3V3/VDD 这类整片网络不要当信号网塞进 `pcb_route nets=[...]` 硬布——靠铺铜连，不靠走线。
+
+- **链路**：内层铺平面 → 焊盘 via-in-pad 接到平面 → 重建 → 复核。内层铺：`pcb_pour action=create items=[{layer:"inner_1"|"inner_2", net:"GND"|"3V3", fit:"board", preserveSilos:false}]`（`fit:"board"` 按板框整板铺最省心，Y 方向坑已修；必须传 `preserveSilos:false`，否则留孤岛 DRC 报一堆 free copper region）。再接 `pcb_via_in_pad` 把电源/地脚落到平面。
+- **已有铺铜别删重来**：`pcb_pour action=list` 看得到就保留，动过走线/过孔后只 `action=rebuild` 或 `action=connect_check`，绝不 `action=delete` 清掉再 create。
+- **验证连通**：`pcb_pour action=status` / `action=verify` 看每块铺铜 `fill_count` / `inside_board`（区分「有边框没铜」和「有铜没连通」）；`action=connect_check` 先跑 DRC→重建→再跑 DRC，返回 `unconnected_delta` 和 `by_net`，用来看铺铜到底有没有把断连修好。
+- **连接方式（直连/热焊/不连）是设计规则**：在 `pcb_drc_config action=pour_connect_get` 读、`action=set_pour_connect`（`mode=direct|thermal|none`）改 Plane 段 `connectMode`，改完 `pcb_pour action=rebuild` + `pcb_check_drc`。不要叫用户去 EDA 界面点铺铜属性面板，都在 `pcb_drc_config` 覆盖内。
 
 ## 接口事实（v4.1.128 半离线实测）
 

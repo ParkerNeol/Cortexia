@@ -2436,6 +2436,251 @@ def _dedupe_vias(vias, existing_keys=None):
     return out
 
 
+# ---------------------------------------------------------------- 密脚扇出：via-in-pad
+
+def _fnum(v, default=0.0) -> float:
+    try:
+        f = float(v)
+        return f if f == f else default  # 过滤 NaN
+    except (TypeError, ValueError):
+        return default
+
+
+def _net_norm(net) -> str:
+    return re.sub(r"[^0-9A-Z]", "", str(net or "").upper())
+
+
+def _net_sig(net) -> tuple:
+    """网络名指纹：数字多重集 + 字母集合，用来把 3.3V / 3V3 / 33V 这类写法归一。"""
+    s = str(net or "").upper()
+    digits = "".join(sorted(ch for ch in s if ch.isdigit()))
+    letters = "".join(sorted(set(ch for ch in s if "A" <= ch <= "Z")))
+    return (digits, letters)
+
+
+def _net_match(net, wanted) -> bool:
+    """网络名宽松匹配：GND/3V3/3.3V/VCC3V3 这类写法差异都认。"""
+    if not wanted:
+        return False
+    n = _net_norm(net)
+    if not n:
+        return False
+    nsig = _net_sig(net)
+    for w in wanted:
+        wn = _net_norm(w)
+        if not wn:
+            continue
+        if n == wn or n in wn or wn in n or nsig == _net_sig(w):
+            return True
+    return False
+
+
+def _seg_hits(cx, cy, a, b, radius):
+    """圆（via 铜盘）到线段的最短距离是否小于 radius。"""
+    return _point_seg_dist(cx, cy, a, b) < radius
+
+
+def via_in_pad(session_id: str, designators=None, nets=None, pads=None,
+               via_hole: float = 12.0, via_diameter=None, min_diameter: float = 16.0,
+               copper_clearance: float = 4.0, hole_gap: float = 8.0,
+               dry_run: bool = False, rebuild: bool = True, data: dict | None = None) -> dict:
+    """给密脚 IC 的电源/地焊盘确定性落 via-in-pad（过孔打在焊盘上，连到内层平面）。
+
+    为什么不用编辑器自带扇出：v4.1.128 上 eda.pcb_Document.fanout(fanoutType=ViaInPad)
+    对 LQFP48 返回 accepted=true 但一个孔都不落（实测过孔数不变），不可靠。这里用几何
+    确定性落孔：先用请求直径，冲突就沿焊盘长边错位，再不行逐级缩径到 min_diameter。
+    相邻异网焊盘（如 GND/3V3 紧挨）会自动朝相反偏移方向让开，避免短路。
+
+    参数：
+      designators  只处理这些器件位号，如 ["U1"]；None 表示全部
+      nets         只处理这些网络的焊盘（宽松匹配），如 ["GND","3V3"]；None 时取板上平面网
+      pads         精确指定 [[位号, 焊盘号], ...]；给了就优先于 designators/nets
+      其它         via_hole 默认 12、via_diameter 默认从 24 起、min_diameter 16、
+                   copper_clearance 4、hole_gap 8（同网过孔孔壁间距）
+    返回 placed/skipped/counts；dry_run 只算不落；rebuild 落孔后重建铺铜。
+    """
+    data = data or snapshot(session_id)
+    if "components" not in (data or {}):
+        return {"ok": False, "error": "读板快照失败: " + str((data or {}).get("error") or data)}
+
+    comps = data.get("components") or []
+    lines = data.get("lines") or []
+    vias = data.get("vias") or []
+
+    # 全板焊盘表（含每个焊盘的矩形与所属位号）
+    all_pads = []
+    for comp in comps:
+        desig = str(comp.get("designator") or "")
+        for p in comp.get("pads") or []:
+            rect = _pad_rect(p)
+            w = rect["maxX"] - rect["minX"]
+            h = rect["maxY"] - rect["minY"]
+            all_pads.append({
+                "designator": desig, "number": str(p.get("number") or ""),
+                "net": p.get("net"), "x": _fnum(p.get("x")), "y": _fnum(p.get("y")),
+                "rect": rect, "w": w, "h": h, "hole": _fnum(p.get("hole")),
+            })
+
+    # 目标焊盘
+    if nets:
+        want_nets = list(nets)
+    else:
+        try:
+            want_nets = list(_plane_nets_for(data) or [])
+        except Exception:  # noqa: BLE001
+            want_nets = []
+    desig_set = {str(d).upper() for d in (designators or [])}
+    pinpoint = None
+    if pads:
+        pinpoint = {(str(a).upper(), str(b)) for a, b in pads}
+
+    targets = []
+    for ap in all_pads:
+        if pinpoint is not None:
+            if (ap["designator"].upper(), ap["number"]) not in pinpoint:
+                continue
+        else:
+            if desig_set and ap["designator"].upper() not in desig_set:
+                continue
+            if not ap["net"]:
+                continue
+            if want_nets and not _net_match(ap["net"], want_nets):
+                continue
+        targets.append(ap)
+
+    if not targets:
+        return {"ok": True, "placed": [], "skipped": [], "counts": {"target": 0},
+                "note": "没有命中目标焊盘（检查 designators/nets/pads）"}
+
+    # 直径候选（从请求值逐级缩到 min）
+    start = _fnum(via_diameter, 24.0) if via_diameter else 24.0
+    min_d = _fnum(min_diameter, 16.0)
+    cand_d = []
+    d = start
+    while d >= min_d - 1e-6:
+        cand_d.append(round(d, 2))
+        d -= 2.0
+    if not cand_d:
+        cand_d = [round(min_d, 2)]
+    cand_d = sorted(set(cand_d), reverse=True)
+
+    # 已存在过孔作为避让对象
+    seen_vias = [{"net": v.get("net"), "x": _fnum(v.get("x")), "y": _fnum(v.get("y")),
+                  "dia": _fnum(v.get("dia"), 24.0), "hole": _fnum(v.get("hole"), 12.0)}
+                 for v in vias]
+
+    def same_net(a, b):
+        return bool(a) and bool(b) and str(a) == str(b)
+
+    def cand_clear(cx, cy, net, dia, hole):
+        r = dia / 2.0
+        # 异网焊盘：圆盘到焊盘矩形 >= r + 间距
+        for ap in all_pads:
+            if ap["net"] and same_net(ap["net"], net):
+                continue  # 同网焊盘允许相邻/重叠
+            if _point_rect_dist((cx, cy), ap["rect"]) < r + copper_clearance - 1e-6:
+                return False
+        # 已有/已落过孔
+        for sv in seen_vias:
+            dist = math.hypot(cx - sv["x"], cy - sv["y"])
+            if sv["net"] and same_net(sv["net"], net):
+                if dist < (hole + sv["hole"]) / 2.0 + hole_gap - 1e-6:
+                    return False
+            else:
+                if dist < r + sv["dia"] / 2.0 + copper_clearance - 1e-6:
+                    return False
+        # 异网走线（过孔贯穿所有铜层，逐层避让）
+        for ln in lines:
+            if ln.get("net") and same_net(ln.get("net"), net):
+                continue
+            a = ln.get("a") or [0, 0]
+            b = ln.get("b") or [0, 0]
+            w = _fnum(ln.get("w"), 8.0)
+            if _point_seg_dist(cx, cy, (_fnum(a[0]), _fnum(a[1])), (_fnum(b[0]), _fnum(b[1]))) < r + w / 2.0 + copper_clearance - 1e-6:
+                return False
+        return True
+
+    placed, skipped = [], []
+    for tp in targets:
+        net = tp["net"]
+        if tp["hole"] > 0:
+            skipped.append({"designator": tp["designator"], "number": tp["number"],
+                            "net": net, "reason": "已是通孔焊盘，无需 via-in-pad"})
+            continue
+        # 焊盘长轴：竖直焊盘沿 Y 偏移，水平焊盘沿 X 偏移
+        if tp["h"] >= tp["w"]:
+            axis, long_half = "y", tp["h"] / 2.0
+        else:
+            axis, long_half = "x", tp["w"] / 2.0
+        # 已有同网过孔落在焊盘范围（含偏移的 via-in-pad）-> 跳过
+        had = False
+        grown = _grow(tp["rect"], 2.0)
+        for sv in seen_vias:
+            if sv["net"] and same_net(sv["net"], net) and _point_rect_dist((sv["x"], sv["y"]), grown) <= 1e-9:
+                had = True
+                break
+        if had:
+            skipped.append({"designator": tp["designator"], "number": tp["number"],
+                            "net": net, "reason": "焊盘上已有同网过孔"})
+            continue
+
+        chosen = None
+        for dia in cand_d:
+            step = dia / 2.0 + copper_clearance + 2.0
+            max_off = max(0.0, long_half - dia / 2.0 - 1.0)
+            offs = [0.0]
+            k = 1
+            while k * step <= max_off + 1e-6 and k <= 8:
+                offs.append(k * step)
+                offs.append(-k * step)
+                k += 1
+            for off in offs:
+                cx = tp["x"] + (off if axis == "x" else 0.0)
+                cy = tp["y"] + (off if axis == "y" else 0.0)
+                if cand_clear(cx, cy, net, dia, via_hole):
+                    chosen = (round(cx, 3), round(cy, 3), dia, round(off, 3))
+                    break
+            if chosen:
+                break
+
+        if not chosen:
+            skipped.append({"designator": tp["designator"], "number": tp["number"], "net": net,
+                            "reason": "焊盘太小或相邻异网铜过近，缩到最小直径仍无位置"})
+            continue
+
+        cx, cy, dia, off = chosen
+        placed.append({"designator": tp["designator"], "number": tp["number"], "net": net,
+                       "x": cx, "y": cy, "dia": dia, "hole": via_hole, "offset": off})
+        seen_vias.append({"net": net, "x": cx, "y": cy, "dia": dia, "hole": via_hole})
+
+    result = {
+        "ok": True,
+        "designators": sorted({p["designator"] for p in placed}),
+        "placed": placed,
+        "skipped": skipped,
+        "counts": {"target": len(targets), "placed": len(placed), "skipped": len(skipped)},
+        "nets": want_nets,
+        "dry_run": bool(dry_run),
+    }
+    if dry_run or not placed:
+        return result
+
+    payload = [{"net": p["net"], "x": p["x"], "y": p["y"], "hole": p["hole"], "dia": p["dia"]}
+               for p in placed]
+    emit = _invoke(session_id, _EMIT % json.dumps({"segs": [], "vias": payload}, ensure_ascii=False), 120000)
+    result["emit"] = emit
+    v = emit if isinstance(emit, dict) else {}
+    result["created"] = v.get("created")
+    result["emit_failed"] = v.get("failed")
+    if rebuild:
+        try:
+            _rebuild(session_id)
+            result["rebuilt"] = True
+        except Exception as exc:  # noqa: BLE001
+            result["rebuilt"] = False
+            result["rebuild_error"] = f"{type(exc).__name__}: {exc}"
+    return result
+
 
 # ---------------------------------------------------------------- 丝印文字 / 位号 / 挖槽
 

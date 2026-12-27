@@ -1805,6 +1805,32 @@ def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
                 opts["task_id"] = tid
             return _attach_backup(_ok(**pcb.clear_routing(sid, **opts)), backup)
 
+        if tool_name == "pcb_via_in_pad":
+            sid = str(args.get("session_id") or "").strip()
+            if not sid:
+                sid, err = _prefer_visible(root, args)
+                if err:
+                    return _fail(err)
+            act = _ensure_pcb_active(_root(ctx), sid)
+            if not act.get("ok"):
+                return _fail("PCB 未就绪或工程里没有 PCB："
+                             + str(act.get("error") or act.get("value") or ""))
+            pcb = _pcb_router(_root(ctx))
+            dry = bool(args.get("dry_run"))
+            backup = None if dry else _pcb_autobackup(root, pcb, act, sid, "pcb_via_in_pad")
+            keys = ("designators", "nets", "pads", "via_hole", "via_diameter",
+                    "min_diameter", "copper_clearance", "hole_gap", "dry_run", "rebuild")
+            opts = {k: args[k] for k in keys if args.get(k) is not None}
+            try:
+                res = pcb.via_in_pad(sid, **opts)
+            except cortexia_abort.Aborted:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                return _fail(f"{type(exc).__name__}: {exc}")
+            if not res.get("ok"):
+                return _fail(str(res.get("error") or res))
+            return _attach_backup(_ok(**res), backup)
+
         if tool_name == "pcb_recreate":
             sid, err = _prefer_visible(root, args)
             if err:
