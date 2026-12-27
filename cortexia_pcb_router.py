@@ -2316,17 +2316,22 @@ def ensure_keepout_regions(session_id: str, boxes: list[dict]) -> dict:
     return _invoke(session_id, _KEEPOUT_REGIONS % json.dumps(boxes), 240000)
 
 
-def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=()):
+def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=(), all_pads=None):
     """给 SMD 的电源/地焊盘加短线和过孔，连到内层平面。
 
     候选过孔必须在板框内（留出过孔半径+间距），避开禁布区、所有焊盘（含同网络）、
     已布的异网走线和过孔。找不到合法落点时跳过该焊盘（不硬塞）。
+
+    pads 只包含要补 stub 的目标焊盘（可由调用方过滤成平面网 SMD 焊盘）；
+    all_pads 用于避让——必须传全板焊盘，否则增量模式会漏掉非平面网焊盘，
+    把过孔塞到别的网络焊盘上（历史 bug：stub 过孔压到 5V 电容焊盘）。
     """
     stubs, vias = [], []
     plane_nets = set(opts.get("plane_nets", ("GND", "VCC3V3")))
     keepouts = opts.get("keepouts") or []
     silk_boxes = opts.get("silk_boxes") or []
     box = opts.get("box")
+    avoid_pads = all_pads if all_pads is not None else pads
     via_r, hole = 12.0, 12.0
     stub_w = 20.0
     inset = via_r + CLEAR
@@ -2338,65 +2343,64 @@ def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=()):
             continue
         w, h = p["w"], p["h"]
         # 过孔不能压任何焊盘：同网络相邻焊盘（连接器一排焊盘）也要避开
-        others = [o for o in pads if o is not p]
+        others = [o for o in avoid_pads if o is not p]
         dist = opts.get("stub_distance", max(h, w) / 2 + 24)
         cands = [(p["x"] + dx * dist, p["y"] + dy * dist)
                  for dx, dy in ((0, 1), (1, 0), (0, -1), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1))]
-        chosen = None
-        for cx, cy in cands:
-            ok = True
+
+        def _site_ok(cx, cy):
             if box and not (box["minX"] + inset <= cx <= box["maxX"] - inset and
                             box["minY"] + inset <= cy <= box["maxY"] - inset):
-                continue
+                return False
             for ko in keepouts:
                 x0, y0, x1, y1 = ko["box"]
                 if x0 <= cx <= x1 and y0 <= cy <= y1:
-                    ok = False
-                    break
-            if not ok:
-                continue
+                    return False
             # 过孔落点避开丝印（位号/值/轮廓），避免过孔打在字上
             for sb in silk_boxes:
                 if (sb["minX"] - inset <= cx <= sb["maxX"] + inset and
                         sb["minY"] - inset <= cy <= sb["maxY"] + inset):
-                    ok = False
-                    break
-            if not ok:
-                continue
+                    return False
             for o in others:
                 if abs(o["x"] - cx) < o["w"] / 2 + via_r + CLEAR and abs(o["y"] - cy) < o["h"] / 2 + via_r + CLEAR:
-                    ok = False
-                    break
+                    return False
                 # 短线从焊盘中心拉到过孔，途经区域不能压到异网焊盘
                 if o is not p:
                     sx0, sx1 = sorted((p["x"], cx))
                     sy0, sy1 = sorted((p["y"], cy))
                     if (sx1 + seg_clear > o["x"] - o["w"] / 2 and sx0 - seg_clear < o["x"] + o["w"] / 2 and
                             sy1 + seg_clear > o["y"] - o["h"] / 2 and sy0 - seg_clear < o["y"] + o["h"] / 2):
-                        ok = False
-                        break
-            if not ok:
-                continue
+                        return False
             for s in avoid_segs:
                 if s.get("net") == p["net"]:
                     continue
                 if _seg_dist(cx, cy, s["a"], s["b"]) < via_r + s.get("w", TRACK) / 2 + CLEAR:
-                    ok = False
-                    break
+                    return False
                 if _seg_seg_dist((p["x"], p["y"]), (cx, cy), tuple(s["a"]), tuple(s["b"])) < seg_clear + s.get("w", TRACK) / 2:
-                    ok = False
-                    break
-            if not ok:
-                continue
+                    return False
             for v in placed_vias:
                 if v.get("net") == p["net"]:
                     continue
                 if math.hypot(v["x"] - cx, v["y"] - cy) < via_r + 12 + CLEAR:
-                    ok = False
-                    break
-            if ok:
+                    return False
+            return True
+
+        chosen = None
+        for cx, cy in cands:
+            if _site_ok(cx, cy):
                 chosen = (cx, cy)
                 break
+        if not chosen:
+            # 固定 8 方向都被挡时，沿环形搜索更远的落点（角度 15°、半径 dist..dist+120）
+            for _rad in range(int(dist), int(dist) + 121, 5):
+                for _adeg in range(0, 360, 15):
+                    cx = p["x"] + math.cos(math.radians(_adeg)) * _rad
+                    cy = p["y"] + math.sin(math.radians(_adeg)) * _rad
+                    if _site_ok(cx, cy):
+                        chosen = (cx, cy)
+                        break
+                if chosen:
+                    break
         if chosen:
             v = {"net": p["net"], "x": round(chosen[0], 1), "y": round(chosen[1], 1), "hole": hole, "dia": via_r * 2}
             vias.append(v)
@@ -2406,6 +2410,28 @@ def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=()):
                           "b": [round(chosen[0], 3), round(chosen[1], 3)],
                           "w": stub_w})
     return stubs, vias
+
+
+def _dedupe_vias(vias, existing_keys=None):
+    """合并同网络、同坐标的重复过孔。
+
+    布线器在多轮/多段落到同一格点时会产生叠在一起的过孔（DRC 会报
+    Hole to Hole 间距不足）。这里按 (net, 四舍五入坐标) 去重，保留第一个；
+    existing_keys 是板上已有过孔的键，落到同一位置的也要丢掉，避免和旧过孔叠孔。
+    """
+    seen = set(existing_keys or ())
+    out = []
+    for v in vias or []:
+        try:
+            key = (str(v.get("net") or ""), round(float(v.get("x")), 1), round(float(v.get("y")), 1))
+        except (TypeError, ValueError):
+            out.append(v)
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(v)
+    return out
 
 
 
@@ -3545,6 +3571,14 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
     _configure(use_4)
     if use_4 and upgrade_blocked:
         use_4 = False
+    # 允许把某些平面网（GND/3V3）当普通信号网布线：从 skip_nets 里挪出来，
+    # 让 A* 把没连上的焊盘接到最近的同网铜皮。用于铺铜没能把焊盘接上、
+    # 又找不到干净 stub 落点的稠密区。
+    route_plane_as_signal = set(_as_net_list(opts.get("route_plane_as_signal")))
+    if route_plane_as_signal:
+        remain = tuple(n for n in opts["plane_nets"] if n not in route_plane_as_signal)
+        opts["plane_nets"] = remain
+        opts["skip_nets"] = remain
     segs, vias, stats, pads, box = _build_router(data, opts)
     failed_nets = [n for n, s in stats.items() if not s["ok"]]
     failures = _failures_from_stats(stats)
@@ -3616,11 +3650,19 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
                      and not _pad_touches_net_copper(p, existing_segs + segs, existing_vias + vias)]
         stubs, pvias = _power_stubs(stub_pads, opts,
                                     avoid_segs=existing_segs + segs,
-                                    avoid_vias=existing_vias + vias)
+                                    avoid_vias=existing_vias + vias,
+                                    all_pads=pads)
     else:
         stubs, pvias = _power_stubs(pads, opts, avoid_segs=segs, avoid_vias=vias)
     segs.extend(stubs)
     vias.extend(pvias)
+    try:
+        _old_vkeys = set() if cleared else {
+            (str(v.get("net") or ""), round(float(v.get("x")), 1), round(float(v.get("y")), 1))
+            for v in (existing_vias or [])}
+    except (TypeError, ValueError):
+        _old_vkeys = set()
+    vias = _dedupe_vias(vias, _old_vkeys)
     emitted = _emit(session_id, segs, vias, opts.get("chunk", 1200))
     stitches = []
     stitch_res = {"created": 0}

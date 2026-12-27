@@ -1828,7 +1828,7 @@ def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
                         "keep_existing", "finish", "auto_adjust_layout",
                         "layout_rounds", "layout_step", "layout_fixed",
                         "net_widths", "net_order", "allow_vias", "power_net",
-                        "node_budget", "net_budget")
+                        "node_budget", "net_budget", "route_plane_as_signal")
                 opts = {k: args[k] for k in keys if args.get(k) is not None}
                 if tid:
                     opts["task_id"] = tid
