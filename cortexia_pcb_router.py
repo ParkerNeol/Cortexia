@@ -122,6 +122,17 @@ def _abort_check(task_id: str | None = None) -> None:
 def _invoke(session_id: str, code: str, timeout_ms: int = 60000) -> dict:
     _abort_check()
     code = _ACTIVATE_PRELUDE + "\n" + code
+    try:
+        import cortexia_eda_mcp as _mcp
+    except Exception:  # noqa: BLE001
+        _mcp = None
+    if _mcp is not None:
+        try:
+            return _mcp.invoke_code(session_id, code, timeout_ms)
+        except Exception as _exc:  # noqa: BLE001
+            if _exc.__class__.__name__ != "McpDown":
+                raise
+            # 常驻 MCP 不可达 -> 回退 spawn
     exe = _exe()
     if not Path(exe).is_file():
         raise RuntimeError(f"找不到 lceda-pro: {exe}")
