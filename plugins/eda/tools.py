@@ -475,7 +475,7 @@ if (!info) throw new Error('当前没有打开的工程');
 const b = (info.data || []).find(x => x.pcb);
 if (!b || !b.pcb) throw new Error('工程里没有 PCB');
 const tab = await eda.dmt_EditorControl.openDocument(b.pcb.uuid);
-await eda.dmt_EditorControl.waitForDocumentReady(tab, 30000);
+await eda.dmt_EditorControl.waitForDocumentReady(tab, 90000);
 try { await eda.dmt_EditorControl.activateDocument(tab); } catch (e) {}
 return { pcb: b.pcb.name, uuid: b.pcb.uuid };
 """
@@ -483,7 +483,7 @@ return { pcb: b.pcb.name, uuid: b.pcb.uuid };
 
 def _ensure_pcb_active(root: Path, sid: str) -> dict:
     """PCB 画布类接口只作用在激活文档上；不先激活会返回内部 null 错误。"""
-    res = _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 60000)
+    res = _invoke_code(root, sid, _PCB_ACTIVATE_JS, {}, 150000)
     if isinstance(res, dict) and res.get("ok") is not False:
         _remember_resource_lock("pcb", res, sid)
     return res
