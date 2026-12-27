@@ -1219,6 +1219,14 @@ PCB_QUERY = """
 const type = String(a.type || '').toLowerCase();
 const out = { items: [], count: 0 };
 const norm = (x) => typeof x === 'string' ? x : ID(x);
+const classes = {
+  component: eda.pcb_PrimitiveComponent, pad: eda.pcb_PrimitivePad, line: eda.pcb_PrimitiveLine,
+  track: eda.pcb_PrimitiveLine, polyline: eda.pcb_PrimitivePolyline, arc: eda.pcb_PrimitiveArc,
+  via: eda.pcb_PrimitiveVia, text: eda.pcb_PrimitiveString, string: eda.pcb_PrimitiveString,
+  pour: eda.pcb_PrimitivePour, region: eda.pcb_PrimitiveRegion, fill: eda.pcb_PrimitiveFill,
+  dimension: eda.pcb_PrimitiveDimension, image: eda.pcb_PrimitiveImage, object: eda.pcb_PrimitiveObject,
+  attribute: eda.pcb_PrimitiveAttribute, poured: eda.pcb_PrimitivePoured
+};
 if (a.net) {
   const arr = (await eda.pcb_Net.getAllPrimitivesByNet(String(a.net))) || [];
   out.items = arr.map(o => Object.assign(dump(o), { id: ID(o) || o.id || o.primitiveId || o.globalIndex }));
@@ -1239,23 +1247,45 @@ if (a.point) {
 }
 if (a.region || a.rect) {
   const r = a.region || a.rect;
-  const left = r.left != null ? Number(r.left) : Number(r.x);
-  const top = r.top != null ? Number(r.top) : Number(r.y);
-  const right = r.right != null ? Number(r.right) : left + Number(r.w || 0);
-  const bottom = r.bottom != null ? Number(r.bottom) : top + Number(r.h || 0);
-  const arr = (await eda.pcb_Document.getPrimitivesInRegion(left, right, top, bottom, !!r.leftToRight)) || [];
-  out.items = arr.map(o => Object.assign(dump(o), { id: ID(o) }));
+  const pick = (...keys) => { for (const k of keys) { if (r[k] != null && r[k] !== '') return Number(r[k]); } return NaN; };
+  const left = pick('left', 'x', 'minX', 'x1');
+  const top = pick('top', 'y', 'minY', 'y1');
+  let right = pick('right', 'maxX', 'x2');
+  let bottom = pick('bottom', 'maxY', 'y2');
+  if (!isFinite(right)) right = left + Number(r.w || r.width || 0);
+  if (!isFinite(bottom)) bottom = top + Number(r.h || r.height || 0);
+  if (![left, top, right, bottom].every(v => isFinite(v))) {
+    throw new Error('区域查询需要 left/top/right/bottom、x/y/w/h 或 minX/minY/maxX/maxY 数值');
+  }
+  let arr = null;
+  try { arr = await eda.pcb_Document.getPrimitivesInRegion(left, right, top, bottom, !!r.leftToRight); } catch (e) { arr = null; }
+  if (!Array.isArray(arr)) {
+    // getPrimitivesInRegion 参数版本不兼容时退回按包围盒过滤，保证区域诊断可用
+    const picked = [];
+    const order = type ? [type] : ['component','pad','line','polyline','arc','via','string','pour','region','fill'];
+    for (const name of order) {
+      const c = classes[name];
+      if (!c || !c.getAll) continue;
+      let all = []; try { all = (await c.getAll()) || []; } catch (e) { continue; }
+      for (const o of all) {
+        let pid = null; try { pid = o.getState_PrimitiveId(); } catch (e) {}
+        if (!pid) continue;
+        let bb = null;
+        try { bb = await eda.pcb_Primitive.getPrimitivesBBox([pid]); } catch (e) {}
+        if (!bb) continue;
+        if (bb.maxX < left || bb.minX > right || bb.maxY < top || bb.minY > bottom) continue;
+        picked.push(Object.assign(dump(o), { id: ID(o), type: name }));
+      }
+    }
+    arr = picked;
+  }
+  out.items = arr.map(o => (o && o.id ? Object.assign({}, o) : Object.assign(dump(o), { id: ID(o) })));
   out.count = out.items.length;
+  const limR = Number(a.limit) || 500;
+  out.truncated = out.count > limR;
+  out.items = out.items.slice(0, limR);
   return out;
 }
-const classes = {
-  component: eda.pcb_PrimitiveComponent, pad: eda.pcb_PrimitivePad, line: eda.pcb_PrimitiveLine,
-  track: eda.pcb_PrimitiveLine, polyline: eda.pcb_PrimitivePolyline, arc: eda.pcb_PrimitiveArc,
-  via: eda.pcb_PrimitiveVia, text: eda.pcb_PrimitiveString, string: eda.pcb_PrimitiveString,
-  pour: eda.pcb_PrimitivePour, region: eda.pcb_PrimitiveRegion, fill: eda.pcb_PrimitiveFill,
-  dimension: eda.pcb_PrimitiveDimension, image: eda.pcb_PrimitiveImage, object: eda.pcb_PrimitiveObject,
-  attribute: eda.pcb_PrimitiveAttribute, poured: eda.pcb_PrimitivePoured
-};
 const names = type ? [type] : ['component','line','polyline','arc','via','string','pour','region','fill','dimension','image','object'];
 const wantIds = a.id ? [a.id] : (Array.isArray(a.ids) ? a.ids.slice() : (a.ids ? [a.ids] : null));
 if (wantIds) {

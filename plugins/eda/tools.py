@@ -640,6 +640,11 @@ def _pcb_router(root: Path):
     return _fresh_module("cortexia_pcb_router", root)
 
 
+# 每会话最近一次已知 DRC 结果（count/passed）。pcb_check_drc 和每次 pcb_route 收尾都会更新，
+# 供 pcb_route 的「回归护栏」比较：增量补布如果让 DRC 变差就自动回滚，避免越补越坏。
+_LAST_DRC: dict[str, dict] = {}
+
+
 def _pcb_render(root: Path):
     mod = _fresh_module("cortexia_pcb_render", root)
     # 渲染模块持有一份 router 引用，router 重载后要让它也指向新模块
@@ -799,6 +804,9 @@ def _pcb_route_finish(ctx, pcb, sid: str, args: dict, result: dict, backup) -> d
     has_drc = callable(getattr(pcb, "_drc_summary", None))
     verify_failed: list[str] = []
     verify_unavailable = False
+    drc_count_after = None
+    drc_passed_after = None
+    regressed_rolled_back = False
     if verify_on and not (has_audit or has_drc):
         warnings.append("当前布线器不支持 pcb_audit / pcb_check_drc 验证，未收集证据")
     elif verify_on:
@@ -862,6 +870,8 @@ def _pcb_route_finish(ctx, pcb, sid: str, args: dict, result: dict, backup) -> d
                         drc_ok = False
                     else:
                         drc_ok = bool(drc_res.get("passed"))
+                    drc_count_after = drc_res.get("count")
+                    drc_passed_after = drc_res.get("passed")
                     evidence.append({
                         "kind": "drc", "source": "pcb_check_drc", "ok": drc_ok,
                         "summary": f"passed={drc_res.get('passed')}; count={drc_res.get('count')}",
@@ -874,6 +884,38 @@ def _pcb_route_finish(ctx, pcb, sid: str, args: dict, result: dict, backup) -> d
                         verify_failed.append("pcb_check_drc:passed=false")
     else:
         warnings.append("verify=false，未运行 pcb_audit / pcb_check_drc")
+
+    # 回归护栏：增量补布（非 clear_existing）且仍有失败网时，如果 DRC 比该会话上次已知更差，
+    # 说明这批补线往拥挤区灌了废线；自动回滚到本次布线前的快照，避免「越补越坏」。
+    if (drc_count_after is not None and failed_nets
+            and not bool(args.get("clear_existing"))
+            and args.get("no_regression_guard") is not True
+            and isinstance(backup, dict) and backup.get("id")):
+        baseline = _LAST_DRC.get(sid) or {}
+        base_count = baseline.get("count")
+        if base_count is not None and drc_count_after > base_count:
+            try:
+                inc = _pcb_incremental(_root(ctx))
+                act2 = _ensure_pcb_active(_root(ctx), sid)
+                key2 = _pcb_key(act2, sid) if act2.get("ok") else ("sid:" + str(sid))
+                rb = inc.revert(_root(ctx), key2, pcb, sid, to=str(backup.get("id")))
+                regressed_rolled_back = bool(rb.get("reverted"))
+                result["regression_guard"] = {
+                    "before": base_count, "after": drc_count_after,
+                    "rolled_back": regressed_rolled_back,
+                    "remaining": rb.get("remaining_changes"),
+                }
+                if regressed_rolled_back:
+                    warnings.append(
+                        f"DRC 从 {base_count} 劣化到 {drc_count_after}，已自动回滚本次补线到布线前")
+                else:
+                    warnings.append(
+                        f"DRC 从 {base_count} 劣化到 {drc_count_after}，回滚未生效，请手动 pcb_rollback")
+            except Exception as exc:  # noqa: BLE001 - 护栏失败不影响结果返回
+                warnings.append(f"回归护栏回滚异常：{type(exc).__name__}: {exc}")
+    # 记录本会话当前已知 DRC（回滚成功则维持回滚后的旧值）
+    if drc_count_after is not None and not regressed_rolled_back:
+        _LAST_DRC[sid] = {"count": drc_count_after, "passed": drc_passed_after}
 
     status = "success"
     err_code = ""
@@ -925,6 +967,17 @@ def _pcb_route_finish(ctx, pcb, sid: str, args: dict, result: dict, backup) -> d
         err_code = "PARTIAL"
         error_msg = "布线已写入，但审计/DRC 验证未完成：" + "；".join(warnings[-2:] or ["验证超时或不可用"])
         next_actions = ["单独运行 pcb_audit 与 pcb_check_drc 确认结果"]
+
+    if regressed_rolled_back:
+        status = "partial"
+        err_code = "REGRESSED_ROLLED_BACK"
+        g = result.get("regression_guard") or {}
+        error_msg = (f"补布使 DRC 从 {g.get('before')} 劣化到 {g.get('after')}，已自动回滚到补布前；"
+                     "同参重试不会变，先换策略（腾焊盘/换层/删挡线/分批）再补")
+        next_actions = [
+            "本次补线已回滚，板子回到补布前状态；不要用同样参数再补",
+            "先 pcb_check_drc 确认当前基线，再针对 local_blocked/congestion 换策略",
+        ]
 
     n_vias = result.get("vias", 0)
     n_segs = result.get("segments", 0)
@@ -1541,6 +1594,8 @@ def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
             res = pcb._drc_summary(sid, limit=max(1, min(limit, 200)))
             if res.get("passed") is None and res.get("error"):
                 return _fail(str(res["error"]))
+            if res.get("count") is not None:
+                _LAST_DRC[sid] = {"count": res.get("count"), "passed": res.get("passed")}
             return _ok(**res)
 
         if tool_name == "pcb_clear_routing":
