@@ -1,0 +1,122 @@
+{
+  "name": "lsp",
+  "version": "0.1.0",
+  "description": "语言服务器（LSP）代码智能：编译/类型诊断、跳转定义、找引用、悬停类型、文档符号大纲。给的是真编译器/类型检查器的判断，定位 bug 比 grep 准",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "lsp_status",
+      "description": "查看本机各语言可用的 LSP 服务器（python/c/cpp/typescript/javascript/rust/go）以及正在运行的客户端。调用任何 lsp_ 工具前先确认对应语言有没有服务器。",
+      "input_schema": {"type": "object", "properties": {}, "required": []},
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 5000,
+      "cancelable": true
+    },
+    {
+      "name": "lsp_diagnostics",
+      "description": "拿一个文件的编译/类型/lint 诊断（来自语言服务器），按严重度排序，带 file:line:col、消息、来源。改完代码想确认有没有报错、或定位一处改动引入的问题时用，比 execute_command 跑构建快且细到行。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "工作区内文件路径"}
+        },
+        "required": ["path"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
+    },
+    {
+      "name": "lsp_definition",
+      "description": "跳到某位置符号的定义。line/column 都是 1-based（跟 grep、review 的 file:line 一致）。要查「这个函数/变量在哪定义」时用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "工作区内文件路径"},
+          "line": {"type": "integer", "description": "行号，1-based", "minimum": 1},
+          "column": {"type": "integer", "description": "列号，1-based", "minimum": 1}
+        },
+        "required": ["path", "line", "column"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
+    },
+    {
+      "name": "lsp_references",
+      "description": "找某位置符号的所有引用（默认含声明）。改一个函数/类型前想知道谁在用、改完影响面多大时用。line/column 1-based。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "工作区内文件路径"},
+          "line": {"type": "integer", "description": "行号，1-based", "minimum": 1},
+          "column": {"type": "integer", "description": "列号，1-based", "minimum": 1},
+          "include_declaration": {"type": "boolean", "description": "是否包含声明本身，默认 true"}
+        },
+        "required": ["path", "line", "column"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
+    },
+    {
+      "name": "lsp_hover",
+      "description": "取某位置符号的悬停信息：类型签名、docstring、文档。想知道一个变量/函数到底是什么类型、参数含义时用。line/column 1-based。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "工作区内文件路径"},
+          "line": {"type": "integer", "description": "行号，1-based", "minimum": 1},
+          "column": {"type": "integer", "description": "列号，1-based", "minimum": 1}
+        },
+        "required": ["path", "line", "column"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
+    },
+    {
+      "name": "lsp_symbols",
+      "description": "列出一个文件的符号大纲（类/函数/方法/变量及其行号）。快速了解一个陌生文件的结构时用，比通读省事。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "工作区内文件路径"}
+        },
+        "required": ["path"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 30000,
+      "cancelable": true,
+      "cost_hint": "normal"
+    },
+    {
+      "name": "lsp_stop",
+      "description": "关闭所有正在运行的语言服务器客户端，释放进程。一般不需要手动调；排查残留进程时用。",
+      "input_schema": {"type": "object", "properties": {}, "required": []},
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 15000,
+      "cancelable": true,
+      "verify": {"kind": "none", "reason": "只关闭语言服务器客户端进程，无落盘产物可验证"}
+    }
+  ]
+}

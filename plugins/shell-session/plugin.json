@@ -1,0 +1,124 @@
+{
+  "name": "shell-session",
+  "version": "0.1.0",
+  "description": "持久交互式 shell 会话：起一个常驻进程，分多次写 stdin、读增量输出，用 REPL/调试器/开发服务器/需要保留 cwd 和环境的场景",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "shell_open",
+      "description": "开一个持久 shell 会话，进程在两次工具调用之间一直挂着。command 非空时把该命令跑起来（例如 npm run dev、python -i）；command 留空时起一个交互式 shell，之后用 shell_write 一条条喂命令，cwd/环境变量/REPL 变量在会话内保留。返回 session_id 和这段时间的输出。只在一次性命令够用时别用它，用 execute_command。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "要长期运行或交互的命令；留空则起交互式 shell"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "工作目录（工作区内），默认工作区根"
+          },
+          "shell": {
+            "type": "string",
+            "description": "指定 shell（bash/cmd/pwsh 或绝对路径），默认 Git Bash（没有则 cmd）"
+          },
+          "env": {
+            "type": "object",
+            "description": "追加的环境变量",
+            "additionalProperties": {"type": "string"}
+          },
+          "yield_ms": {
+            "type": "integer",
+            "description": "启动后先等多少毫秒再返回当前输出，默认 1000，最大 30000",
+            "minimum": 0,
+            "maximum": 30000
+          }
+        },
+        "required": []
+      },
+      "risk": "high",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "long_running": true,
+      "cost_hint": "minutes",
+      "progress": true,
+      "verify": {"kind": "self"}
+    },
+    {
+      "name": "shell_write",
+      "description": "往已打开的持久会话写 stdin（会补换行由调用方自己给，例如写 \"ls\\n\"），然后等 yield_ms 收新输出。常用于给 REPL 敲下一条、给需要确认的程序应答、往常驻 shell 里执行命令。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string", "description": "shell_open 返回的会话 id"},
+          "chars": {"type": "string", "description": "要写入 stdin 的内容，需要换行时自己带 \\n"},
+          "yield_ms": {
+            "type": "integer",
+            "description": "写入后等多少毫秒收输出，默认 250，最大 30000",
+            "minimum": 0,
+            "maximum": 30000
+          }
+        },
+        "required": ["session_id", "chars"]
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "verify": {"kind": "self"}
+    },
+    {
+      "name": "shell_read",
+      "description": "读持久会话自上次读取以来新产生的输出（不写 stdin）。用来观察开发服务器日志、轮询长任务的进展。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string", "description": "会话 id"},
+          "yield_ms": {
+            "type": "integer",
+            "description": "最多等多少毫秒收输出，默认 250，最大 30000",
+            "minimum": 0,
+            "maximum": 30000
+          }
+        },
+        "required": ["session_id"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 35000,
+      "cancelable": true
+    },
+    {
+      "name": "shell_close",
+      "description": "关闭持久会话，杀掉整个进程树。会话用完务必关掉，避免占着上限或残留进程。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string", "description": "会话 id"}
+        },
+        "required": ["session_id"]
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 20000,
+      "cancelable": true,
+      "verify": {"kind": "self"}
+    },
+    {
+      "name": "shell_list",
+      "description": "列出当前活着的持久会话，带状态、命令、cwd、存活时长。排查残留会话时用。",
+      "input_schema": {"type": "object", "properties": {}, "required": []},
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 5000,
+      "cancelable": true
+    }
+  ]
+}
