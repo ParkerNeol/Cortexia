@@ -123,6 +123,7 @@ def run_subagent(
     execute_tool,
     run_loop,
     max_steps: int = DEFAULT_SUBAGENT_STEPS,
+    task_id: str = "",
     on_event=None,
 ) -> SubagentResult:
     """跑一个只读子代理，返回摘要。
@@ -130,6 +131,7 @@ def run_subagent(
     execute_tool(name, input) -> dict：复用主循环的工具执行器，
     但只允许只读工具（由调用方保证白名单）。
     run_loop：主循环的 run_tool_loop 函数，避免跨模块导入带连字符的文件名。
+    task_id：可选中止 token（swarm worker 用它做真实停止），透传给 run_tool_loop。
     on_event：可选的进度回调，原样透传给子代理的工具循环。
     """
     from cortexia_workspace_tools import tool_schemas
@@ -141,6 +143,13 @@ def run_subagent(
     max_steps = _clamp_steps(max_steps)
     tools = tool_schemas(READ_ONLY_TOOLS)
 
+    # session_id 留空：子代理是内部一次性任务，压缩走纯摘要，
+    # 绝不把内部任务的笔记写进用户的会话记忆，避免跨任务串记忆。
+    # task_id 只在非空时才透传——普通调研子代理没有中止 token，
+    # 保持老调用形状，兼容不接受 task_id 的 run_loop 实现。
+    loop_kwargs = dict(max_steps=max_steps, session_id="", on_event=on_event)
+    if task_id:
+        loop_kwargs["task_id"] = task_id
     try:
         summary, trace = run_loop(
             cfg,
@@ -148,9 +157,7 @@ def run_subagent(
             task,
             tools,
             execute_tool,
-            max_steps=max_steps,
-            session_id="subagent",
-            on_event=on_event,
+            **loop_kwargs,
         )
     except Exception as exc:
         return SubagentResult(ok=False, summary="", steps=0, error=f"子代理执行失败: {exc}")

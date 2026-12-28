@@ -2119,6 +2119,12 @@ def run_tool_loop(
     hardware_flow = (False if background else _is_hardware_design_task(user_prompt))
     hw_continuations = 0
     hw_cont_limit = int(loop_cfg.get("hardware_continuations", HW_CONTINUATION_SLICES))
+    # 收益递减续写（学习 CC tokenBudget）：配置了 char_budget 时启用，按累计输出
+    # 字符是否还在增长决定续写还是停，替代纯粹的"硬件续几段"。
+    char_budget = int(task_budget.get("char_budget")
+                      or loop_cfg.get("char_budget") or 0)
+    budget_tracker = new_budget_tracker()
+    output_chars = 0
     if hardware_flow:
         # 硬件流程要串起选型/建工程/放置/排版/布线/导出，额度要够一整块板的完整流程
         max_calls = max(max_calls, int(loop_cfg.get("hardware_max_tool_calls")
@@ -2160,7 +2166,20 @@ def run_tool_loop(
     step = 0
     while True:
         if step >= max_steps:
-            # 步数用尽：硬件流程还没做完就从剩余额度里续一段，继续循环
+            # 步数用尽：先看收益递减续写（配置了 char_budget 时），
+            # 否则退回硬件流程的固定续段。
+            if char_budget > 0:
+                decision, binfo = check_budget(budget_tracker, char_budget, output_chars)
+                if decision == "continue":
+                    max_calls += HW_CONTINUATION_CALLS
+                    max_steps += HW_CONTINUATION_STEPS
+                    budget_warned = False
+                    messages.append({"role": "user", "content": binfo.get("nudge") or ""})
+                    continue
+                _emit({"type": "phase", "phase": "budget_stop",
+                       "detail": f"预算约 {binfo.get('pct', 0)}%"
+                                 + ("，收益递减" if binfo.get("diminishing") else "")})
+                break
             if hardware_flow and hw_continuations < hw_cont_limit:
                 hw_continuations += 1
                 max_calls += HW_CONTINUATION_CALLS
@@ -2198,7 +2217,10 @@ def run_tool_loop(
             except Exception:
                 pass
         messages = _clear_old_tool_results(messages)
-        messages = _compact_tool_messages(cfg, messages)
+        _pre_compact_chars = _messages_chars(messages)
+        messages = _compact_tool_messages(cfg, messages, session_id=session_id)
+        if _messages_chars(messages) < _pre_compact_chars:
+            _post_compact_cleanup(repeat_counts)
         try:
             import cortexia_llm_meter as _lm
 
@@ -2225,6 +2247,7 @@ def run_tool_loop(
                     _lm.set_stage(previous_stage)
                 except Exception:
                     pass
+        output_chars += len(text or "")
         if error:
             return f"ERROR: {error}", trace
         if not calls:
@@ -2796,16 +2819,22 @@ def _clear_old_tool_results(messages: list) -> list:
     return out if changed else messages
 
 
-def _compact_tool_messages(cfg: dict, messages: list) -> list:
+def _compact_tool_messages(cfg: dict, messages: list, session_id: str = "") -> list:
     """工具循环内压缩：超预算时把旧段折叠成一条结构化摘要。
 
     保留第一条用户消息（原始任务）和最近若干条消息，中间部分交给 LLM 摘要。
-    摘要失败时退回无模型的工具结果裁剪，保证循环不中断。
+    有 session_id 时优先走"会话记忆驱动"压缩（摘要写回会话笔记，可复用）；
+    否则退回一次性整段摘要。摘要失败时退回无模型的工具结果裁剪，保证循环不中断。
     """
     if _messages_chars(messages) <= TOOL_LOOP_CONTEXT_BUDGET:
         return messages
     if len(messages) <= TOOL_LOOP_RETAIN_MESSAGES + 2:
         return messages
+
+    if session_id:
+        noted = _compact_with_notes(cfg, messages, session_id)
+        if noted is not None and _messages_chars(noted) < _messages_chars(messages):
+            return noted
 
     head = messages[:1]
     tail = messages[-TOOL_LOOP_RETAIN_MESSAGES:]
@@ -2831,7 +2860,7 @@ def _compact_tool_messages(cfg: dict, messages: list) -> list:
     if not summary or summary.startswith("ERROR:"):
         # 摘要不可用：至少把旧工具结果裁剪到预算内
         middle = [_prune_message(item) for item in middle]
-        return head + middle + tail
+        return _drop_orphan_tools(head + middle + tail)
 
     checkpoint = {
         "role": "user",
@@ -2841,7 +2870,7 @@ def _compact_tool_messages(cfg: dict, messages: list) -> list:
             f"<compacted-summary>\n{summary.strip()}\n</compacted-summary>"
         ),
     }
-    return head + [checkpoint] + tail
+    return _drop_orphan_tools(head + [checkpoint] + tail)
 
 
 def _render_transcript(messages: list) -> str:
@@ -2872,6 +2901,153 @@ def _prune_message(item: dict) -> dict:
         + content[-1_000:]
     )
     return pruned
+
+
+_COMPACT_NOTES_MERGE = """把下面这段即将从上下文里丢弃的对话，合并进已有的会话笔记，输出完整笔记。
+已有的会话笔记是更早阶段累积的结论，必须保留；用新对话更新它。
+
+已有笔记：
+{previous}
+
+即将丢弃的对话：
+{transcript}
+
+输出更新后的完整笔记，固定四节（每节用短条目，空的写 (none)）：
+## 目标与当前进展
+## 用户明确要求与纠正
+## 已确认的事实与结论
+## 未决问题与下一步
+
+规则：
+- 保留确切的文件路径、命令、错误原文、标识符、数值。
+- 用户明确纠正过的东西必须保留，写清楚"不要做什么"。
+- 只根据材料整理，不要编。
+- 不要提到"压缩""丢弃"这类过程本身。
+- 只输出笔记，不要调用工具。"""
+
+
+def _compact_with_notes(cfg: dict, messages: list, session_id: str) -> list | None:
+    """会话记忆驱动的压缩：把中段并入会话笔记，用累积笔记当压缩摘要。
+
+    相比纯 LLM 一次性重摘要，摘要结果写回会话笔记，变成可复用/可注入/可恢复的
+    记忆，而不是丢掉。失败返回 None，由调用方退回旧的整段摘要逻辑。
+    """
+    if not session_id:
+        return None
+    head = messages[:1]
+    tail = messages[-TOOL_LOOP_RETAIN_MESSAGES:]
+    middle = messages[1:-TOOL_LOOP_RETAIN_MESSAGES]
+    if not middle:
+        return None
+    try:
+        import cortexia_session_memory as _sm
+
+        previous = _sm.load(session_id) or "(none)"
+    except Exception:
+        return None
+    transcript = _render_transcript(middle)
+    prompt = _COMPACT_NOTES_MERGE.format(
+        previous=previous[-2400:], transcript=transcript)
+    notes = ""
+    try:
+        import cortexia_llm_ops as _llm_ops
+
+        notes = _llm_ops.call_operation(
+            "chat.compact", "你是一个会话笔记整理器。", prompt) or ""
+        if not notes or notes.startswith("ERROR:"):
+            notes = call_llm_with_failover(
+                cfg, "你是一个会话笔记整理器。", prompt)
+    except Exception:
+        notes = ""
+    if not notes or notes.startswith("ERROR:"):
+        return None
+    try:
+        _sm.save_raw(session_id, notes)
+    except Exception:
+        pass
+    checkpoint = {
+        "role": "user",
+        "content": (
+            "这是本会话到目前为止累积的进展笔记，压缩了先前一段对话。"
+            "把其中的内容当作已确立的背景，直接在此基础上继续，不要复述它。\n\n"
+            f"<session-notes>\n{notes.strip()}\n</session-notes>"
+        ),
+    }
+    return _drop_orphan_tools(head + [checkpoint] + tail)
+
+
+# 收益递减续写：没到预算且不在打转就继续，打转就停（学习 CC 的 tokenBudget）。
+BUDGET_COMPLETION_PCT = 0.9
+BUDGET_DIMINISH_CHARS = 500
+
+
+def _drop_orphan_tools(messages: list) -> list:
+    """删掉找不到对应 assistant tool_calls 的 tool 消息。
+
+    压缩边界可能把 assistant(tool_calls) 留在被折叠的中段、把它的 tool 结果留在尾部，
+    形成 orphan tool_result，OpenAI/Anthropic 都会报错。这里从前往后扫，保证每条
+    tool 消息的 tool_call_id 都能在前面找到声明，否则丢弃该条。
+    """
+    declared: set[str] = set()
+    out: list = []
+    for m in messages:
+        role = m.get("role")
+        if role == "assistant":
+            for c in m.get("tool_calls") or []:
+                cid = c.get("id")
+                if cid:
+                    declared.add(cid)
+            out.append(m)
+        elif role == "tool":
+            if m.get("tool_call_id") in declared:
+                out.append(m)
+            # else：孤儿 tool 结果，丢弃
+        else:
+            out.append(m)
+    return out
+
+
+def new_budget_tracker() -> dict:
+    return {"continuations": 0, "last": 0, "last_delta": 0}
+
+
+def check_budget(tracker: dict, budget_chars: int, turn_chars: int) -> tuple[str, dict]:
+    """判断是否继续续写。
+
+    返回 ("continue", {"pct", "nudge"}) 或 ("stop", {"diminishing", "pct"})。
+    预算 <= 0 一律 stop（不启用续写）。
+    """
+    if not budget_chars or budget_chars <= 0:
+        return "stop", {"diminishing": False, "pct": 0}
+    pct = int(round(turn_chars / budget_chars * 100))
+    delta = turn_chars - int(tracker.get("last") or 0)
+    diminishing = (
+        int(tracker.get("continuations") or 0) >= 3
+        and delta < BUDGET_DIMINISH_CHARS
+        and int(tracker.get("last_delta") or 0) < BUDGET_DIMINISH_CHARS
+    )
+    if not diminishing and turn_chars < budget_chars * BUDGET_COMPLETION_PCT:
+        tracker["continuations"] = int(tracker.get("continuations") or 0) + 1
+        tracker["last"] = turn_chars
+        tracker["last_delta"] = delta
+        nudge = (
+            f"上下文预算已用到约 {pct}%，还有余量。任务没做完就继续做，"
+            "不要停在这里汇报，也不要问用户要不要继续。"
+        )
+        return "continue", {"pct": pct, "nudge": nudge}
+    return "stop", {"diminishing": diminishing, "pct": pct}
+
+
+def _post_compact_cleanup(repeat_counts: dict) -> None:
+    """压缩后清理按消息/工具调用序列索引的状态。
+
+    只清与"最近几步连续相同调用"相关的计数——压缩把消息段折叠后，跨越压缩边界的
+    连续重复统计不再成立。停滞/质量看门狗衡量的是行为，不依赖消息 id，故意不清。
+    """
+    try:
+        repeat_counts.clear()
+    except Exception:
+        pass
 
 
 def _result_failed(result) -> bool:

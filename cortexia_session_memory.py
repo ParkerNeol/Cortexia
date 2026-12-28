@@ -204,6 +204,26 @@ def update(session_id: str, history: list, call_llm,
             _updating.discard(key)
 
 
+def save_raw(session_id: str, notes: str,
+             root: str | Path | None = None) -> bool:
+    """直接落盘一份已整理好的笔记（不走门控、不调 LLM）。
+
+    给上下文压缩用：把压缩时产出的累积笔记写回会话笔记文件，这样压缩摘要
+    本身成为可复用、可注入、可恢复的会话记忆，而不是一次性的丢弃摘要。
+    """
+    text = _clean_notes(notes or "")
+    if not text:
+        return False
+    _write_atomic(notes_path(session_id, root), text + "\n")
+    stamp = datetime.now().isoformat(timespec="seconds")
+    state = _read_state(root)
+    entry = (state.get("sessions") or {}).get(_safe(session_id)) or {}
+    entry["updated_at"] = stamp
+    state.setdefault("sessions", {})[_safe(session_id)] = entry
+    _write_state(state, root)
+    return True
+
+
 def context(session_id: str, root: str | Path | None = None,
             max_chars: int = 900) -> str:
     """注入用的短版本：只在中途笔记存在且非空时返回。"""

@@ -68,7 +68,8 @@ from cortexia_skills import (
     skill_catalog_prompt,
 )
 from cortexia_plugins import plugin_tool_schemas
-from cortexia_subagent import SUBAGENT_TOOL_SCHEMA, normalize_tasks, run_subagents_parallel
+from cortexia_subagent import READ_ONLY_TOOLS, SUBAGENT_TOOL_SCHEMA, normalize_tasks, run_subagent, run_subagents_parallel
+from cortexia_code_review import REVIEW_TOOL_SCHEMA
 import cortexia_outbox as proactive_outbox
 import cortexia_schedule as proactive_schedule
 from router import (
@@ -786,6 +787,106 @@ EAGER_PLUGIN_TOOLS = {
     "task_complete", "task_verify", "task_block", "task_cancel", "task_note",
     "task_evidence", "task_milestone", "task_report", "task_list",
 }
+
+
+# 多代理协调骨架（in-process swarm）工具。默认不启用，config.swarm.enabled=true 才进工具表。
+SWARM_TOOL_SCHEMAS = [
+    {
+        "name": "swarm_board_create",
+        "description": "建一个多代理任务板。之后 worker 和任务卡都挂在这块板下。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "任务板名，如 auth-fix"},
+                "lead": {"type": "string", "description": "协调者名字，默认 team-lead"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "swarm_worker_spawn",
+        "description": "起一个常驻 worker 线程（只读子代理），它会自动去任务板抢活、跑完写回结果。worker 名字在板内唯一。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "board": {"type": "string", "description": "任务板名"},
+                "name": {"type": "string", "description": "worker 名字，如 researcher"},
+                "initial_prompt": {"type": "string", "description": "可选的第一个任务，留空则直接待命抢任务"},
+            },
+            "required": ["board", "name"],
+        },
+    },
+    {
+        "name": "swarm_worker_stop",
+        "description": "停一个正在运行的 worker。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "board": {"type": "string"},
+                "name": {"type": "string"},
+            },
+            "required": ["board", "name"],
+        },
+    },
+    {
+        "name": "swarm_task_add",
+        "description": "往任务板加一张任务卡。blocked_by 填依赖的任务 id，依赖没过 worker 领不到。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "board": {"type": "string"},
+                "subject": {"type": "string", "description": "任务标题（一句话）"},
+                "description": {"type": "string", "description": "自包含的完整规格：文件路径、要改什么、done 的标准"},
+                "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "依赖的任务 id 列表"},
+            },
+            "required": ["board", "subject"],
+        },
+    },
+    {
+        "name": "swarm_task_list",
+        "description": "列任务板上的任务卡，可按 status / owner 过滤。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "board": {"type": "string"},
+                "status": {"type": "string", "description": "pending|in_progress|completed"},
+                "owner": {"type": "string"},
+            },
+            "required": ["board"],
+        },
+    },
+    {
+        "name": "swarm_send",
+        "description": "给某个 worker 发消息（to 写 worker 名字），或 to=* 广播给全体。",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "board": {"type": "string"},
+                "to": {"type": "string", "description": "worker 名字或 *"},
+                "message": {"type": "string"},
+            },
+            "required": ["board", "to", "message"],
+        },
+    },
+    {
+        "name": "swarm_collect",
+        "description": "收取 worker 回报：未读消息 + 已完成任务的结果。协调者用它汇总各 worker 的产出。",
+        "input_schema": {
+            "type": "object",
+            "properties": {"board": {"type": "string"}},
+            "required": ["board"],
+        },
+    },
+    {
+        "name": "swarm_status",
+        "description": "看任务板全貌：任务计数 + 每个 worker 的运行状态。",
+        "input_schema": {
+            "type": "object",
+            "properties": {"board": {"type": "string"}},
+            "required": ["board"],
+        },
+    },
+]
 
 
 def _search_deferred_tools(query: str, registry: dict, max_results: int = 5) -> list:
@@ -2164,10 +2265,14 @@ def _process_chat_inner(message: str, history: list | None = None,
                     result = {"approved": approved, "feedback": feedback, "ok": approved}
             elif name == "subagent":
                 result = _run_subagent_tool(tool_input)
+            elif name == "code_review":
+                result = _run_review_tool(tool_input)
             elif name == "vision_assist":
                 result = _run_vision_assist(tool_input)
             elif name in MQTT_TOOL_NAMES:
                 result = _run_mqtt_tool(name, tool_input)
+            elif name.startswith("swarm_"):
+                result = _run_swarm_tool(name, tool_input)
             else:
                 # 模型可能直接调用一个还没加载的插件工具；执行层兜底加载，
                 # 避免它搜过一次之后又原样调用导致死路。
@@ -2273,6 +2378,168 @@ def _process_chat_inner(message: str, history: list | None = None,
                 "ok": any(res["ok"] for res in results),
             }
 
+        def _run_review_tool(tool_input: dict) -> dict:
+            """代码评审子代理：采集工作区改动，跑只读评审子代理，返回结构化 findings。"""
+            nonlocal subagent_depth
+            if subagent_depth >= 1:
+                return {"ok": False, "error": "子代理不能再开子代理"}
+            try:
+                from cortexia_review import (
+                    collect_git_diff,
+                    render_review_markdown,
+                    run_review,
+                    summary_line,
+                )
+            except Exception as exc:
+                return {"ok": False, "error": f"review 模块不可用: {exc}"}
+
+            base = str(tool_input.get("base") or "HEAD").strip() or "HEAD"
+            intent = str(tool_input.get("intent") or "").strip()
+            try:
+                max_steps = int(tool_input.get("max_steps") or 20)
+            except (TypeError, ValueError):
+                max_steps = 20
+            max_steps = max(4, min(max_steps, 40))
+
+            diff, files, err = collect_git_diff(VAULT_DIR, base=base)
+            if err:
+                return {"ok": False, "error": err}
+            if not (diff or "").strip():
+                return {"ok": True, "summary": "没有可评审的改动（diff 为空）",
+                        "findings": [], "files": 0}
+
+            subagent_depth += 1
+            try:
+                sub_perm = ToolPermission("readonly", permission.approver)
+                sub_ctx = WorkspaceToolContext(VAULT_DIR, sub_perm,
+                                               session_id=session_id, task_id=task_id)
+                review_tools = tool_schemas(READ_ONLY_TOOLS)
+
+                def _execute(tname: str, args: dict) -> dict:
+                    return sub_ctx.execute_one(tname, args)
+
+                def _runner(system_prompt: str, user_prompt: str) -> str:
+                    summary, _trace = cx.run_tool_loop(
+                        cfg, system_prompt, user_prompt, review_tools, _execute,
+                        max_steps=max_steps, session_id="",
+                    )
+                    return summary or ""
+
+                try:
+                    out = run_review(diff, files, _runner, cwd=VAULT_DIR, user_intent=intent)
+                except Exception as exc:
+                    out = {"error": f"评审执行失败: {exc}"}
+            finally:
+                subagent_depth -= 1
+
+            if not isinstance(out, dict) or "result" not in out:
+                err = out.get("error") if isinstance(out, dict) else "评审执行异常"
+                return {"ok": False, "error": err or "评审执行异常"}
+            res = out["result"]
+            payload = {
+                "ok": True,
+                "summary": summary_line(res),
+                "verdict": res.display_verdict,
+                "markdown": render_review_markdown(res),
+                "findings": res.to_dict()["findings"],
+                "files": len(files),
+                "parsed_mode": res.parsed_mode,
+            }
+            if out.get("paths"):
+                payload["saved"] = out["paths"]
+            return payload
+
+        def _run_swarm_tool(name: str, tool_input: dict) -> dict:
+            try:
+                import cortexia_swarm as _sw
+                import cortexia_swarm_worker as _sww
+            except Exception as exc:
+                return {"ok": False, "error": f"swarm 模块不可用: {exc}"}
+            board = str(tool_input.get("board") or "main")
+            # 用任务板真实的 lead，而不是硬编码 team-lead（create_board 允许自定义 lead）
+            try:
+                _lead = str((_sw.get_board(board, VAULT_DIR) or {}).get("lead") or "team-lead")
+            except Exception:
+                _lead = "team-lead"
+
+            if name == "swarm_board_create":
+                bname = str(tool_input.get("name") or "").strip()
+                if not bname:
+                    return {"ok": False, "error": "name 不能为空"}
+                lead = str(tool_input.get("lead") or "team-lead")
+                return {"ok": True, "board": _sw.create_board(bname, lead=lead, root=VAULT_DIR)}
+
+            if name == "swarm_task_add":
+                subject = str(tool_input.get("subject") or "").strip()
+                if not subject:
+                    return {"ok": False, "error": "subject 不能为空"}
+                t = _sw.add_task(
+                    board, subject,
+                    description=str(tool_input.get("description") or ""),
+                    blocked_by=[str(x) for x in (tool_input.get("blocked_by") or [])],
+                    root=VAULT_DIR)
+                return {"ok": True, "task": t}
+
+            if name == "swarm_task_list":
+                ts = _sw.list_tasks(board,
+                                    status=str(tool_input.get("status") or ""),
+                                    owner=str(tool_input.get("owner") or ""),
+                                    root=VAULT_DIR)
+                return {"ok": True, "tasks": ts, "count": len(ts)}
+
+            if name == "swarm_send":
+                to = str(tool_input.get("to") or "").strip()
+                text = str(tool_input.get("message") or "")
+                if not to:
+                    return {"ok": False, "error": "to 不能为空"}
+                if to == "*":
+                    return {"ok": True, "broadcast_to": _sw.broadcast(board, _lead, text, root=VAULT_DIR)}
+                _sw.send(board, _lead, to, text, root=VAULT_DIR)
+                return {"ok": True, "to": to}
+
+            if name == "swarm_collect":
+                msgs = _sw.drain(board, _lead, root=VAULT_DIR)
+                done = [t for t in _sw.list_tasks(board, status="completed", root=VAULT_DIR)
+                        if t.get("result")]
+                return {"ok": True, "messages": msgs, "completed_tasks": done}
+
+            if name == "swarm_status":
+                counts: dict = {}
+                for t in _sw.list_tasks(board, root=VAULT_DIR):
+                    counts[t.get("status")] = counts.get(t.get("status"), 0) + 1
+                return {"ok": True, "board": _sw.get_board(board, VAULT_DIR),
+                        "task_counts": counts, "workers": _sww.worker_status(board, VAULT_DIR)}
+
+            if name == "swarm_worker_spawn":
+                wname = str(tool_input.get("name") or "").strip()
+                if not wname:
+                    return {"ok": False, "error": "worker name 不能为空"}
+                initial = str(tool_input.get("initial_prompt") or "")
+
+                def _make_turn():
+                    turn_token = f"swarm:{_sw._safe(board)}:{_sw._safe(wname)}"
+
+                    def _turn(prompt: str) -> str:
+                        sub_perm = ToolPermission("readonly", permission.approver)
+                        sub_ctx = WorkspaceToolContext(
+                            VAULT_DIR, sub_perm, session_id=session_id, task_id=task_id)
+
+                        def _exec(tool_name: str, args: dict) -> dict:
+                            return sub_ctx.execute_one(tool_name, args)
+
+                        res = run_subagent(prompt, cfg, _exec, cx.run_tool_loop,
+                                           task_id=turn_token)
+                        return res.summary if res.ok else ("ERROR: " + (res.error or "worker 失败"))
+                    return _turn
+
+                return _sww.spawn_worker(wname, board, _make_turn(), initial_prompt=initial,
+                                         lead=_lead, root=VAULT_DIR)
+
+            if name == "swarm_worker_stop":
+                return _sww.stop_worker(str(tool_input.get("name") or ""), board, root=VAULT_DIR)
+
+            return {"ok": False, "error": f"未知 swarm 工具: {name}"}
+
         loop_tools = list(tools)
         if tools:
             if skills:
@@ -2284,6 +2551,13 @@ def _process_chat_inner(message: str, history: list | None = None,
             if permission.plan_mode:
                 loop_tools.append(EXIT_PLAN_MODE_TOOL)
             loop_tools.append(SUBAGENT_TOOL_SCHEMA)
+            loop_tools.append(REVIEW_TOOL_SCHEMA)
+            # 多代理协调骨架：默认不启用，config.swarm.enabled=true 才进工具表
+            try:
+                if bool((cfg.get("swarm") or {}).get("enabled")):
+                    loop_tools.extend(SWARM_TOOL_SCHEMAS)
+            except Exception:
+                pass
             # MQTT 已连接时才把收发工具交给模型：没连上时给工具只会诱发无效调用
             if _mqtt().status().get("connected"):
                 loop_tools.extend(MQTT_TOOL_SCHEMAS)
