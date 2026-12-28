@@ -3,9 +3,11 @@
 
 覆盖：
 - 有效进展判定：tmp/ 探测脚本、只读命令、失败/未通过的审计不算进展；
-  真实文件写入、--apply 命令、审计全通过、带 undo 的写操作才算
-- 连续无进展到阈值会提醒，到中止阈值会强制结束本轮并带中止说明
-- 同类探测命令（pour_probe1/2/3…）重复到阈值会提醒停止探测
+  真实文件写入、--apply 命令、审计全通过、带 undo 的写操作才算；
+  硬件早期的找料/建工程/开文档算诊断进展，eda_invoke 只认写 API
+- 连续无进展到阈值会提醒；到中止阈值只中止「重复的无意义尝试」，
+  不整体中止本轮任务，其它工具继续执行
+- 同类探测命令（pour_probe1/2/3…）重复到阈值会被中止
 - 中间出现真实进展会清零停摆计数
 
 运行:
@@ -92,7 +94,35 @@ def test_progress_signal_rules():
     print("  [OK] 有效进展判定")
 
 
-def test_partial_write_counts_as_progress():
+def test_eda_setup_counts_as_progress():
+    """硬件流程早期：找料/建工程/开文档/写 JS 属于推进，不是原地打转。"""
+    assert cx._tool_diag_signal("eda_search", {"query": "AMS1117"}, {"ok": True})
+    assert cx._tool_diag_signal("eda_paths", {}, {"ok": True})
+    assert cx._tool_diag_signal("eda_project_manage", {"action": "create"}, {"ok": True})
+    assert cx._tool_diag_signal("eda_open", {"path": ""}, {"ok": True})
+    # 失败/中止的找料不算
+    assert not cx._tool_diag_signal(
+        "eda_search", {"query": "x"}, {"ok": False, "error": "boom"})
+    # eda_invoke 里出现写 API 才算进展，纯读取不算
+    assert cx._tool_progress_signal(
+        "eda_invoke", {"code": "await eda.external.cortexia.placeComponents(...)"},
+        {"ok": True})
+    # v2 封套判 partial（业务结果无法判定）但代码是写操作，JS 已执行，算进展
+    assert cx._tool_progress_signal(
+        "eda_invoke", {"code": "await eda.external.cortexia.placeComponents(...)"},
+        {"ok": False, "error_code": "PARTIAL",
+         "_meta": {"status": "partial"}})
+    assert not cx._tool_progress_signal(
+        "eda_invoke", {"code": "await eda.external.cortexia.placeComponents(...)"},
+        {"ok": False, "error_code": "EXTERNAL_ERROR",
+         "_meta": {"status": "failed"}})
+    assert not cx._tool_progress_signal(
+        "eda_invoke", {"code": "return await eda.pcb_PrimitiveComponent.getAll();"},
+        {"ok": True})
+    print("  [OK] 硬件选型/建工程算进展，eda_invoke 只认写操作")
+
+
+
     """partial 但真改了板子（带 undo）算进展；死结交质量看门狗，不算硬失败。"""
     partial_route = {
         "ok": True,
@@ -147,7 +177,8 @@ def test_quality_improvement_resets_stall():
     print("  [OK] DRC 指标改善会清零停摆计数")
 
 
-def test_stall_aborts_probe_loop():
+def test_stall_blocks_repeated_attempt_not_whole_task():
+    """连续无进展到阈值：只中止重复的那个尝试，不整体中止本轮任务。"""
     steps = [
         ("execute_command", {"command": f"PYTHONPATH=. python tmp/pour_probe{i}.py"},
          {"ok": True, "stdout": "no fill"})
@@ -157,13 +188,18 @@ def test_stall_aborts_probe_loop():
                          "stall_stop_at": 4, "max_tool_calls": 50}}
     text, trace, executed, seen_user = _run("改一下文件", steps, cfg=cfg,
                                             final_text="阶段汇报：已定位到顶层铺铜")
+    # 前 4 步执行；停摆命中后同一族探测命令被中止，后续不再执行
     assert len(executed) == 4, executed
     assert any("没有产生可验证的进展" in m for m in seen_user), seen_user
-    assert any("会被强制中止" in m for m in seen_user), seen_user
-    assert "已中止本轮" in text, text
+    assert any("重复的无意义尝试已中止" in m for m in seen_user), seen_user
+    # 只中止重复尝试，不作整轮中止
+    assert "已中止本轮" not in text, text
     assert "阶段汇报" in text, text
-    assert not any("步数已用尽" in m for m in seen_user), "中止时不应再追加步数用尽提示"
-    print("  [OK] 连续无进展会提醒并最终强制中止")
+    # 被中止的调用返回可识别错误，模型能据此换路径
+    blocked = [t for t in trace if isinstance(t.get("result"), dict)
+               and t["result"].get("error_code") == "REPEATED_ATTEMPT_ABORTED"]
+    assert blocked, trace
+    print("  [OK] 无进展只中止重复尝试，不整体中止")
 
 
 def test_progress_resets_stall_counter():
@@ -247,8 +283,8 @@ def test_diag_reads_within_budget_not_aborted():
     print("  [OK] 诊断读在额度内不清零但也不中止（先诊断再动手）")
 
 
-def test_diag_budget_exhausted_aborts():
-    """诊断额度用完后仍只读空转，应当恢复正常中止，避免无限空读。"""
+def test_diag_budget_exhausted_blocks_repeated_read():
+    """诊断额度用完后仍只读空转：只中止重复的只读尝试，不整体中止。"""
     def diag(i):
         return ("pcb_drc_config", {"action": "get", "i": i},
                 {"ok": True, "_meta": {"status": "success"}})
@@ -257,10 +293,49 @@ def test_diag_budget_exhausted_aborts():
                          "stall_stop_at": 3, "stall_diag_budget": 2,
                          "max_tool_calls": 50}}
     text, trace, executed, seen_user = _run("继续改板子", steps, cfg=cfg)
-    # 2 步诊断额度 + 3 步无进展后中止
+    # 2 步诊断额度 + 3 步无进展后触发，把重复的 pcb_drc_config:get 中止
     assert len(executed) == 5, executed
-    assert "已中止本轮" in text, text
-    print("  [OK] 诊断额度用完后正常中止")
+    assert "已中止本轮" not in text, text
+    blocked = [t for t in trace if isinstance(t.get("result"), dict)
+               and t["result"].get("error_code") == "REPEATED_ATTEMPT_ABORTED"]
+    assert blocked, trace
+    print("  [OK] 诊断额度用完后只中止重复只读尝试")
+
+
+def test_blocked_attempt_does_not_stop_other_work():
+    """重复尝试被中止后，本轮其它工具照常执行，任务继续。"""
+    def probe(i):
+        return ("execute_command",
+                {"command": f"PYTHONPATH=. python tmp/pour_probe{i}.py"}, {"ok": True})
+    steps = [probe(i) for i in range(1, 5)] + [
+        ("write_file", {"file_path": "src/app.py", "content": "x"}, {"ok": True}),
+        ("pcb_route", {"pass_no": 1},
+         {"ok": True, "_meta": {"status": "success", "undo": {"token": "s1"}}}),
+    ] + [probe(9)]
+    cfg = {"tool_loop": {"stall_nudge_at": 2, "stall_warn_at": 3,
+                         "stall_stop_at": 4, "max_tool_calls": 50}}
+    text, trace, executed, seen_user = _run("改一下文件并布通", steps, cfg=cfg)
+    assert "write_file" in executed and "pcb_route" in executed, executed
+    # 4 次探测被中止后，真实进展解除封锁，第 5 次探测又能正常执行
+    assert len(executed) == 7, executed
+    assert "已中止本轮" not in text, text
+    print("  [OK] 中止重复尝试后其它工具照常执行，真实进展会解除封锁")
+
+
+def test_incident_like_search_flow_not_aborted():
+    """复现事故：硬件准备阶段连续多次 eda_search 不应触发整轮中止。"""
+    steps = [
+        ("eda_search", {"query": f"part-{i}"},
+         {"ok": True, "value": {"total": 3, "items": []}})
+        for i in range(20)
+    ]
+    text, trace, executed, seen_user = _run(
+        "设计一个 USB-C LED 小板", steps,
+        cfg={"tool_loop": {"max_tool_calls": 60}},
+        final_text="选型完成")
+    assert len(executed) == len(steps), executed
+    assert "已中止本轮" not in text, text
+    print("  [OK] 事故型连续找料不会被整轮中止")
 
 
 def main() -> int:

@@ -797,6 +797,8 @@ EAGER_PLUGIN_TOOLS = {
     "course_import", "course_list",
     "hw_devices", "hw_status", "hw_command",
     "ch_status", "ch_search", "ch_low_stock",
+    # 硬件设计第一步就要找料，schema 常驻避免模型没 tool_search 就猜参数名
+    "eda_search",
     "task_create", "task_plan", "task_status", "task_checkpoint", "task_resume",
     "task_complete", "task_verify", "task_block", "task_cancel", "task_note",
     "task_evidence", "task_milestone", "task_report", "task_list",

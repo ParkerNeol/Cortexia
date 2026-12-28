@@ -1368,7 +1368,10 @@ _PLUGIN_WRITE_TOOLS = {
 _AUDIT_TOOLS = {"pcb_audit", "pcb_review", "sch_audit", "pcb_check_drc", "sch_drc"}
 _MUTATING_COMMAND_PAT = re.compile(
     r"(--apply\b|--write\b|--commit\b|apply_patch|\bwrite_text\b|\bwriteFile\b|"
-    r"saveFile|SaveFile|\.save\(|open\([^)\n]{0,80},\s*['\"]w|"
+    r"saveFile|SaveFile|saveFileToFileSystem|\.save\(|open\([^)\n]{0,80},\s*['\"]w|"
+    r"placeComponents|replaceComponents|addNetLabels|addWires|connectPins|"
+    r"updateComponents|removePrimitives|createProject|createSchematic|importChanges|"
+    r"setBoardOutline|addComponents|addTracks|addVias|removePinWires|addTexts|"
     r"\b(pcb_pour|pcb_add_fill|pcb_route|pcb_place|pcb_ca_place|pcb_move|"
     r"pcb_move_text|pcb_add_tracks|pcb_add_vias|pcb_set_outline|pcb_clear_routing|"
     r"pcb_rollback|eda_invoke|sch_layout|sch_place_components|sch_add_net_labels|"
@@ -1396,6 +1399,14 @@ def _tool_progress_signal(name: str, tool_input: dict, result) -> bool:
     # 必须在 _result_failed 判断之前：_result_failed 把 partial 也算未完成。
     if isinstance(meta, dict) and meta.get("undo"):
         return True
+    if name == "eda_invoke" and isinstance(result, dict):
+        # eda_invoke 是通用 JS 执行：代码里出现写操作（place/wire/save/create…）
+        # 且封套是 success/partial，就算真实改动（partial 只是业务结果无法判定）。
+        code = str(tool_input.get("code") or "")
+        if code and _MUTATING_COMMAND_PAT.search(code):
+            status = str(meta.get("status") or "") if isinstance(meta, dict) else ""
+            if status in ("success", "partial"):
+                return True
     if _result_failed(result):
         return False
     if name in WRITE_TOOLS:
@@ -1415,6 +1426,11 @@ def _tool_progress_signal(name: str, tool_input: dict, result) -> bool:
         return action not in ("", "list", "get", "info", "show")
     if name in _PLUGIN_WRITE_TOOLS:
         return True
+    if name == "eda_invoke":
+        # eda_invoke 是通用 JS 执行：只有代码里出现写操作（place/wire/save/route…）
+        # 才算真实改动；纯读取的 invoke 不当进展。
+        code = str(tool_input.get("code") or "")
+        return bool(_MUTATING_COMMAND_PAT.search(code))
     if name == "execute_command":
         cmd = str(tool_input.get("command") or "")
         return bool(_MUTATING_COMMAND_PAT.search(cmd))
@@ -1440,6 +1456,10 @@ _EDA_DIAG_TOOLS = {
     "sch_read", "sch_audit", "sch_drc", "sch_verify_netlist",
     "eda_documents", "eda_boards", "eda_schematic_pages",
     "eda_document_control", "eda_markers", "eda_status", "eda_sessions",
+    # 硬件流程早期的建工程/开文档/选型搜索：不改板，但都是向前推进的必要步骤，
+    # 不该被停摆看门狗当成「原地打转」（额度见 STALL_DIAG_BUDGET）。
+    "eda_search", "eda_lib_search", "eda_paths", "eda_open",
+    "eda_open_document", "eda_project_manage",
 }
 # 既可写也可读的工具：只有这些 action 才算「诊断读」。
 _DIAG_READ_ACTIONS = {
@@ -1531,6 +1551,63 @@ def _call_family(tool_name: str, tool_input: dict) -> str:
     return sig[:160]
 
 
+def _stall_call_key(tool_name: str, tool_input: dict) -> str:
+    """停摆看门狗用：一次调用的精确签名（工具名 + 排序后的参数）。"""
+    try:
+        args = json.dumps(tool_input or {}, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        args = str(tool_input)
+    return f"{tool_name}({args[:400]})"
+
+
+def _stall_call_family(tool_name: str, tool_input: dict) -> str:
+    """停摆看门狗用：一次调用的「族」——命令骨架或工具+action。
+
+    同一族的重复调用（例如 tmp/pour_probe15.py / pour_probe16.py，或反复
+    pcb_route 同一种策略）才算「重复的无意义尝试」；不同参数的 eda_search
+    仍算同族，但正常选型阶段会被诊断信号豁免，不会被误判。
+    """
+    fam = _call_family(tool_name, tool_input)
+    if fam:
+        return fam
+    action = ""
+    if isinstance(tool_input, dict):
+        action = str(tool_input.get("action") or "").strip().lower()
+    return f"{tool_name}:{action}" if action else tool_name
+
+
+def _stall_block_targets(steps: list) -> dict[str, str]:
+    """从停摆期间的逐步调用里挑出该被中止的重复尝试。
+
+    steps: [[(key, family), ...], ...]，每个元素是一步里发出的调用。
+    返回 {目标: 说明}，目标是 family 或精确 key；本轮后续命中即拒绝执行。
+    优先锁「重复出现的族/签名」；若整段没有字面重复，则锁最后一步的族
+    （当前正在空转的那个动作），而不是把整个任务中止。
+    """
+    from collections import Counter
+
+    fam_counts: Counter = Counter()
+    key_counts: Counter = Counter()
+    for step in steps:
+        for key, family in step:
+            if family:
+                fam_counts[family] += 1
+            if key:
+                key_counts[key] += 1
+    targets: dict[str, str] = {}
+    for family, count in fam_counts.items():
+        if count >= 2:
+            targets[family] = f"重复 {count} 次"
+    for key, count in key_counts.items():
+        if count >= 2 and key not in targets:
+            targets[key] = f"重复 {count} 次"
+    if not targets and steps and steps[-1]:
+        for _key, family in steps[-1]:
+            if family:
+                targets[family] = "最后一步仍在空转"
+    return targets
+
+
 _STALL_NUDGE = (
     "已经连续 {steps} 步没有产生可验证的进展（本轮已用时 {minutes} 分钟、工具调用 {calls} 次）。"
     "别再继续同类试探。先用一句话说清：目前确认了什么、还缺哪个决定性事实。"
@@ -1539,8 +1616,8 @@ _STALL_NUDGE = (
 )
 _STALL_WARN_NUDGE = (
     "仍未取得进展（已连续 {steps} 步无有效改动，用时 {minutes} 分钟）。"
-    "再出现 {remain} 步无进展本轮会被强制中止。现在必须做出取舍："
-    "要么落一次真实修改并验证，要么直接收尾汇报现状。"
+    "再出现 {remain} 步无进展，这串重复尝试会被中止（本轮任务继续，不整体中止）。"
+    "现在必须做出取舍：要么落一次真实修改并验证，要么换工具/换路径继续做其它部分。"
 )
 _STALL_ABORT_NOTE = (
     "本轮已强制中止：连续 {steps} 步没有任何可验证的进展"
@@ -1552,6 +1629,18 @@ _STALL_ABORT_NOTE = (
 _STALL_FOOTER = (
     "\n\n[已中止本轮：连续 {steps} 步无有效进展，用时 {minutes} 分钟、调用 {calls} 次。"
     "以上为中止时的阶段汇报。]"
+)
+# 停摆看门狗的新语义：不整体中止本轮任务，只中止「重复且无意义的那个尝试」，
+# 让模型换工具/换参数/换路径继续做任务的其它部分。
+_STALL_ATTEMPT_ABORT_NOTE = (
+    "这次重复的无意义尝试已中止：{targets} 连续 {steps} 步没有产生可验证的进展"
+    "（用时 {minutes} 分钟、工具调用 {calls} 次）。本轮任务继续，不整体中止。"
+    "别再重复这些调用，换工具/换参数/换路径，继续做任务的其它部分；"
+    "若确实被工具能力或 EDA 规则挡住，一句话说清卡点后收尾。"
+)
+_STALL_ATTEMPT_BLOCKED = (
+    "已中止这个重复尝试（{target}）：它连续没有产生有效进展，本轮不再执行。"
+    "换别的工具/参数/路径，或先完成任务的其它部分。"
 )
 _QUALITY_STALL_NUDGE = (
     "质量指标没有改善（{detail}）。工具虽然每次都“成功”，但结果在原地打转。"
@@ -2150,6 +2239,10 @@ def run_tool_loop(
     stall_stop_at = int(loop_cfg.get("stall_stop_at", STALL_STOP_AT) or 0)
     stall_steps = 0
     stall_aborted = False
+    # 停摆看门狗命中的「重复无意义尝试」：本轮不再执行这些族/签名，但不中止整个任务。
+    stall_blocked: dict[str, str] = {}
+    stall_step_calls: list = []
+    stall_aborts = 0
     # 纯只读 EDA 诊断（读设计规则、查图元、跑 DRC/审计）本身不改板，但在硬件排障里是
     # 必须的步骤。给它有限额度：连续若干步「只有诊断读」时也清零停摆计数，避免在
     # 「先诊断再下手」阶段被误判原地打转中止；额度用完后诊断读不再清零，仍会正常中止。
@@ -2335,6 +2428,7 @@ def run_tool_loop(
         step_diag = False
         step_quality_seen = False
         step_quality_improved = False
+        step_calls: list = []
         for call in calls:
             if total_calls >= max_calls:
                 budget_hit = True
@@ -2342,6 +2436,9 @@ def run_tool_loop(
             total_calls += 1
             name = call["name"]
             tool_input = call.get("input") or {}
+            stall_key = _stall_call_key(name, tool_input)
+            stall_fam = _stall_call_family(name, tool_input)
+            step_calls.append((stall_key, stall_fam))
             count, reminder = _repeat_reminder(repeat_counts, name, tool_input)
             _emit({"type": "tool_start", "tool": name, "input": tool_input})
             try:
@@ -2351,7 +2448,14 @@ def run_tool_loop(
             except Exception:
                 pass
             executed = False
-            if name in strategy_blocked or fail_streak.get(name, 0) >= STRATEGY_BLOCK_AT:
+            if stall_key in stall_blocked or stall_fam in stall_blocked:
+                target = stall_fam if stall_fam in stall_blocked else stall_key
+                result = {
+                    "error": _STALL_ATTEMPT_BLOCKED.format(target=target),
+                    "error_code": "REPEATED_ATTEMPT_ABORTED",
+                    "ok": False,
+                }
+            elif name in strategy_blocked or fail_streak.get(name, 0) >= STRATEGY_BLOCK_AT:
                 result = {
                     "error": f"{name} 本轮已连续失败 {fail_streak.get(name, 0)} 次，"
                              "已暂停该工具。请换工具或换方式，或把阻塞说明清楚后继续其它部分。"
@@ -2564,44 +2668,60 @@ def run_tool_loop(
                     "content": nudge,
                 })
 
-        # 原地打转看门狗：修改类任务 / 硬件流程里连续没有有效进展就提醒，直到强制中止。
+        # 原地打转看门狗：修改类任务 / 硬件流程里连续没有有效进展就提醒。
+        # 语义：到阈值不是把整轮任务砍掉，而是仅中止「重复且无意义的那个尝试」
+        # （把命中族/签名加入 stall_blocked 后继续循环），让模型换工具/换参数/换路径，
+        # 继续做任务其它部分。真正做不完会由步数/调用预算收口。
         # 「有效进展」见 _tool_progress_signal：写到 tmp/ 的探测脚本、只读命令、
-        # 失败/超时的工具都不算；但纯只读 EDA 诊断（读规则/查图元/跑 DRC）在额度内
-        # 算进展（_tool_diag_signal + STALL_DIAG_BUDGET），让排障能先诊断再动手。
+        # 失败/超时的工具都不算；但纯只读 EDA 诊断与硬件选型/建工程步骤在额度内
+        # 算进展（_tool_diag_signal + STALL_DIAG_BUDGET），让流程能先准备再动手。
         if (requires_delivery or hardware_flow or write_done) and not budget_hit:
             if step_progress or step_quality_improved:
                 # 有真实改动，或关键指标（DRC/未连网络）在改善，都算进展：
                 # 否则“这轮把 DRC 从 268 降到 47、然后花几步看数据”会被当成原地打转砍掉。
+                # 有了真实进展说明之前的死结已换开，解除对旧重复尝试的封锁，允许重新使用。
                 stall_steps = 0
                 diag_streak = 0
+                stall_step_calls.clear()
+                stall_blocked.clear()
             elif step_diag and stall_diag_budget and diag_streak < stall_diag_budget:
-                # 只读 EDA 诊断（读规则/查图元/跑 DRC）：硬件排障先诊断再动手，早期阶段
-                # 不算原地打转。额度用完后不再清零，恢复正常中止逻辑，避免无限空读。
+                # 只读 EDA 诊断/选型/建工程（读规则、查图元、跑 DRC、搜料、开文档）：
+                # 硬件流程早期先准备再动手，不算原地打转。额度用完后不再清零。
                 diag_streak += 1
                 stall_steps = 0
+                stall_step_calls.clear()
             else:
                 if not step_diag:
                     diag_streak = 0
                 stall_steps += 1
+                stall_step_calls.append(step_calls)
                 stall_minutes = max(int((time.monotonic() - loop_started) / 60.0), 1)
                 if stall_stop_at and stall_steps >= stall_stop_at:
-                    stall_aborted = True
+                    targets = _stall_block_targets(stall_step_calls)
+                    stall_blocked.update(targets)
+                    stall_aborts += 1
+                    shown = ", ".join(
+                        f"{str(k)[:80]}（{v}）" for k, v in list(targets.items())[:4]
+                    ) or "本轮重复调用"
                     try:
                         import cortexia_experience as _ce
                         _ce.record_low_efficiency(
                             "stall",
-                            f"连续 {stall_steps} 步无有效进展，{stall_minutes} 分钟，已中止本轮",
+                            f"连续 {stall_steps} 步无有效进展，已中止重复尝试：{shown}",
                             session_id=session_id, tool=locals().get("name", ""))
                     except Exception:
                         pass
                     messages.append({
                         "role": "user",
-                        "content": _STALL_ABORT_NOTE.format(
-                            steps=stall_steps, minutes=stall_minutes,
-                            calls=total_calls),
+                        "content": _STALL_ATTEMPT_ABORT_NOTE.format(
+                            targets=shown, steps=stall_steps,
+                            minutes=stall_minutes, calls=total_calls),
                     })
-                    break
-                if stall_warn_at and stall_steps == stall_warn_at:
+                    # 只中止重复尝试，不 break：本轮任务继续执行其它部分。
+                    stall_steps = 0
+                    diag_streak = 0
+                    stall_step_calls.clear()
+                elif stall_warn_at and stall_steps == stall_warn_at:
                     messages.append({
                         "role": "user",
                         "content": _STALL_WARN_NUDGE.format(

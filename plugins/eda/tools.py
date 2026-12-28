@@ -1963,7 +1963,7 @@ def _execute_inner(tool_name: str, args: dict, ctx) -> dict:
         if tool_name == "eda_search":
             query = str(args.get("query") or "").strip()
             if not query:
-                return _fail("缺少 query")
+                return _fail("缺少 query（必填）。可用参数：query、limit、session_id、timeout_ms")
             sid, err = _any_session(root, args)
             if err:
                 return _fail(err)

@@ -378,6 +378,22 @@ def execute_plugin_tool(
     if entry is None:
         return {"error": f"未知插件工具: {tool_name}"}
     plugin, _tool = entry
+    # 必填参数预校验：模型偶尔会把参数名猜错（例如 eda_search 传 keyword 而不是 query），
+    # 直接执行只会得到“缺少 query”，看不出可用参数。这里统一给出可用参数名和误写项，
+    # 让下一次调用能自我纠正，而不是原样重试。
+    schema = _tool.input_schema if isinstance(_tool.input_schema, dict) else {}
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+    args_in = args if isinstance(args, dict) else {}
+    missing = [str(r) for r in required if r not in args_in or args_in.get(r) is None]
+    if missing:
+        known = ", ".join(str(k) for k in props.keys()) or "(无)"
+        unknown = [str(k) for k in args_in.keys() if props and k not in props]
+        msg = f"{tool_name} 缺少必填参数：{', '.join(missing)}。可用参数：{known}。"
+        if unknown:
+            msg += f" 未识别参数：{', '.join(unknown)}（参数名可能写错了）。"
+        msg += " 改参数后重试，不要原样重复。"
+        return {"error": msg, "error_code": "INVALID_ARG", "ok": False}
     try:
         module = load_plugin_module(plugin)
     except PluginError as exc:
