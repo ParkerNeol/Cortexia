@@ -1065,6 +1065,12 @@ def _build_router(data, opts):
                     if b != 0 and b != nid:
                         ok = False
                         break
+                    # 过孔落点还要避开别网已在板上的铜皮（走线/过孔/焊盘）。
+                    # 原来只查 block/vocc，不查 occ，会让新过孔落到已布走线上，报 Track-to-Via。
+                    o2 = occ[li2][c]
+                    if o2 != 0 and o2 != nid:
+                        ok = False
+                        break
                     t = vocc[li2][c]
                     if t != 0 and t != nid:
                         ok = False
@@ -2381,10 +2387,18 @@ def _power_stubs(pads, opts, avoid_segs=(), avoid_vias=(), all_pads=None):
                 if _seg_seg_dist((p["x"], p["y"]), (cx, cy), tuple(s["a"]), tuple(s["b"])) < seg_clear + s.get("w", TRACK) / 2:
                     return False
             for v in placed_vias:
+                vr_other = float(v.get("dia") or 24.0) / 2.0
+                gap = math.hypot(v["x"] - cx, v["y"] - cy)
                 if v.get("net") == p["net"]:
-                    continue
-                if math.hypot(v["x"] - cx, v["y"] - cy) < via_r + 12 + CLEAR:
-                    return False
+                    # 同网两过孔孔壁重叠（Hole to Hole 0mil）也要拒绝：按孔壁间距判
+                    if gap < hole / 2.0 + float(v.get("hole") or 12) / 2.0 + 4.0:
+                        return False
+                else:
+                    if gap < via_r + vr_other + CLEAR:
+                        return False
+                    # 短线线段途经处也不能压到异网过孔（原来只查焊盘和落脚点，漏了线段穿过过孔）
+                    if _seg_dist(v["x"], v["y"], (p["x"], p["y"]), (cx, cy)) < via_r + vr_other + CLEAR:
+                        return False
             return True
 
         chosen = None
@@ -2423,15 +2437,29 @@ def _dedupe_vias(vias, existing_keys=None):
     """
     seen = set(existing_keys or ())
     out = []
+    kept = []  # (net, x, y, hole) 已保留的过孔，用于同网近邻去重
     for v in vias or []:
         try:
-            key = (str(v.get("net") or ""), round(float(v.get("x")), 1), round(float(v.get("y")), 1))
+            net = str(v.get("net") or "")
+            x = round(float(v.get("x")), 1)
+            y = round(float(v.get("y")), 1)
+            hole = float(v.get("hole") or 12.0)
         except (TypeError, ValueError):
             out.append(v)
             continue
+        key = (net, x, y)
         if key in seen:
             continue
+        # 同网两过孔孔心过近（孔壁会重叠，DRC 报 Hole to Hole 0mil）也合并掉
+        dup = False
+        for knet, kx, ky, khole in kept:
+            if knet == net and math.hypot(x - kx, y - ky) < (hole + khole) / 2.0 + 4.0:
+                dup = True
+                break
+        if dup:
+            continue
         seen.add(key)
+        kept.append((net, x, y, hole))
         out.append(v)
     return out
 
@@ -3693,7 +3721,12 @@ def route_board(session_id: str, task_id: str | None = None, **opts) -> dict:
                                     avoid_vias=existing_vias + vias,
                                     all_pads=pads)
     else:
-        stubs, pvias = _power_stubs(pads, opts, avoid_segs=segs, avoid_vias=vias)
+        # 整板（非增量）布线时，板上可能已有 via-in-pad / 旧走线；stub 也必须避让它们，
+        # 否则 GND/电源短引线会从别网过孔或走线身上穿过，报 Track-to-Via 0mil。
+        stubs, pvias = _power_stubs(pads, opts,
+                                    avoid_segs=existing_segs + segs,
+                                    avoid_vias=existing_vias + vias,
+                                    all_pads=pads)
     segs.extend(stubs)
     vias.extend(pvias)
     try:
