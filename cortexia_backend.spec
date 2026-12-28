@@ -93,8 +93,23 @@ datas = [
     ("skills", "skills"),
     ("plugins", "plugins"),
     ("cortexia_application", "cortexia_application"),
+    ("cortexia_api_audit", "cortexia_api_audit"),
+    ("cortexia_llm_verify", "cortexia_llm_verify"),
     ("cortexia_localclaw", "cortexia_localclaw"),
 ]
+
+# 入口 cortexia_desktop_entry.py 用 runpy 执行 cortexia-ai.py / cortexia_api.py，
+# 这两个脚本里的 import 不会被 PyInstaller 静态分析到。所以根目录所有 cortexia*.py
+# 模块都必须以数据文件显式带上，漏一个打包版就会 ImportError（历史上漏过 drive、
+# llm_config、spark 等）。这里按文件名自动补齐，新增根模块不用再手改上面的列表。
+import glob as _glob
+import os as _os
+
+_included = {src for src, _ in datas}
+for _p in sorted(_glob.glob(_os.path.join(SPECPATH, "cortexia*.py"))):
+    _name = _os.path.basename(_p)
+    if _name not in _included:
+        datas.append((_name, "."))
 
 hiddenimports = [
     "fastapi",
@@ -138,6 +153,8 @@ hiddenimports = [
     "comtypes.client",
 ]
 hiddenimports += collect_submodules("cortexia_application")
+hiddenimports += collect_submodules("cortexia_api_audit")
+hiddenimports += collect_submodules("cortexia_llm_verify")
 hiddenimports += collect_submodules("cortexia_localclaw")
 hiddenimports += collect_submodules("uiautomation")
 hiddenimports += collect_submodules("comtypes")

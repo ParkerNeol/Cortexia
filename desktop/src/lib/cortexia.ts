@@ -3419,3 +3419,52 @@ export async function testApiConnection(
 
   return { ok: false, message: `未知测试目标: ${target}` };
 }
+
+// ---------------------------------------------------------------------------
+// LLM 供应商漂移巡检 / 验真（接口测谎仪接进主动式防线）
+// ---------------------------------------------------------------------------
+
+function extractCliJson(output: string): unknown {
+  const text = output.trim();
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) {
+    throw new Error(`后端没有返回 JSON：${text.slice(0, 200) || '(空输出)'}`);
+  }
+  return JSON.parse(text.slice(start, end + 1));
+}
+
+export interface LlmDriftProviderStatus {
+  name: string;
+  last_probe_at: string | null;
+  last_verdict: string | null;
+  baseline_model: string | null;
+  last_model_guess: string | null;
+  drift_count: number;
+  last_drift_at: string | null;
+  last_verify: { at?: string; verdict?: string; matched?: string; reason?: string; fingerprint?: string } | null;
+  last_reasons: string[];
+}
+
+export interface LlmDriftStatus {
+  enabled: boolean;
+  interval_hours: number | null;
+  targets: number;
+  providers: LlmDriftProviderStatus[];
+  drifted: string[];
+}
+
+export async function getLlmDriftStatus(): Promise<LlmDriftStatus> {
+  const output = await runCli(['llm-drift', 'status', '--json'], 30_000);
+  return extractCliJson(output) as LlmDriftStatus;
+}
+
+export async function runLlmDriftProbe(provider: string): Promise<Record<string, unknown>> {
+  const output = await runCli(['llm-drift', 'probe', provider], 120_000);
+  return extractCliJson(output) as Record<string, unknown>;
+}
+
+export async function runLlmDriftVerify(provider: string): Promise<Record<string, unknown>> {
+  const output = await runCli(['llm-drift', 'verify', provider], 700_000);
+  return extractCliJson(output) as Record<string, unknown>;
+}

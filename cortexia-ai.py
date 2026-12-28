@@ -7966,6 +7966,41 @@ def cmd_health_check(args, vault_dir: Path) -> None:
     _cmd_health_check_impl(args, vault_dir, llm_func=_llm_wrapper)
 
 
+def cmd_llm_drift(args, vault_dir: Path) -> None:
+    """供应商漂移巡检入口：status / probe / verify（设置页和命令行走这里）。"""
+    import json as _json
+
+    import cortexia_llm_drift as _drift
+
+    action = getattr(args, "llm_drift_command", None) or "status"
+    if action == "status":
+        st = _drift.status(vault_dir)
+        if getattr(args, "json", False):
+            print(_json.dumps(st, ensure_ascii=False))
+        else:
+            print(_drift.format_status(st))
+        return
+    if action == "probe":
+        if getattr(args, "all", False):
+            res = _drift.run(root=vault_dir, dry_run=False)
+        else:
+            res = _drift.check_provider(args.name, root=vault_dir)
+        print(_json.dumps(res, ensure_ascii=False))
+        return
+    if action == "verify":
+        res = _drift.verify_provider(
+            args.name,
+            root=vault_dir,
+            model=getattr(args, "model", "") or "",
+            enroll=getattr(args, "enroll", "") or "",
+        )
+        print(_json.dumps(res, ensure_ascii=False))
+        return
+    print(f"未知 llm-drift 子命令: {action}")
+    sys.exit(2)
+
+
+
 def cmd_plugin(args, vault_dir: Path) -> None:
     """插件管理：列出、校验、启用/禁用。"""
     from cortexia_plugins import (
@@ -8144,6 +8179,73 @@ def cmd_embedding(args, vault_dir: Path) -> None:
             print(f"{index:>2}. {tail.title} :: {(tail.summary or '')[:70]}")
         return
     print(_json.dumps(emb.index_status(tails), ensure_ascii=False, indent=2))
+
+
+def cmd_spark(args, vault_dir: Path) -> None:
+    """火花：跑一轮 / 列表 / 收藏（火花专区）。供桌面 BFF 与 CLI 共用。"""
+    import json as _json
+
+    import cortexia_spark as spark
+    import cortexia_outbox as outbox
+
+    root = vault_dir
+    sub = getattr(args, "spark_command", None) or "list"
+
+    if sub == "run":
+        res = spark.run_round(root=root, direction_key=getattr(args, "direction", "") or "",
+                              rounds=getattr(args, "rounds", 0) or None,
+                              aim=getattr(args, "aim", "") or "",
+                              spin=(not getattr(args, "direction", "")))
+        print(_json.dumps(res.get("idea") or {}, ensure_ascii=False, indent=2))
+        return
+
+    if sub == "pending":
+        saved_ids = {str(it.get("idea_id")) for it in spark.list_saved(root=root, limit=500)}
+        items = []
+        for it in outbox.list_items(root=root, include_shadow=False):
+            if it.get("kind") != "spark":
+                continue
+            if "desktop" not in (it.get("channels") or []):
+                continue
+            item_id = it.get("id", "")
+            if (outbox.ack_dir(root) / f"{item_id}.desktop").exists():
+                continue
+            idea_id = str((it.get("data") or {}).get("idea_id")
+                          or it.get("dedupe_key", "").split(":", 1)[-1])
+            items.append({
+                "item_id": item_id, "idea_id": idea_id,
+                "title": it.get("title", ""), "body": it.get("body", ""),
+                "plain": it.get("plain", ""), "created_at": it.get("created_at", ""),
+                "saved": idea_id in saved_ids,
+            })
+        items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+        print(_json.dumps({"pending": items}, ensure_ascii=False, indent=2))
+        return
+
+    if sub == "saved":
+        items = spark.list_saved(root=root, limit=int(getattr(args, "limit", 100) or 100))
+        print(_json.dumps({"saved": items}, ensure_ascii=False, indent=2))
+        return
+
+    if sub == "save":
+        res = spark.save_to_zone(getattr(args, "ref", None), root=root,
+                                 note=getattr(args, "note", "") or "", origin="desktop")
+        print(_json.dumps(res, ensure_ascii=False))
+        return
+
+    if sub == "unsave":
+        res = spark.remove_from_zone(getattr(args, "ref", ""), root=root)
+        print(_json.dumps(res, ensure_ascii=False))
+        return
+
+    if sub == "ack":
+        ok = outbox.ack(getattr(args, "item_id", ""), "desktop", root=root)
+        print(_json.dumps({"ok": bool(ok)}, ensure_ascii=False))
+        return
+
+    # 默认 list
+    ideas = spark.list_ideas(root=root, limit=int(getattr(args, "limit", 20) or 20))
+    print(_json.dumps({"ideas": ideas}, ensure_ascii=False, indent=2))
 
 
 def cmd_llm_ops(args, vault_dir: Path) -> None:
@@ -8407,6 +8509,7 @@ def cmd_claude_finish(args, vault_dir: Path) -> None:
     try:
         from cortexia_session_extract import (
             extract_facts, write_facts, extract_commitments, add_commitments,
+            reconcile_commitments,
         )
         text = log_file.read_text(encoding="utf-8")
         facts = extract_facts(text, "fast")
@@ -8418,6 +8521,9 @@ def cmd_claude_finish(args, vault_dir: Path) -> None:
         if commits:
             cstats = add_commitments(commits, source_ref=f"chat:{session_id}")
             print(f"  📌 承诺: 新增 {cstats['added']}，合并 {cstats['merged']}")
+        rec = reconcile_commitments(text, "fast")
+        if rec.get("done") or rec.get("dropped"):
+            print(f"  ✅ 承诺对账: 完成 {rec['done']}，放弃 {rec['dropped']}")
     except Exception as e:
         print(f"  [facts] 跳过: {e}")
 
@@ -9319,6 +9425,23 @@ def main() -> None:
     lo_dis.set_defaults(func=cmd_llm_ops)
     lo.set_defaults(func=cmd_llm_ops)
 
+    # llm-drift: 供应商漂移巡检（验真接进主动式防线）
+    ld = subparsers.add_parser("llm-drift", help="LLM 供应商漂移巡检：状态 / 轻量巡检 / 完整验真")
+    ld_sub = ld.add_subparsers(dest="llm_drift_command")
+    ld_st = ld_sub.add_parser("status", help="查看各供应商最近巡检与验真状态")
+    ld_st.add_argument("--json", action="store_true", help="以 JSON 输出（供设置页解析）")
+    ld_st.set_defaults(func=cmd_llm_drift)
+    ld_pb = ld_sub.add_parser("probe", help="对某个供应商做一次轻量巡检（快）")
+    ld_pb.add_argument("name", nargs="?", default="", help="供应商名；配合 --all 可省略")
+    ld_pb.add_argument("--all", action="store_true", help="巡检全部到期的供应商")
+    ld_pb.set_defaults(func=cmd_llm_drift)
+    ld_vf = ld_sub.add_parser("verify", help="对某个供应商跑完整验真（慢，点名到底变成了谁）")
+    ld_vf.add_argument("name", help="供应商名")
+    ld_vf.add_argument("--model", default="", help="指定该供应商下的某个模型 id")
+    ld_vf.add_argument("--enroll", default="", help="验真通过后以其指纹建档到参考库（写库名）")
+    ld_vf.set_defaults(func=cmd_llm_drift)
+    ld.set_defaults(func=cmd_llm_drift, llm_drift_command="status")
+
     # embedding: 链尾向量索引
     emb = subparsers.add_parser("embedding", help="链尾向量索引：构建、查看、试检索")
     emb_sub = emb.add_subparsers(dest="embed_command")
@@ -9332,6 +9455,34 @@ def main() -> None:
     emb_q.add_argument("--top-k", type=int, default=8)
     emb_q.set_defaults(func=cmd_embedding)
     emb.set_defaults(func=cmd_embedding, embed_command="status")
+
+    # spark: 火花（创意引擎 + 火花专区）
+    sp = subparsers.add_parser("spark", help="火花：跑一轮 / 列表 / 收藏进火花专区")
+    sp_sub = sp.add_subparsers(dest="spark_command")
+    sp_li = sp_sub.add_parser("list", help="列出火花库最近创意（JSON）")
+    sp_li.add_argument("--limit", type=int, default=20)
+    sp_li.set_defaults(func=cmd_spark)
+    sp_pd = sp_sub.add_parser("pending", help="列出待展示的桌面火花推送（JSON）")
+    sp_pd.set_defaults(func=cmd_spark)
+    sp_sv = sp_sub.add_parser("saved", help="列出火花专区已收藏（JSON）")
+    sp_sv.add_argument("--limit", type=int, default=100)
+    sp_sv.set_defaults(func=cmd_spark)
+    sp_sa = sp_sub.add_parser("save", help="收藏一条火花进火花专区")
+    sp_sa.add_argument("ref", nargs="?", default=None, help="标题关键词/序号/idea_id，留空=最近一条")
+    sp_sa.add_argument("--note", default="", help="收藏备注")
+    sp_sa.set_defaults(func=cmd_spark)
+    sp_us = sp_sub.add_parser("unsave", help="从火花专区移除")
+    sp_us.add_argument("ref", help="save_id 或 idea_id")
+    sp_us.set_defaults(func=cmd_spark)
+    sp_ak = sp_sub.add_parser("ack", help="标记某条桌面火花推送已处理")
+    sp_ak.add_argument("item_id", help="推送 item_id")
+    sp_ak.set_defaults(func=cmd_spark)
+    sp_rn = sp_sub.add_parser("run", help="跑一轮火花（JSON 输出胜出构想）")
+    sp_rn.add_argument("--direction", default="")
+    sp_rn.add_argument("--rounds", type=int, default=0)
+    sp_rn.add_argument("--aim", default="")
+    sp_rn.set_defaults(func=cmd_spark)
+    sp.set_defaults(func=cmd_spark, spark_command="list")
 
     # plugin: 插件管理
     pl = subparsers.add_parser("plugin", help="插件管理：列出已装插件、静态校验、启用/禁用")
@@ -9658,6 +9809,10 @@ def main() -> None:
     )
     mc.add_argument("--done", default=None, help="标记完成的承诺 ID")
     mc.add_argument("--drop", default=None, help="作废的承诺 ID")
+    mc.add_argument("--prune", action="store_true",
+                    help="作废 junk 承诺与逾期过久的陈旧承诺")
+    mc.add_argument("--prune-days", type=int, default=None,
+                    help="--prune 时逾期超过多少天算 stale（默认 21）")
     mc.set_defaults(func=cmd_memory_commitments)
 
     # session-auto — 自动处理待处理会话

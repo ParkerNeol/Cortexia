@@ -1,0 +1,112 @@
+{
+  "name": "llm-verify",
+  "version": "0.1.0",
+  "description": "LLM 接口验真：判断一个 OpenAI 兼容端点背后实际是哪个模型，检测换模型/降级/套壳/伪造 logprobs",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "llm_verify",
+      "description": "给一个 OpenAI 兼容端点验明正身：它宣称背后是某个模型，用切分指纹+方言暗号+风格基线比对参考库，判断实际是不是该模型。可识别换模型/降级/套壳/中转层伪造 logprobs。用户问「这个 API 是不是真的 XX 模型」「我的接口是不是被偷偷换成了小模型」时用。可用 provider（Cortexia 已配置的供应商名）自动取 base_url/key，也可直接给 base_url+model。需要端点 OpenAI 兼容且最好返回 logprobs；返回 degraded 表示上游不给 logprobs，只能出旁证不点名。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string",
+            "description": "可选：Cortexia 已配置的供应商名（如 Ollama、至园科技），从 .cortexia/config.json 取 OpenAI 兼容端点与 key"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "OpenAI 兼容端点，如 http://127.0.0.1:11434/v1（provider 与 base_url 二选一）"
+          },
+          "model": {
+            "type": "string",
+            "description": "端点对外宣称的模型名；用 provider 时可省略，默认取该供应商第一个 chat 模型"
+          },
+          "api_key": {
+            "type": "string",
+            "description": "可选：端点 API key（provider 模式下自动从配置取）"
+          },
+          "library": {
+            "type": "string",
+            "description": "可选：参考指纹库 json 路径，默认用内置库或 .cortexia/llm_verify/library.json"
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "单次请求超时秒数，默认 600"
+          }
+        }
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": false,
+      "timeout_ms": 540000,
+      "cancelable": true,
+      "cost_hint": "slow"
+    },
+    {
+      "name": "llm_verify_enroll",
+      "description": "把一个可信端点的指纹收录进参考库，供以后 llm_verify 比对识别。用于扩充模型家族指纹（比如你信任的某个官方端点）。logprobs 自洽校验未过（疑似伪造）会拒绝入库。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "收录到库里的名字（模型标识），必填"
+          },
+          "provider": {
+            "type": "string",
+            "description": "可选：Cortexia 已配置的供应商名"
+          },
+          "base_url": {
+            "type": "string",
+            "description": "OpenAI 兼容端点（provider 与 base_url 二选一）"
+          },
+          "model": {
+            "type": "string",
+            "description": "端点宣称的模型名"
+          },
+          "api_key": {
+            "type": "string",
+            "description": "可选：端点 API key"
+          },
+          "library": {
+            "type": "string",
+            "description": "可选：写入的指纹库路径，默认 .cortexia/llm_verify/library.json（不存在则从内置库初始化）"
+          },
+          "timeout": {
+            "type": "integer",
+            "description": "单次请求超时秒数，默认 600"
+          }
+        },
+        "required": ["name"]
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 540000,
+      "cancelable": true,
+      "cost_hint": "slow",
+      "verify": { "kind": "self" }
+    },
+    {
+      "name": "llm_verify_library",
+      "description": "查看当前参考指纹库里有哪些模型（名称、构建时间、来源）。只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "library": {
+            "type": "string",
+            "description": "可选：指纹库 json 路径，默认内置库或 .cortexia/llm_verify/library.json"
+          }
+        }
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 15000,
+      "cancelable": true,
+      "cost_hint": "fast"
+    }
+  ]
+}

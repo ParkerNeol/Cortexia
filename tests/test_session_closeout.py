@@ -148,7 +148,8 @@ def test_pending_sessions_update_memory_layer():
 
     calls = []
     saved = (se.extract_facts, se.write_facts, se.extract_commitments,
-             se.add_commitments, se.run_session_extraction)
+             se.add_commitments, se.run_session_extraction,
+             se.reconcile_commitments)
     try:
         se.extract_facts = lambda text, tier: [
             {"text": "用户在做天气工具", "topic": "项目", "lifecycle": "long"}
@@ -163,6 +164,8 @@ def test_pending_sessions_update_memory_layer():
         se.add_commitments = lambda cands, source_ref="chat": (
             calls.append("commitments"),
             {"added": 1, "merged": 0, "failed": 0})[1]
+        se.reconcile_commitments = lambda text, tier="fast", max_chars=8000: (
+            {"done": 0, "dropped": 0})
         se.run_session_extraction = lambda **kwargs: [{"project": "x"}]
 
         results = se.process_pending_sessions(root, tier="fast",
@@ -172,7 +175,8 @@ def test_pending_sessions_update_memory_layer():
         assert not log.exists()
     finally:
         (se.extract_facts, se.write_facts, se.extract_commitments,
-         se.add_commitments, se.run_session_extraction) = saved
+         se.add_commitments, se.run_session_extraction,
+         se.reconcile_commitments) = saved
     print("  [OK] 提取同时更新事实层与承诺\n")
 
 

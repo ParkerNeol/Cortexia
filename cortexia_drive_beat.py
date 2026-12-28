@@ -192,6 +192,24 @@ def run_once(now: datetime | None = None, root: str | Path | None = None,
                 else:
                     actions.append({"type": "would_advance", "object": prop["object"]})
 
+    # 火花：节拍到期时跑一轮创新。observe 只记 would_spark（不烧钱）；
+    # live 下在后台线程跑一轮并把胜出构想投递到 outbox。
+    # 火花单独记在 log["spark"]，不进 actions——观测到 would_spark 不算真实动作。
+    spark_action = None
+    try:
+        import cortexia_spark as spark
+        scfg = spark.load_config(root)
+        if spark.should_run(now, root, scfg):
+            if mode == "live":
+                import threading
+                threading.Thread(target=spark.run_and_push,
+                                 kwargs={"root": root, "now": now}, daemon=True).start()
+                spark_action = {"type": "spark", "status": "scheduled"}
+            else:
+                spark_action = {"type": "would_spark"}
+    except Exception:
+        pass
+
     log = {
         "seq": seq,
         "at": outbox.to_iso(now),
@@ -201,14 +219,15 @@ def run_once(now: datetime | None = None, root: str | Path | None = None,
         "items": len(snap.get("items") or []),
         "proposals": len(proposals),
         "actions": actions,
-        "note": "" if actions else "空拍",
+        "spark": spark_action,
+        "note": "" if (actions or spark_action) else "空拍",
     }
     _append_beat(log, root)
 
     cursors["beat_seq"] = seq
     cursors["last_beat_at"] = outbox.to_iso(now)
     cursors["fingerprint"] = source_fingerprint(root)
-    cursors["empty_streak"] = 0 if actions else int(cursors.get("empty_streak", 0)) + 1
+    cursors["empty_streak"] = 0 if (actions or spark_action) else int(cursors.get("empty_streak", 0)) + 1
     save_cursors(cursors, root)
     return log
 

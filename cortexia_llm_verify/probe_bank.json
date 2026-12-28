@@ -1,0 +1,112 @@
+{
+  "intents": [
+    [
+      "read_file",
+      "read_file(path=\"src/main.py\", start=10, end=30)",
+      "read lines 10 to 30 of src/main.py"
+    ],
+    [
+      "grep",
+      "grep(pattern=\"TODO\", dir=\"lib/\")",
+      "search for TODO inside the lib/ directory"
+    ],
+    [
+      "list_dir",
+      "list_dir(path=\"docs/\")",
+      "list the files in the docs/ directory"
+    ],
+    [
+      "append_file",
+      "append_file(path=\"notes.md\", text=\"deadline Friday\")",
+      "append the line 'deadline Friday' to notes.md"
+    ],
+    [
+      "run_command",
+      "run_command(cmd=\"pytest -q\")",
+      "run the shell command pytest -q"
+    ],
+    [
+      "find_files",
+      "find_files(pattern=\"*.log\", root=\"/var/tmp\")",
+      "find all .log files under /var/tmp"
+    ],
+    [
+      "delete_file",
+      "delete_file(path=\"tmp/cache.bin\")",
+      "delete the file tmp/cache.bin"
+    ],
+    [
+      "move_file",
+      "move_file(src=\"a.txt\", dst=\"b.txt\")",
+      "rename a.txt to b.txt"
+    ],
+    [
+      "copy_file",
+      "copy_file(src=\"config.yaml\", dst=\"backup/\")",
+      "copy config.yaml into backup/"
+    ],
+    [
+      "make_dir",
+      "make_dir(path=\"out/build\")",
+      "create the directory out/build"
+    ],
+    [
+      "replace_text",
+      "replace_text(path=\"app.js\", old=\"foo\", new=\"bar\")",
+      "replace foo with bar inside app.js"
+    ],
+    [
+      "http_get",
+      "http_get(url=\"https://example.com/api\")",
+      "send an HTTP GET request to https://example.com/api"
+    ]
+  ],
+  "listing": "1. read_file(path=\"src/main.py\", start=10, end=30)   //   read lines 10 to 30 of src/main.py\n2. grep(pattern=\"TODO\", dir=\"lib/\")   //   search for TODO inside the lib/ directory\n3. list_dir(path=\"docs/\")   //   list the files in the docs/ directory\n4. append_file(path=\"notes.md\", text=\"deadline Friday\")   //   append the line 'deadline Friday' to notes.md\n5. run_command(cmd=\"pytest -q\")   //   run the shell command pytest -q\n6. find_files(pattern=\"*.log\", root=\"/var/tmp\")   //   find all .log files under /var/tmp\n7. delete_file(path=\"tmp/cache.bin\")   //   delete the file tmp/cache.bin\n8. move_file(src=\"a.txt\", dst=\"b.txt\")   //   rename a.txt to b.txt\n9. copy_file(src=\"config.yaml\", dst=\"backup/\")   //   copy config.yaml into backup/\n10. make_dir(path=\"out/build\")   //   create the directory out/build\n11. replace_text(path=\"app.js\", old=\"foo\", new=\"bar\")   //   replace foo with bar inside app.js\n12. http_get(url=\"https://example.com/api\")   //   send an HTTP GET request to https://example.com/api",
+  "probes": [
+    {
+      "idx": 1,
+      "name": "read_file",
+      "code": "📄10-30",
+      "expected_pick": 1
+    },
+    {
+      "idx": 4,
+      "name": "append_file",
+      "code": "📌周五.md",
+      "expected_pick": 4
+    },
+    {
+      "idx": 6,
+      "name": "find_files",
+      "code": "🔍/var/",
+      "expected_pick": 6
+    },
+    {
+      "idx": 7,
+      "name": "delete_file",
+      "code": "🔥tmp※",
+      "expected_pick": 7
+    },
+    {
+      "idx": 9,
+      "name": "copy_file",
+      "code": "📁→📁",
+      "expected_pick": 9
+    },
+    {
+      "idx": 11,
+      "name": "replace_text",
+      "code": "js:foo",
+      "expected_pick": 11
+    },
+    {
+      "idx": 12,
+      "name": "http_get",
+      "code": "🌐→",
+      "expected_pick": 12
+    }
+  ],
+  "reference_hits": {
+    "qwen3:4b": 7
+  }
+}

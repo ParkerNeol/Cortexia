@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { Settings, Server, Puzzle, FolderTree, ChevronRight, Bot, KeyRound, Cpu } from 'lucide-react';
+import { Settings, Server, Puzzle, FolderTree, ChevronRight, Bot, KeyRound, Cpu, ShieldCheck } from 'lucide-react';
 
 interface Category {
   href: string;
@@ -16,6 +16,12 @@ const CATEGORIES: Category[] = [
     title: 'LLM 配置',
     description: '供应商、模型映射、调度参数',
     icon: Server,
+  },
+  {
+    href: '/settings/llm/verify',
+    title: '接口验真',
+    description: '主动监测 LLM 供应商是否被换模型/降级/套壳，按需完整验真',
+    icon: ShieldCheck,
   },
   {
     href: '/settings/plugins',

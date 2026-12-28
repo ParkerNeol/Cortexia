@@ -1,0 +1,120 @@
+{
+  "name": "spark",
+  "version": "0.1.0",
+  "description": "火花（Spark）· Cortexia 创新能力：随机锁定方向，迭代生成候选创意并自评、淘汰、变异，产出让人眼前一亮的构想",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "spark_ideas",
+      "description": "跑一轮「火花」创意引擎：随机锁定一个方向（研究/效率工具/语言/记忆与代理），多轮生成候选构想、自评 wow/novelty/feasibility、淘汰并变异精英，最终产出胜出构想并存入火花库。用户说「给我点子」「头脑风暴一下」「来个创意」「火花」时用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "direction": {
+            "type": "string",
+            "description": "可选：锁定方向 research/tool/language/systems；留空随机"
+          },
+          "rounds": {
+            "type": "integer",
+            "description": "可选：最多迭代轮数，默认取自配置（3）"
+          },
+          "aim": {
+            "type": "string",
+            "description": "可选：本轮额外目标（比如「聚焦硬件设计自动化」）"
+          }
+        }
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 300000,
+      "cancelable": false,
+      "cost_hint": "slow",
+      "verify": { "kind": "self" }
+    },
+    {
+      "name": "spark_list",
+      "description": "查看火花库里最近的创意构想（标题、方向、综合分、一句话）。只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "description": "返回最近几条，默认 10"
+          }
+        }
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 15000,
+      "cancelable": true,
+      "cost_hint": "fast"
+    },
+    {
+      "name": "spark_save",
+      "description": "把一条火花收藏进「火花专区」（项目页展示，便于后续开发）。用户说「把这个火花存起来」「这条火花收藏一下」「写进火花专区」「这个想法留着」时用。ref 可传火花标题关键词/序号（1=最新）/idea_id，留空收藏最近一条。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "可选：标题关键词、序号（1=最新一条）、idea_id 或时间；留空=最近一条火花"
+          },
+          "note": {
+            "type": "string",
+            "description": "可选：收藏备注，比如为什么感兴趣、打算怎么用"
+          }
+        }
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 20000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": { "kind": "self" }
+    },
+    {
+      "name": "spark_saved",
+      "description": "查看「火花专区」里已收藏的火花（标题、方向、综合分、备注、收藏时间）。只读。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "description": "返回最近几条，默认 30"
+          }
+        }
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 15000,
+      "cancelable": true,
+      "cost_hint": "fast"
+    },
+    {
+      "name": "spark_unsave",
+      "description": "从「火花专区」移除一条已收藏的火花。用户说「把这条火花从专区删掉」时用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string",
+            "description": "save_id 或 idea_id"
+          }
+        },
+        "required": ["ref"]
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": true,
+      "timeout_ms": 20000,
+      "cancelable": true,
+      "cost_hint": "fast",
+      "verify": { "kind": "self" }
+    }
+  ]
+}

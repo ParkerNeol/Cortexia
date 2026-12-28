@@ -283,6 +283,8 @@ def _is_essay_path(path: Path) -> bool:
 FACT_DEDUP_THRESHOLD = 0.85   # 同主题内文本相似度超过此值视为同一条
 FACT_MAX_CHARS = 120          # 单条事实超过这个长度多半是整段复述，丢弃
 COMMITMENTS_FILE = "commitments.json"
+# 逾期超过这么多天的 open 承诺，维护时自动作废（当 stale 处理），避免无限堆积。
+COMMITMENT_OVERDUE_DROP_DAYS = 21
 
 # 生命周期：turn 随会话结束失效，task 随任务关闭或到期失效，long 只被新事实取代。
 # 判定口径：这条事实换到下个会话还需要吗？需要就是 long；只到任务结束就是 task；
@@ -324,19 +326,26 @@ SYSTEM_EXTRACT_FACTS = """你是一个记忆抽取器。从对话里抽出**用�
 - 以下一律不抽，哪怕用户说了：密码、令牌、API key、连接串等凭据；对他人的人格评价；一次性的临时状态（此刻在做什么、几点吃饭）；外部系统随时能查到的实时值（余额、未读数、日程），这类只记"去哪查"。
 - 没有可抽的事实就输出 {"facts":[]}。"""
 
-SYSTEM_EXTRACT_COMMITMENTS = """你是一个承诺抽取器。从对话里抽出**用户自己明确答应要做、且能判定什么时候算完**的事。
+SYSTEM_EXTRACT_COMMITMENTS = """你是一个承诺抽取器。从对话里抽出**用户本人明确答应要亲自去做、且能判定什么时候算完**的事。
 
 只输出 JSON，不要任何其他文字：
 {"commitments":[{"text":"要做什么","due":"2026-11-29T23:59:00+08:00"}]}
 
 规则：
-- 只抽**用户自己说要做的**。助手建议"你可以试试测腰围"、助手列出的待办清单，都不抽。
+- 只抽**用户本人说要做的**。助手建议"你可以试试测腰围"、助手列出的待办清单，都不抽。
+- **给助手派活的指令一律不抽**。用户对助手说"继续改板""持续迭代""修一下这个问题"
+  "驱动你一直做到 X""看守一轮""盯着一轮""帮我确认/查看/检查一下 X"这类，是在安排
+  助手干活，不是用户自己的承诺。哪怕用了"我让你""我们继续"也不抽。
+- **开放式、没有明确终点的事不抽**。"持续迭代项目""自行选择方向""继续改进""开始下一步
+  探索"都没有"做完"的判定标准，不算承诺。承诺必须是一件具体、可判定完成的事
+  （有明确动作和对象，比如"明天交报告""周五前把代码推上去"）。
 - 只有"要做什么、什么时候算完"两样齐了才抽。意向不进：「我打算看看」「也许可以试试」不抽。
+- **对话里已经做完的事不抽**。用户或助手已经完成、交付、确认完成的，不要再抽成承诺。
 - 用户说"明天给你补上例子"→抽，due 是明天 23:59。
 - 用户说"回头再说"→不抽，没有期限也没有明确承诺。
-- due 用 ISO 8601 带时区。用户说了期限就用用户的；用户没说期限但确实是承诺，
-  按次日 23:59 兜底，**这时不要**在 text 里加"无明确期限"——既然给了兜底期限，
-  就按有期限处理。
+- due 用 ISO 8601 带时区，且必须是**晚于今天的将来时间**。用户说了期限就用用户的；
+  用户没说期限但确实是承诺，按次日 23:59 兜底，**这时不要**在 text 里加"无明确期限"
+  ——既然给了兜底期限，就按有期限处理。**不要臆造过去的日期**（过去日期会被直接丢弃）。
 - text 用"动词 + 对象"的短句，不超过 40 字。不要写"用户"开头。
 - 没有可抽的承诺就输出 {"commitments":[]}。"""
 
@@ -351,6 +360,20 @@ SYSTEM_MERGE_COMMITMENTS = """下面是从一段长对话的不同片段里抽�
 - 合并时 due 取最早的那个（同一件事，谁先说期限用谁的）。
 - 不改变原意，不新增原文没有的承诺。
 - 没有重复就原样返回。"""
+
+SYSTEM_RECONCILE_COMMITMENTS = """下面是用户之前挂着的一批待办承诺，以及刚刚结束的一段对话。
+判断每条承诺是否已经在这段对话里**完成或被用户明确放弃**。
+
+只输出 JSON，不要任何其他文字：
+{"done":["cm_20261201_01"],"dropped":["cm_20261201_02"]}
+
+规则：
+- 只有对话里确实有完成/交付的证据才放进 done：用户明确说做完了、助手实际完成且被认可、
+  结果已经产出并交付。只是又提了一嘴、计划还没做，不放。
+- 用户明确表示不做了/改主意了/不需要了 → 放进 dropped。
+- 拿不准就不动，不要猜。宁可漏标也不要误关。
+- 只填清单里出现过的 id，不要编造 id。
+- 没有就输出 {"done":[],"dropped":[]}。"""
 
 SYSTEM_SUMMARIZE_FACTS = """下面是关于同一主题的一批事实条目，有的重复、有的过时、有的只是细节补充。
 请把它们压缩成一段简洁的摘要，保留关键信息和最新状态。
@@ -644,6 +667,55 @@ def extract_facts(session_text: str, tier: str = "fast") -> list[dict]:
     return out
 
 
+_JUNK_COMMITMENT_PATTERNS = [
+    r"持续迭代", r"继续迭代", r"持续改进", r"一直迭代",
+    r"(自行|自主|自选)[^，。,；]{0,8}方向",
+    r"驱动\s*[Cc]ortexia",
+    r"看守一轮", r"盯着一轮",
+    r"继续改板", r"持续改板", r"继续[^，。]{0,8}改板子", r"一直改板",
+    r"修复[^，。]{0,24}(过程中|改板)[^，。]{0,16}(发现)[^，。]{0,16}(工具|代码|机制)",
+    r"修复工具[/、,，]?代码[/、,，]?机制",
+    r"开始下一步实验", r"开始下一步",
+    r"确认[^，。]{0,12}卡死", r"查看[^，。]{0,12}persisted",
+    r"检查[^，。]{0,12}persisted", r"确认[^，。]{0,12}set_pour",
+    r"查看[^，。]{0,10}drc_config",
+]
+_JUNK_COMMITMENT_RE = re.compile("|".join(_JUNK_COMMITMENT_PATTERNS), re.I)
+
+
+def is_junk_commitment(text: str) -> bool:
+    """判断一条承诺是不是「对助手派活的开放式指令」而非用户本人的可完成承诺。
+
+    这类条目（持续迭代项目/自行选择方向/驱动 Cortexia 继续改板/看守一轮…）
+    是 Cortexia 从对话里把自己的下一步当成了用户承诺，只会无限堆积。
+    """
+    return bool(_JUNK_COMMITMENT_RE.search(text or ""))
+
+
+def _clean_commitment_due(due: str, today: str | None = None) -> str:
+    """校验 LLM 给的 due：过去的日期或荒诞远期直接丢弃（返回空，由调用方兜底次日）。
+
+    LLM 抽历史对话时常臆造过去日期（如 2025-01-01、上月某天），留着只会变成
+    永远消不掉的逾期条目。返回空串时 add_commitments 会按次日 23:59 兜底。
+    """
+    due = (due or "").strip()
+    if not due:
+        return ""
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", due)
+    if not m:
+        return ""
+    today = today or datetime.now().strftime("%Y-%m-%d")
+    if m.group(0) < today:  # 过去日期
+        return ""
+    try:
+        year = int(m.group(1))
+    except ValueError:
+        return ""
+    if year > datetime.now().year + 3:  # 荒诞远期
+        return ""
+    return due
+
+
 def _parse_commitment_json(raw: str) -> list[dict]:
     if not raw or raw.startswith("ERROR:"):
         return []
@@ -666,7 +738,9 @@ def _parse_commitment_json(raw: str) -> list[dict]:
         text = (c.get("text") or "").strip()
         if not text or len(text) > 80:
             continue
-        out.append({"text": text, "due": (c.get("due") or "").strip()})
+        if is_junk_commitment(text):
+            continue
+        out.append({"text": text, "due": _clean_commitment_due(c.get("due") or "")})
     return out
 
 
@@ -1121,15 +1195,18 @@ def _next_commitment_id(items: list[dict]) -> str:
 def add_commitments(cands: list[dict], source_ref: str = "chat") -> dict:
     """写入承诺。同文本已存在且未关闭的，不重复新建。
 
-    返回 {"added": n, "merged": n, "failed": n}。
+    返回 {"added": n, "merged": n, "junk": n, "failed": n}。
     """
-    stats = {"added": 0, "merged": 0, "failed": 0}
+    stats = {"added": 0, "merged": 0, "junk": 0, "failed": 0}
     items = load_commitments()
     now = datetime.now().isoformat(timespec="seconds")
     for c in cands:
         try:
             text = (c.get("text") or "").strip()
             if not text:
+                continue
+            if is_junk_commitment(text):
+                stats["junk"] = stats.get("junk", 0) + 1
                 continue
             dup = next((x for x in items
                         if x.get("status") == "open"
@@ -1194,6 +1271,88 @@ def update_commitment_status(cid: str, status: str) -> bool:
             _save_commitments(items)
             return True
     return False
+
+
+def reconcile_commitments(session_text: str, tier: str = "fast",
+                          max_chars: int = 8000) -> dict:
+    """会话结束时对账：把本轮对话里已经完成/被放弃的 open 承诺标 done/dropped。
+
+    解决"事情做完了但承诺不删"的问题——抽取只负责新建，关账靠这一步。
+    LLM 不可用或解析失败时不做任何改动，宁可漏关也不误关。
+    """
+    stats = {"done": 0, "dropped": 0}
+    if not session_text or len(session_text.strip()) < 40:
+        return stats
+    open_items = [c for c in load_commitments() if c.get("status") == "open"]
+    if not open_items:
+        return stats
+    listing = "\n".join(f"- {c['id']}: {c.get('text', '')}" for c in open_items[:60])
+    user = ("【承诺清单】\n" + listing + "\n\n【对话】\n" + session_text[:max_chars])
+    raw = _call_llm(SYSTEM_RECONCILE_COMMITMENTS, user, tier)
+    if not raw or raw.startswith("ERROR:"):
+        return stats
+    data = None
+    try:
+        data = json.loads(raw.strip())
+    except Exception:
+        m = re.search(r"\{.*\}", raw, re.S)
+        if m:
+            try:
+                data = json.loads(m.group(0))
+            except Exception:
+                data = None
+    if not isinstance(data, dict):
+        return stats
+    valid_ids = {c["id"] for c in open_items}
+    done_ids = [str(x) for x in (data.get("done") or []) if str(x) in valid_ids]
+    drop_ids = [str(x) for x in (data.get("dropped") or []) if str(x) in valid_ids]
+    for cid in done_ids:
+        if update_commitment_status(cid, "done"):
+            stats["done"] += 1
+    for cid in drop_ids:
+        if update_commitment_status(cid, "dropped"):
+            stats["dropped"] += 1
+    return stats
+
+
+def prune_commitments(now: str | None = None,
+                      overdue_drop_days: int = COMMITMENT_OVERDUE_DROP_DAYS,
+                      drop_junk: bool = True) -> dict:
+    """一次性/周期性清理：作废对助手派活的 junk 承诺与长期逾期未动的陈旧承诺。
+
+    - junk：匹配 is_junk_commitment（持续迭代/自行选择方向/驱动 Cortexia…）
+    - stale：open 且逾期超过 overdue_drop_days 天
+    返回 {"dropped_junk": n, "dropped_stale": n, "kept": n}。
+    """
+    now_dt = datetime.fromisoformat(now) if now else datetime.now()
+    now_iso = now_dt.isoformat(timespec="seconds")
+    cutoff = (now_dt - timedelta(days=overdue_drop_days)).strftime("%Y-%m-%d")
+    items = load_commitments()
+    stats = {"dropped_junk": 0, "dropped_stale": 0, "kept": 0}
+    changed = False
+    for c in items:
+        if c.get("status") != "open":
+            continue
+        text = c.get("text") or ""
+        due = c.get("due") or ""
+        if drop_junk and is_junk_commitment(text):
+            c["status"] = "dropped"
+            c["dropped_at"] = now_iso
+            c["dropped_reason"] = "junk"
+            stats["dropped_junk"] += 1
+            changed = True
+            continue
+        if due and due[:10] < cutoff:
+            c["status"] = "dropped"
+            c["dropped_at"] = now_iso
+            c["dropped_reason"] = "stale"
+            stats["dropped_stale"] += 1
+            changed = True
+            continue
+        stats["kept"] += 1
+    if changed:
+        _save_commitments(items)
+    return stats
 
 
 def build_commitments_block(limit: int = 5) -> str:
@@ -1330,6 +1489,14 @@ def daily_maintenance(now: str | None = None) -> dict:
 
     # 3. 过期未完成的承诺标 overdue（不改 status，只计数给晨报用）
     stats["overdue"] = len(overdue_commitments(now))
+    # 4. 承诺清理：作废 junk（对助手派活的开放指令）与逾期过久的陈旧承诺，避免无限堆积
+    try:
+        cs = prune_commitments(now, drop_junk=True)
+        stats["commit_dropped_junk"] = cs["dropped_junk"]
+        stats["commit_dropped_stale"] = cs["dropped_stale"]
+        stats["overdue"] = len(overdue_commitments(now))
+    except Exception:
+        pass
     return stats
 
 
@@ -1590,6 +1757,8 @@ def _extract_session_memory(text: str, session_id: str,
         if commits:
             stats["commitments"] = add_commitments(
                 commits, source_ref=f"chat:{session_id}")
+        # 对账：本轮里做完/放弃的旧承诺关掉，避免"做了不删"
+        stats["reconcile"] = reconcile_commitments(text, tier)
     except Exception as exc:  # noqa: BLE001
         print(f"  [memory] 写入失败: {type(exc).__name__}: {exc}")
     return stats
@@ -3016,9 +3185,13 @@ def cmd_memory_facts(args, vault_dir: Path) -> None:
     commits = extract_commitments(text, tier)
     if commits:
         cstats = add_commitments(commits, source_ref=f"chat:{args.session_id or 'current'}")
-        print(f"  [commitments] 新增 {cstats['added']}，合并 {cstats['merged']}，失败 {cstats['failed']}")
+        print(f"  [commitments] 新增 {cstats['added']}，合并 {cstats['merged']}，"
+              f"junk {cstats.get('junk', 0)}，失败 {cstats['failed']}")
         for c in commits:
             print(f"    - {c['text']}  (due {c.get('due') or '未定'})")
+    rec = reconcile_commitments(text, tier)
+    if rec.get("done") or rec.get("dropped"):
+        print(f"  [commitments] 对账：完成 {rec['done']}，放弃 {rec['dropped']}")
 
 
 def cmd_memory_candidates(args, vault_dir: Path) -> None:
@@ -3070,6 +3243,13 @@ def cmd_memory_commitments(args, vault_dir: Path) -> None:
     if args.drop:
         ok = update_commitment_status(args.drop, "dropped")
         print(f"  {'[OK] 已作废' if ok else '未找到该承诺'}: {args.drop}")
+        return
+    if getattr(args, "prune", False):
+        days = getattr(args, "prune_days", None)
+        kw = {} if days is None else {"overdue_drop_days": days}
+        res = prune_commitments(**kw)
+        print(f"  [prune] 作废 junk {res['dropped_junk']}，"
+              f"陈旧逾期 {res['dropped_stale']}，保留 {res['kept']}")
         return
 
     items = load_commitments()

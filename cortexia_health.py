@@ -579,6 +579,17 @@ def format_memory_usage(report: dict) -> str:
     return head
 
 
+def format_llm_drift(report: dict) -> str:
+    """把 LLM 供应商漂移监测状态格式化成 health-check 里的一段摘要。"""
+    if not report:
+        return "[接口验真] 无数据"
+    try:
+        import cortexia_llm_drift as _drift
+        return _drift.format_status(report)
+    except Exception as exc:  # noqa: BLE001
+        return f"[接口验真] 读取失败: {exc}"
+
+
 def format_experience_audit(report: dict) -> str:
     """把经验库体检结果格式化成 health-check 里的一段摘要。"""
     verdict = report.get("verdict", "?")
@@ -660,6 +671,14 @@ def cmd_health_check(
         print(format_memory_usage(_mem_usage.stats()))
     except Exception as exc:
         print(f"\n[记忆应用] 跳过: {exc}")
+
+    # 接口验真：LLM 供应商漂移监测状态（读状态文件，不打网络）
+    try:
+        import cortexia_llm_drift as _drift
+        print()
+        print(format_llm_drift(_drift.status(vault_dir)))
+    except Exception as exc:
+        print(f"\n[接口验真] 跳过: {exc}")
 
     # 写入 changelog
     try:

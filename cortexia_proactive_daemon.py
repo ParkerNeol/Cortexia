@@ -37,6 +37,7 @@ import cortexia_weather as weather
 import cortexia_watch as watch
 import cortexia_dream as dream
 import cortexia_component_hub as component_hub
+import cortexia_llm_drift as llm_drift
 
 VAULT_DIR = outbox.VAULT_DIR
 
@@ -283,6 +284,7 @@ def run_once(now: datetime | None = None, root: str | Path | None = None,
         )
 
     tail_steps = (
+        ("llm_drift", lambda: llm_drift.run(now=now, root=root, cfg=cfg, dry_run=dry_run)),
         ("drive", lambda: _drive_step(now, root, cfg, dry_run=dry_run)),
         ("cleanup", lambda: outbox.cleanup(now=now, root=root)),
     )

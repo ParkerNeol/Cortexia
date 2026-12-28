@@ -409,6 +409,9 @@ function startOutboxPoller(): void {
           body?: unknown;
         };
         const id = typeof item.id === 'string' ? item.id : '';
+        const kind = typeof item.kind === 'string' ? item.kind : 'notice';
+        // 火花由会话页显示（带「火花」收藏按钮并由会话页回执），主进程不弹通知、不回执
+        if (kind === 'spark') continue;
         if (!id || seen.has(id)) continue;
         seen.add(id);
         const title = typeof item.title === 'string' ? item.title : 'Cortexia';
@@ -418,7 +421,6 @@ function startOutboxPoller(): void {
             : typeof item.body === 'string'
               ? item.body
               : '';
-        const kind = typeof item.kind === 'string' ? item.kind : 'notice';
         const notification = new Notification({
           title,
           body: text.slice(0, 300),

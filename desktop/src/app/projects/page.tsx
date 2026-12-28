@@ -8,12 +8,14 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { useRouter } from 'next/navigation';
 import { useApi } from '@/hooks/use-api';
 import { desktop } from '@/lib/runtime';
+import type { SparkSaved } from '@/lib/spark';
 
 interface WorkspaceProject {
   name: string;
@@ -45,6 +47,47 @@ export default function ProjectsPage() {
   const [renameDraft, setRenameDraft] = useState('');
   const [openReadme, setOpenReadme] = useState<Set<string>>(new Set());
   const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
+  const [savedSparks, setSavedSparks] = useState<SparkSaved[]>([]);
+  const [openSparks, setOpenSparks] = useState<Set<string>>(new Set());
+  const [sparkBusy, setSparkBusy] = useState<string | null>(null);
+
+  const loadSparks = async () => {
+    try {
+      const res = await fetch('/api/spark', { cache: 'no-store' });
+      if (!res.ok) return;
+      const json = (await res.json()) as { saved?: SparkSaved[] };
+      setSavedSparks(Array.isArray(json.saved) ? json.saved : []);
+    } catch {
+      // 忽略
+    }
+  };
+
+  useEffect(() => {
+    void loadSparks();
+  }, []);
+
+  function toggleSpark(saveId: string) {
+    setOpenSparks((current) => {
+      const next = new Set(current);
+      if (next.has(saveId)) next.delete(saveId);
+      else next.add(saveId);
+      return next;
+    });
+  }
+
+  async function removeSpark(spark: SparkSaved) {
+    setSparkBusy(spark.save_id);
+    try {
+      const res = await fetch('/api/spark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'unsave', ref: spark.save_id }),
+      });
+      if (res.ok) setSavedSparks((prev) => prev.filter((s) => s.save_id !== spark.save_id));
+    } finally {
+      setSparkBusy(null);
+    }
+  }
 
   const projects = data?.projects ?? [];
   const totals = useMemo(
@@ -179,7 +222,10 @@ export default function ProjectsPage() {
             {totals.count} 个项目 · {totals.files} 个文件
           </span>
           <button
-            onClick={() => void reload()}
+            onClick={() => {
+              void reload();
+              void loadSparks();
+            }}
             disabled={loading}
             className="flex items-center gap-2 rounded-lg bg-muted px-4 py-2 text-muted-foreground transition-all hover:bg-primary hover:text-primary-foreground disabled:opacity-50"
           >
@@ -237,6 +283,106 @@ export default function ProjectsPage() {
           </button>
         </div>
       </form>
+
+      <section className="neural-card no-hover mb-6 p-4">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-primary" />
+            <h2 className="text-sm font-semibold text-foreground">火花专区</h2>
+            <span className="text-[11px] text-muted-foreground">
+              {savedSparks.length} 条 · 会话页点「火花」或说「把这个火花存进火花专区」收藏
+            </span>
+          </div>
+        </div>
+        {savedSparks.length === 0 ? (
+          <p className="py-4 text-center text-sm text-muted-foreground">
+            还没有收藏的火花。会话页收到火花推送后点「火花」，或者直接说「把这个火花存进火花专区」。
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+            {savedSparks.map((spark) => {
+              const expanded = openSparks.has(spark.save_id);
+              return (
+                <div
+                  key={spark.save_id}
+                  className="rounded-xl border border-primary/30 bg-primary/5 p-4"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <Sparkles className="h-4 w-4 shrink-0 text-primary" />
+                        <h3 className="truncate text-sm font-semibold text-foreground">
+                          {spark.title || '未命名火花'}
+                        </h3>
+                      </div>
+                      <p className="mt-1 text-[11px] text-muted-foreground">
+                        {spark.direction_name || spark.direction || '未分方向'}
+                        {typeof spark.composite === 'number' ? ` · 综合 ${spark.composite}` : ''}
+                        {spark.saved_at
+                          ? ` · ${new Date(spark.saved_at).toLocaleString('zh-CN', { hour12: false })}`
+                          : ''}
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => void removeSpark(spark)}
+                      disabled={sparkBusy === spark.save_id}
+                      className="flex shrink-0 items-center gap-1 rounded-md border border-[#ff4757]/40 px-2 py-1 text-[11px] text-[#ff4757] hover:bg-[#ff4757]/10 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      移除
+                    </button>
+                  </div>
+                  {spark.one_liner && (
+                    <p className="mt-2 text-sm text-foreground">{spark.one_liner}</p>
+                  )}
+                  {spark.note && (
+                    <p className="mt-1 text-xs text-primary">备注：{spark.note}</p>
+                  )}
+                  {expanded && (
+                    <div className="mt-3 space-y-2 rounded-lg border border-border/50 bg-background/40 p-3 text-xs leading-relaxed text-foreground">
+                      {spark.pitch && (
+                        <p>
+                          <span className="text-muted-foreground">机制：</span>
+                          {spark.pitch}
+                        </p>
+                      )}
+                      {spark.demo && (
+                        <p>
+                          <span className="text-muted-foreground">最小 demo：</span>
+                          {spark.demo}
+                        </p>
+                      )}
+                      {spark.why_wow && (
+                        <p>
+                          <span className="text-muted-foreground">亮眼点：</span>
+                          {spark.why_wow}
+                        </p>
+                      )}
+                      {spark.critic && (
+                        <p>
+                          <span className="text-muted-foreground">最容易翻车：</span>
+                          {spark.critic}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                  <button
+                    onClick={() => toggleSpark(spark.save_id)}
+                    className="mt-2 flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                  >
+                    {expanded ? (
+                      <ChevronDown className="h-3 w-3" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3" />
+                    )}
+                    {expanded ? '收起详情' : '展开详情'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {loading && !data ? (
         <p className="py-10 text-center text-sm text-muted-foreground">读取项目中…</p>

@@ -29,6 +29,7 @@ import {
 } from '@/lib/chat-stream';
 import { desktop } from '@/lib/runtime';
 import { AtomLogo } from '@/components/AtomLogo';
+import type { SparkPending } from '@/lib/spark';
 
 interface IntentInfo {
   task_type?: string;
@@ -430,6 +431,8 @@ export default function SessionPage() {
   const [titleDraft, setTitleDraft] = useState('');
   const [editingTitle, setEditingTitle] = useState(false);
   const [awaySummary, setAwaySummary] = useState('');
+  const [sparks, setSparks] = useState<SparkPending[]>([]);
+  const [sparkBusy, setSparkBusy] = useState<string | null>(null);
   const [sessionEntries, setSessionEntries] = useState<SessionEntry[]>([]);
   const [showSessionList, setShowSessionList] = useState(false);
   const [showQuestionList, setShowQuestionList] = useState(false);
@@ -1057,6 +1060,55 @@ export default function SessionPage() {
     if (sessionId) void refreshEmptyShells();
   }, [sessionId, refreshEmptyShells]);
 
+  // 火花推送：轮询待展示的火花，显示在会话页，点「火花」收藏进项目页火花专区
+  useEffect(() => {
+    let alive = true;
+    const tick = async () => {
+      try {
+        const res = await fetch('/api/spark', { cache: 'no-store' });
+        if (!res.ok) return;
+        const json = (await res.json()) as { pending?: SparkPending[] };
+        if (alive) setSparks(Array.isArray(json.pending) ? json.pending : []);
+      } catch {
+        // 忽略轮询失败
+      }
+    };
+    void tick();
+    const timer = window.setInterval(() => void tick(), 30_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const handleSparkSave = useCallback(async (spark: SparkPending) => {
+    setSparkBusy(spark.item_id);
+    try {
+      const res = await fetch('/api/spark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'save', ref: spark.idea_id, item_id: spark.item_id }),
+      });
+      if (res.ok) setSparks((prev) => prev.filter((s) => s.item_id !== spark.item_id));
+    } finally {
+      setSparkBusy(null);
+    }
+  }, []);
+
+  const handleSparkDismiss = useCallback(async (spark: SparkPending) => {
+    setSparkBusy(spark.item_id);
+    try {
+      const res = await fetch('/api/spark', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'ack', item_id: spark.item_id }),
+      });
+      if (res.ok) setSparks((prev) => prev.filter((s) => s.item_id !== spark.item_id));
+    } finally {
+      setSparkBusy(null);
+    }
+  }, []);
+
   const statusText =
     status === 'ready'
       ? '后端已就绪'
@@ -1493,6 +1545,39 @@ export default function SessionPage() {
       <div className="flex min-h-0 flex-1 flex-col">
           <div className="neural-card no-hover flex min-h-0 flex-1 flex-col p-0 overflow-hidden">
             <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3">
+              {sparks.map((spark) => (
+                <div
+                  key={spark.item_id}
+                  className="rounded-xl border border-primary/40 bg-primary/5 p-3"
+                >
+                  <div className="flex items-start gap-2">
+                    <Sparkles className="mt-0.5 h-4 w-4 flex-shrink-0 text-primary" />
+                    <p className="min-w-0 flex-1 whitespace-pre-wrap text-sm leading-relaxed text-foreground">
+                      {spark.plain}
+                    </p>
+                    <button
+                      onClick={() => void handleSparkDismiss(spark)}
+                      disabled={sparkBusy === spark.item_id}
+                      className="text-muted-foreground transition-colors hover:text-foreground disabled:opacity-50"
+                      title="忽略这条火花"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="mt-2 flex items-center gap-2 pl-6">
+                    <button
+                      onClick={() => void handleSparkSave(spark)}
+                      disabled={sparkBusy === spark.item_id}
+                      className="rounded-lg bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                    >
+                      火花
+                    </button>
+                    {spark.saved && (
+                      <span className="text-xs text-muted-foreground">已在火花专区</span>
+                    )}
+                  </div>
+                </div>
+              ))}
               {awaySummary && (
                 <div className="rounded-xl border border-primary/30 bg-primary/5 p-3">
                   <div className="flex items-start gap-2">

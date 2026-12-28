@@ -87,6 +87,21 @@ DEFAULT_CONFIG = {
         "enabled": True,
         "low_stock_daily": True,
         "at": "08:10",
+        "smart": True,            # 按使用/常用/预测/用完筛选，不再全量每天推
+        "usage_recent_days": 30,  # 近多少天领用过算「用到」
+        "common_min_checkouts": 3,  # 累计领用多少次算「常用」
+        "predict_horizon_days": 14,  # 按节奏预测多久内会再用到算「预测用到」
+        "cooldown_days": 7,       # 同料冷却期，期内不重复提醒
+    },
+    "llm_drift": {
+        "enabled": True,
+        "interval_hours": 12,
+        "providers": [],
+        "timeout_s": 8,
+        "style": True,
+        "style_drop": 0.72,
+        "alert": True,
+        "max_per_tick": 1,
     },
     "ledger_keep_days": 30,
     "dry_run": False,

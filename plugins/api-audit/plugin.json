@@ -1,0 +1,70 @@
+{
+  "name": "api-audit",
+  "version": "0.1.0",
+  "description": "接口行为审计：读接口访问日志，检测爬虫/注入/登录爆破/接口扫描等异常并按来源 IP 风险评级，可产出报告与告警",
+  "entry": "tools.py",
+  "enabled": true,
+  "tools": [
+    {
+      "name": "api_audit_run",
+      "description": "分析一个接口访问日志文件（JSON Lines 或 Nginx/Apache Combined），跑 11 类检测（频率/响应时间/参数/状态码/UA/IP/基线/路径注入/方法越权/登录爆破/接口扫描），按来源 IP 输出可信/可疑/高风险评级，并落盘 JSON+HTML 报告与告警文件。用户说「审计这个接口日志」「看看有没有爬虫或攻击」「这份 nginx 日志有异常吗」时用。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "log": {
+            "type": "string",
+            "description": "日志文件路径，工作区内相对路径或绝对路径"
+          },
+          "config": {
+            "type": "string",
+            "description": "可选：自定义规则配置 yaml 路径（阈值/白名单/规则开关）"
+          },
+          "output_dir": {
+            "type": "string",
+            "description": "可选：报告输出目录，默认落在 .cortexia/api_audit/reports"
+          },
+          "alert_dir": {
+            "type": "string",
+            "description": "可选：告警输出目录，默认落在 .cortexia/api_audit/alerts"
+          },
+          "write_reports": {
+            "type": "boolean",
+            "description": "是否落盘报告与告警，默认 true；只想看结果可设 false"
+          }
+        },
+        "required": ["log"]
+      },
+      "risk": "normal",
+      "effect": "write",
+      "idempotent": false,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "normal",
+      "verify": { "kind": "self" }
+    },
+    {
+      "name": "api_audit_suggest",
+      "description": "基于历史接口日志生成配置建议草案：建议的只读接口、登录接口，以及每个接口的请求数/方法/成功率/平均与 P95 响应时间/状态码分布画像。用于首次接入或校准规则，只读不落盘。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "log": {
+            "type": "string",
+            "description": "日志文件路径，工作区内相对路径或绝对路径"
+          },
+          "config": {
+            "type": "string",
+            "description": "可选：自定义配置 yaml 路径（主要用 min_baseline_samples）"
+          }
+        },
+        "required": ["log"]
+      },
+      "risk": "readonly",
+      "effect": "read",
+      "idempotent": true,
+      "timeout_ms": 60000,
+      "cancelable": true,
+      "cost_hint": "fast"
+    }
+  ]
+}
