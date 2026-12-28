@@ -563,6 +563,22 @@ def format_tool_check(report: dict) -> str:
     return "\n".join(lines)
 
 
+def format_memory_usage(report: dict) -> str:
+    """把记忆应用层统计格式化成 health-check 里的一段摘要。"""
+    if not report:
+        return "[记忆应用] 无数据"
+    turns = report.get("turns", 0)
+    tracked = report.get("memories_tracked", 0)
+    sampled = report.get("memories_with_sample", 0)
+    util = report.get("utilization", 0.0)
+    contradicted = report.get("contradicted_total", 0)
+    head = (f"[记忆应用] 轮次 {turns} / 记忆 {tracked}（可加权 {sampled}）/ "
+            f"利用率 {util:.0%} / 被矛盾 {contradicted}")
+    if not turns:
+        return head + "（暂无使用记录）"
+    return head
+
+
 def format_experience_audit(report: dict) -> str:
     """把经验库体检结果格式化成 health-check 里的一段摘要。"""
     verdict = report.get("verdict", "?")
@@ -636,6 +652,14 @@ def cmd_health_check(
         print(format_experience_audit(_experience_audit(vault_dir)))
     except Exception as exc:
         print(f"\n[经验库] 跳过: {exc}")
+
+    # 记忆应用层：利用率 / 被矛盾次数（Phase 0 观测）
+    try:
+        import cortexia_memory_usage as _mem_usage
+        print()
+        print(format_memory_usage(_mem_usage.stats()))
+    except Exception as exc:
+        print(f"\n[记忆应用] 跳过: {exc}")
 
     # 写入 changelog
     try:

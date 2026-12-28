@@ -1090,6 +1090,14 @@ class ChainGraph:
                 weakest = min(per_token_best) if per_token_best else 0
                 score = min(score, 0.7 + 0.2 * (weakest / 1000.0))
             score = min(score, 1.0)
+            # 记忆应用层（Phase 3）：按历史使用效用微调召回分。
+            # 样本不足恒为 1.0；样本够时用过的抬升、反复注入却总被忽略的降权。
+            try:
+                import cortexia_memory_usage as _mem_usage
+
+                score = min(score * _mem_usage.recall_weight(tid), 1.0)
+            except Exception:
+                pass
             scored[tid] = {
                 "tail_id": tid,
                 "tail": self.tails[tid],

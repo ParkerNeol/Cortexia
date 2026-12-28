@@ -513,6 +513,13 @@ def _chain_context(message: str, top_k: int = 3,
         if exclude_ids:
             results = [r for r in results if r["tail_id"] not in exclude_ids]
         results = results[:top_k]
+        try:
+            import cortexia_memory_pack as _mem_pack
+
+            for _r in results:
+                _mem_pack.note_tail(session_id, message, _r["tail"])
+        except Exception:
+            pass
         lines: list[str] = []
         if results:
             lines.append("相关链尾记忆（行首 [mN] 是记忆句柄）：")
@@ -673,6 +680,13 @@ def _semantic_context(message: str, session_id: str,
         out = format_context(
             picked, ref_for=lambda t: _memory_ref_for_tail(session_id, t))
         ids = {t.id for t in picked}
+        try:
+            import cortexia_memory_pack as _mem_pack
+
+            for _t in picked:
+                _mem_pack.note_tail(session_id, message, _t)
+        except Exception:
+            pass
         state["last_text"] = out
         state["last_ids"] = list(ids)
         for t in picked:
@@ -1251,9 +1265,20 @@ def _build_memory_context(
     if policy == MemoryPolicy.NONE:
         return "", {}
 
+    # 记忆应用层（Phase 0/1）：重置本轮 surfaced 收集，并用结构化记忆包渲染事实块。
+    # 事实块含一致性/时效闸门；失败时各分支退回旧 _facts_context。
+    _packed_facts_text = ""
+    try:
+        import cortexia_memory_pack as _mem_pack
+
+        _mem_pack.begin_turn(session_id, message)
+        _packed_facts_text, _ = _mem_pack.build_facts(message, session_id)
+    except Exception:
+        _packed_facts_text = ""
+
     if policy == MemoryPolicy.PROFILE:
         profile = _user_context()
-        facts = _facts_context(message)
+        facts = _packed_facts_text if _packed_facts_text else _facts_context(message)
         ideas = _idea_context(message)
         schedule = _schedule_context()
         profile_text = "\n\n".join(p for p in (profile, facts, ideas, schedule) if p)
@@ -1272,7 +1297,7 @@ def _build_memory_context(
         semantic_text, semantic_ids = _semantic_context(message, session_id,
                                                         force=probe)
         l0 = _l0_context()
-        facts = _facts_context(message)
+        facts = _packed_facts_text if _packed_facts_text else _facts_context(message)
         ideas = _idea_context(message)
         chain = _chain_context(message, top_k=4, exclude_ids=semantic_ids,
                                session_id=session_id)
@@ -1307,7 +1332,7 @@ def _build_memory_context(
         semantic_text, semantic_ids = _semantic_context(message, session_id,
                                                         force=probe)
         exclude = prefetched_ids | semantic_ids
-        facts = _facts_context(message)
+        facts = _packed_facts_text if _packed_facts_text else _facts_context(message)
         ideas = _idea_context(message)
         chain = _chain_context(message, exclude_ids=exclude,
                                session_id=session_id)
@@ -1352,7 +1377,7 @@ def _build_memory_context(
             message, top_k=4,
             exclude_ids=prefetched_ids | semantic_ids,
             session_id=session_id)
-        facts = _facts_context(message)
+        facts = _packed_facts_text if _packed_facts_text else _facts_context(message)
         ideas = _idea_context(message)
         recent = (_recent_tails_context(
                       exclude_ids=prefetched_ids | semantic_ids,
@@ -2995,6 +3020,54 @@ def _background_call(cfg: dict, op_key: str, tier: str = ""):
     return call
 
 
+def _track_memory_usage(session_id: str, req, response: str) -> str:
+    """记忆应用层（Phase 0/1）：归因本轮注入的记忆，记录是否被用、是否违反硬约束。
+
+    返回（可能被 nudge 的）回答。归因本身走后台，不阻塞回复；nudge 默认关闭，
+    只有 config.memory_usage.enforce_nudge=true 时才对"硬约束被无视"补一句提醒。
+    """
+    original = response
+    try:
+        import cortexia_memory_pack as mem_pack
+
+        items = mem_pack.take_surfaced(session_id, getattr(req, "message", ""))
+    except Exception:
+        return response
+    if not items:
+        return response
+
+    missed: list[str] = []
+    try:
+        missed = mem_pack.constraint_misses(items, original)
+    except Exception:
+        missed = []
+
+    try:
+        cfg = cx.get_config() or {}
+        if missed and (cfg.get("memory_usage") or {}).get("enforce_nudge"):
+            by_id = {i.get("memory_id"): i for i in items}
+            labels = [str((by_id.get(mid) or {}).get("text") or "") for mid in missed[:3]]
+            labels = [x for x in labels if x]
+            if labels:
+                response = (response + "\n\n（记忆提醒：你说过「"
+                            + "；".join(labels)[:200]
+                            + "」，这次回答没体现，如有变化请说明。）")
+    except Exception:
+        pass
+
+    def _run():
+        try:
+            import cortexia_memory_usage as usage
+
+            usage.record_turn(session_id, getattr(req, "message", ""), original,
+                              items, missed=missed)
+        except Exception:
+            pass
+
+    _spawn_background("memory-usage", _run)
+    return response
+
+
 def _update_session_memory(session_id: str) -> None:
     history = list(sessions.get(session_id, {}).get("history") or [])
     try:
@@ -3194,6 +3267,10 @@ def _finalize_chat(session_id: str, req: ChatRequest, response: str,            
     except Exception:
         pass
     response = _idea_reminder(req.message, response, session_id)
+    try:
+        response = _track_memory_usage(session_id, req, response)
+    except Exception:
+        pass
     files = getattr(req, "files", None) or []
     notes = getattr(req, "attachment_notes", None) or []
     logged_message = req.message

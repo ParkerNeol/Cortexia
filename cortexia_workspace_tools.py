@@ -1475,9 +1475,27 @@ class WorkspaceToolContext:
         prev_run = self._run
         self._run = run
         self.registry.start(run)
+        # 记忆-动作绑定（Phase 2）：工具执行前按记忆约束检查、或补默认值。
+        # 任何异常都当无绑定，绝不阻断工具主流程（除非绑定显式 block）。
+        binding: dict = {}
+        try:
+            import cortexia_memory_bindings as _bindings
+
+            binding = _bindings.precheck(tool_name, tool_input) or {}
+            if binding.get("action") == "default":
+                tool_input = dict(tool_input)
+                tool_input[binding["param"]] = binding["value"]
+        except Exception:
+            binding = {}
         try:
             while True:
-                raw = self._invoke_tool(tool_name, tool_input)
+                if binding.get("action") == "block":
+                    raw = {"error": binding.get("message"),
+                           "denied": True,
+                           "error_code": "MEMORY_CONSTRAINT",
+                           "memory_binding": binding}
+                else:
+                    raw = self._invoke_tool(tool_name, tool_input)
                 duration_ms = int((time.monotonic() - started) * 1000)
                 budget = (run.budgets.snapshot()
                           if (run.budgets.used or run.budgets.limits) else None)
@@ -1485,6 +1503,9 @@ class WorkspaceToolContext:
                     raw, tool=tool_name, risk=run.risk, spec=spec,
                     run_id=run.run_id, duration_ms=duration_ms,
                     ctx_artifacts=run.artifacts, budget=budget)
+                if (binding.get("action") in ("warn", "default")
+                        and isinstance(result, dict)):
+                    result.setdefault("memory_binding_warning", binding.get("message", ""))
                 meta = result.get(tool_runtime.META_KEY) or {}
                 status = meta.get("status")
                 timed_out = run.cancel_kind == "timeout" or run.expired()

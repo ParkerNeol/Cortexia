@@ -889,25 +889,20 @@ def _ensure_fact_hub_index(topic_files: list[tuple[str, Path]]) -> dict[str, lis
     return index
 
 
-def build_facts_block(vault_dir: Path, message: str, max_facts: int = 8) -> str:
-    """按消息命中的主题加载事实（L1），作为问答上下文。
+def collect_facts(vault_dir: Path, message: str, max_facts: int = 8) -> list[dict]:
+    """按消息路由挑选事实文件，返回结构化事实列表（含 topic/id/confidence/lifecycle 等）。
 
-    三层选择，从精确到宽：
-      1. 主题路径命中：消息分词出现在哪个主题文件路径里；
-      2. LLM 语义路由：让模型按语义从主题清单里挑相关文件，跨目录把
-         "问饮食要想起补剂"这类词面够不到的事实带出来；
-      3. 正文兜底：前两层都没命中时，按事实正文里的 token 重合挑最近的。
-    一个主题都没命中就不注入，避免把无关事实塞进上下文。
-
-    L1 预算：最多 8 个文件、3200 token。pinned 条目已在 L0 里，这里跳过避免重复。
+    与 build_facts_block 共用同一套选文件逻辑（主题路径命中 → 生活面补全 → 正文兜底）。
+    返回的事实保留 candidate 标记：调用方决定是否展示（build_facts_block 会过滤候选）。
     """
+    del vault_dir  # 兼容旧签名，实际用模块级 FACTS_DIR
     try:
         from cortexia_note_search import rule_query_tokens
     except Exception:
-        return ""
+        return []
     tokens = rule_query_tokens(message)
     if not tokens:
-        return ""
+        return []
     files = sorted(FACTS_DIR.rglob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True) \
         if FACTS_DIR.exists() else []
 
@@ -927,7 +922,6 @@ def build_facts_block(vault_dir: Path, message: str, max_facts: int = 8) -> str:
             seen.add(p)
 
     # 生活面补全：事实主题也归到同一套面，查询命中哪个面就带出该面的事实文件。
-    # 问饮食时"健康"面下的补剂/体脂/健身会一起出来，不依赖关键词表。
     topic_files = [(p.relative_to(FACTS_DIR).with_suffix("").as_posix(), p)
                    for p in files if _eligible(p)]
     hub_index = _ensure_fact_hub_index(topic_files)
@@ -962,27 +956,53 @@ def build_facts_block(vault_dir: Path, message: str, max_facts: int = 8) -> str:
         picked = [p for _, p in scored[:2]]
 
     if not picked:
-        # 没有主题命中就不注入：把无关的近期事实塞进上下文，比不塞更容易误导
-        return ""
+        return []
     picked = picked[:L1_MAX_FILES]
 
-    lines = []
+    out: list[dict] = []
     used = 0
     for p in picked:
-        facts = [f for f in _read_facts(p)
-                 if not f.get("pinned") and not f.get("candidate")]
-        if not facts:
-            continue
-        header = f"【{p.relative_to(FACTS_DIR).with_suffix('').as_posix()}】"
-        block = [header]
+        topic = p.relative_to(FACTS_DIR).with_suffix("").as_posix()
+        facts = [f for f in _read_facts(p) if not f.get("pinned")]
         for f in facts[-max_facts:]:
             cost = _estimate_tokens(f["text"])
             if used + cost > L1_TOKEN_BUDGET:
                 break
-            block.append(f"- {f['text']}")
+            item = dict(f)
+            item["topic"] = topic
+            out.append(item)
             used += cost
-        if len(block) > 1:
-            lines.extend(block)
+    return out
+
+
+def build_facts_block(vault_dir: Path, message: str, max_facts: int = 8) -> str:
+    """按消息命中的主题加载事实（L1），作为问答上下文。
+
+    三层选择，从精确到宽：
+      1. 主题路径命中：消息分词出现在哪个主题文件路径里；
+      2. LLM 语义路由：让模型按语义从主题清单里挑相关文件，跨目录把
+         "问饮食要想起补剂"这类词面够不到的事实带出来；
+      3. 正文兜底：前两层都没命中时，按事实正文里的 token 重合挑最近的。
+    一个主题都没命中就不注入，避免把无关事实塞进上下文。
+
+    L1 预算：最多 8 个文件、3200 token。pinned 条目已在 L0 里，这里跳过避免重复；
+    candidate 候选事实不注入（未确认）。
+    """
+    try:
+        items = [f for f in collect_facts(vault_dir, message, max_facts)
+                 if not f.get("candidate")]
+    except Exception:
+        return ""
+    if not items:
+        return ""
+    lines: list[str] = []
+    current = None
+    for f in items:
+        topic = f.get("topic") or ""
+        if topic != current:
+            current = topic
+            lines.append(f"【{topic}】")
+        lines.append(f"- {f['text']}")
     if not lines:
         return ""
     return "关于用户的已知事实（来自历史会话，可直接使用）：\n" + "\n".join(lines)
